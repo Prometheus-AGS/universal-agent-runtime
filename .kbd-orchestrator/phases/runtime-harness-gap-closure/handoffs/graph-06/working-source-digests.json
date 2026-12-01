@@ -1,0 +1,32 @@
+{
+  "before": {
+    "scripts/behaviors/support/runtime-harness-parent-b4-graph-native-case.mjs": "e69d0ad6cf39e2bce4525904327f8f000be61b61225b73a3c87df8f6b6365358",
+    "scripts/behaviors/support/runtime-harness-parent-b4-graph-replay.mjs": "62907a7be3c772c2be3d67d553f35416f8cf6273262b0c563601e3c34e91a6c5",
+    "scripts/behaviors/support/runtime-harness-parent-b4-graph-resume.mjs": "2243b0ac090f8e83c784a21c2ad20e02ade22839c17dd396168875b6a85028dd",
+    "scripts/behaviors/support/runtime-harness-parent-b4-graph-supervisor.mjs": "31a7ce9d6c0702ac3f19df71955f215dc9401da4ca56352c7ae48ecada1e3620",
+    "src/llm/orchestrator.rs": "4acf8adf179a2e2f35de67e6dd90c535d07145790363258b4d66b69db960d927",
+    "src/session/thread.rs": "f4607e24c8a6a3a01cae656329daed2e61a908707d2b53b4f7f5d86c5858ed53",
+    "src/uar/runtime/checkpoint_host.rs": "243f7da1fa97c0bbeabeade43398dd6db2a7e40601bd8e9d2e68989b97d69d07",
+    "src/uar/runtime/manager.rs": "f1220d6f0059ef34f9337d3707e69ca1e18017350041b65edaa1f5673cd863a8",
+    "src/uar/runtime/thread/kernel.rs": "5d8fbd34fd82a438b6df13f34159427b8e22d0035f73c0543b4603948e7b277f",
+    "src/uar/runtime/tool_admission/mod.rs": "31c9e7b15c46f3555905706c0e79c59f3f28a3ac66ada30a3c875a7690473b34",
+    "src/uar/runtime/tool_admission/standalone.rs": "004f85942a16b5842fd966d6071cf104164959816a525a400764128aaa2d37ea",
+    "src/uar/runtime/turn/bindings.rs": "ecf22763096853ec6b2b486974f4753c36cc9e005166a3696530605ef2edb17a",
+    "src/uar/runtime/world_state/runtime.rs": "f91c0fc3c2430bfdea5acb2610b50c62a8054f37cffb4211fffd1f9440a6cfac"
+  },
+  "after": {
+    "scripts/behaviors/support/runtime-harness-parent-b4-graph-native-case.mjs": "af4e5e53ecbc02cbe960b6777a3d2f84c6160d61978eed22ebe585b69f7f099c",
+    "scripts/behaviors/support/runtime-harness-parent-b4-graph-replay.mjs": "3a1a7f7a309ea2ed2e4026d5a1cfc9f3a76737ed57fe7ad481620fdbdc77e8f9",
+    "scripts/behaviors/support/runtime-harness-parent-b4-graph-resume.mjs": "55c6de866ebb8dc75475de51a7a98465e2b53d814033f69c6b8ff906afddda7b",
+    "scripts/behaviors/support/runtime-harness-parent-b4-graph-supervisor.mjs": "9ecf634fa61d53f340884d65db6d92e9c3eb840a566ef1b38261012698833c56",
+    "src/llm/orchestrator.rs": "3ad4b70c25ce6ec1490013ee9b3fc3668654e20501a75b5dcb1b1d7ece130c58",
+    "src/session/thread.rs": "f6e3bdb29352b73461552becfe586fd62ad68c28dbff55596ab930eb84add763",
+    "src/uar/runtime/checkpoint_host.rs": "1a696a3186f981b9d31d6113de6b77843639e844c62f795d0627ebc2163c5e5f",
+    "src/uar/runtime/manager.rs": "280078a5ff987594523a82ee9560f457ce26a00ff1286609ec39e8edf81d1287",
+    "src/uar/runtime/thread/kernel.rs": "e4ea1a634c657010504629a19879a623a28c351015bd6e9af156357366816641",
+    "src/uar/runtime/tool_admission/mod.rs": "f7ac0ffcccba0981259eec6077c4f5c61bedfaee5d5f70d6f845942c1b2c9b5d",
+    "src/uar/runtime/tool_admission/standalone.rs": "cafb60059e37bc254b309cf43d24e2f44f86bd946f4a37e54a3bba2842bb93fc",
+    "src/uar/runtime/turn/bindings.rs": "b4f8d96914b8d835566dbcb26653196f6ab217e484e1f27ae7f72ffbca28f7ed",
+    "src/uar/runtime/world_state/runtime.rs": "1e8a36f3c8c542b22d008ebb1786fd01587d6259f3f11674482c8ee6e2acf6bb"
+  }
+}

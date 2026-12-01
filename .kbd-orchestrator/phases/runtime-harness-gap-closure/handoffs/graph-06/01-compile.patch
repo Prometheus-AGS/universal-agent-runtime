@@ -1,0 +1,34 @@
+--- a/src/uar/runtime/manager.rs
++++ b/src/uar/runtime/manager.rs
+@@ -7801,7 +7801,10 @@
+             match knowledge_authority.lease(&parent_lineage).await {
+                 Ok(_lease) => tokio::time::timeout(Duration::from_millis(turn_resilience_policy.stream_start_timeout_ms),
+                     matching_result).await.unwrap_or_else(|_| Err(KnowledgeBlocked.into())),
+-                Err(error) => Err(error.into()),
++                Err(error) => {
++                    drop(matching_result);
++                    Err(error.into())
++                }
+             }
+         } else { matching_result.await };
+         let (
+--- a/src/uar/runtime/tool_admission/mod.rs
++++ b/src/uar/runtime/tool_admission/mod.rs
+@@ -1042,7 +1042,7 @@
+     }
+ 
+     pub(crate) async fn enter<F: std::future::Future>(future: F) -> anyhow::Result<F::Output> {
+-        use std::{future::Future, task::Poll};
++        use std::task::Poll;
+         let mut leases = Self::leases().await?;
+         let mut future = std::pin::pin!(CURRENT_DISPATCH.scope(None, future));
+         let first = std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await;
+@@ -1056,7 +1056,7 @@
+     pub(crate) async fn enqueue<T, E>(
+         submission: impl std::future::Future<Output = Result<T, E>>,
+     ) -> anyhow::Result<Result<T, E>> {
+-        use std::{future::Future, task::Poll};
++        use std::task::Poll;
+         let mut submission = std::pin::pin!(submission);
+         let mut acquiring = None;
+         std::future::poll_fn(|cx| {

@@ -1,0 +1,320 @@
+{
+  "candidateSourceSha256": "7315234249b4466f51abec895e4b4d730ed05143e8fccd3fb05b3bdca7f6f826",
+  "grant": "b7631a7939d4628530e31478dc7d1eaf7fcdfe1217d72da6b2aa0cfd06e62dd5",
+  "predecessor": "1cf2dffe17ba11cc5a0633e821e6fb32b65c1c6a61dabf89580d985d32cd9700",
+  "priorNativeWitnesses": {
+    "macos": {
+      "path": ".kbd-orchestrator/phases/runtime-harness-gap-closure/amendments/graph-06-receipt-completeness-oracle/originals/captured/target/runtime-harness-gap-closure/b4-build/graph-observer/macos/attempt-001/9c4a845d-28be-4066-a152-d91cde77741d/graph-resume.json",
+      "sha256": "dea84c428435564db1f3169608fc6287b78557e4cdd20547f5cec2a786e27b13",
+      "sourceRunId": "9c4a845d-28be-4066-a152-d91cde77741d",
+      "childRunId": "730bf0ff-319d-48c1-b029-4ab974e5eed7",
+      "continuationRunId": "eb604e8f-64fb-4e01-ac17-908e15a4a517"
+    },
+    "linux": {
+      "path": ".kbd-orchestrator/phases/runtime-harness-gap-closure/amendments/graph-06-receipt-completeness-oracle/originals/captured/target/runtime-harness-gap-closure/b4-build/graph-observer/linux/attempt-001/9c5aa258-98a2-49ba-a4ba-08f7f1e9cedc/graph-resume.json",
+      "sha256": "ede77386d9e9d4052d31dc14eb0b7a74e1a01f6b98eb723385047f2c3047921c",
+      "sourceRunId": "9c5aa258-98a2-49ba-a4ba-08f7f1e9cedc",
+      "childRunId": "7d2812f7-ff72-495e-a4f1-5b28b5111bde",
+      "continuationRunId": "4912debd-779b-44b3-b993-30e83e6f20a8"
+    }
+  },
+  "gates": [
+    {
+      "commandId": "b4-prepare-graph-resume",
+      "gateId": "e5e040c9fde3c2d5ad8dd9a05950837f258506d07d74f3b985b54cd9d8f667e1",
+      "outcome": "passed",
+      "exitCode": 0,
+      "stdout": {
+        "path": "stdout-b4-prepare-graph-resume.txt",
+        "sha256": "d71598bb4df2da8f7e7925793f416640c96ba2a3aa6347905e6b19e1af6b3781"
+      },
+      "stderr": {
+        "path": "stderr-b4-prepare-graph-resume.txt",
+        "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "commandId": "b4-case-graph-resume",
+      "gateId": "63dfa15d83449b32779bfe079256b6ef7554f5204c87225c51ef4cf7ac9acb57",
+      "outcome": "passed",
+      "exitCode": 0,
+      "stdout": {
+        "path": "stdout-b4-case-graph-resume.txt",
+        "sha256": "93fa83552a4272fe01c15227a82d0acfe2147a767ad053e131e12c30471ea3e1"
+      },
+      "stderr": {
+        "path": "stderr-b4-case-graph-resume.txt",
+        "sha256": "0c626700f604eca6b12b2e16a11cea168ba0a1cbbc829d33b272d978cbf38e17"
+      }
+    },
+    {
+      "commandId": "b4-control-graph-resume",
+      "gateId": "e3ffe4985ed2b75b414d024602acc4b45dca423deda27f6bfec9da79024bf728",
+      "outcome": "passed",
+      "exitCode": 0,
+      "stdout": {
+        "path": "stdout-b4-control-graph-resume.txt",
+        "sha256": "1fed6810e142b8e38849bd17e1a61f485eea8d5bd360d4a979a77efe85d2d127"
+      },
+      "stderr": {
+        "path": "stderr-b4-control-graph-resume.txt",
+        "sha256": "9e06ab7e6cdab2222b86b5710cb3bc9e6cabfa227de5368edadf898485d3a0d2"
+      }
+    }
+  ],
+  "builds": [
+    {
+      "physicalStart": "linux/build-server-full",
+      "reusedInThisAttempt": true,
+      "artifactSourceSha256": "7315234249b4466f51abec895e4b4d730ed05143e8fccd3fb05b3bdca7f6f826",
+      "receiptSha256": "e941c1188174654486789a6ecdba8ad61fef4a531b4ded62514f21d14cb125e9",
+      "artifactSha256": "937829867bdbd01d1257884d573c335a84993b6ece9fa79c1a6dcac32704d914",
+      "logSha256": "e45ead36eb818c29afd5515a0521cf174133d173225db2e6765144b81ffc1978"
+    },
+    {
+      "physicalStart": "macos/macos-build-server-full",
+      "reusedInThisAttempt": true,
+      "artifactSourceSha256": "7315234249b4466f51abec895e4b4d730ed05143e8fccd3fb05b3bdca7f6f826",
+      "receiptSha256": "38e72b72f52c2fa9f856e9a3adfb6d3fb40feadb79e016cd40642ad363c8c463",
+      "artifactSha256": "09b46b160223c4da101f4e5e467b1ef9dd4898fa71278bdd6011523b86462f99",
+      "logSha256": "806c194ff56aa12bb2d454a9b3b2420f966eed426767367cab101048d6e1ac17"
+    },
+    {
+      "physicalStart": "linux/build-external-identity-provider",
+      "reusedInThisAttempt": true,
+      "artifactSourceSha256": "4c9a6b8b41ed133a97d329e9e6624773b18caa081fae94a1aea176e01292320d",
+      "receiptSha256": "911103fc414a4f8b92af01a0345086d139bb92d408236fd9988d125ce8df1066",
+      "artifactSha256": "471e9e1353716941cbaa80fb144152dbfff2820e5238852f61bb0516721ce27c",
+      "logSha256": "ae32091a454474b88ae440b09e7eec07cac3c9577d3ad53347a0fb905e0f92bd",
+      "originalIdentityProof": {
+        "candidateSourceSha256": "4c9a6b8b41ed133a97d329e9e6624773b18caa081fae94a1aea176e01292320d",
+        "gateId": "98fb672333cba4081b5c47078a5c88747ee755576b8dbbefbc1a6b7db5007eff",
+        "receiptSha256": "911103fc414a4f8b92af01a0345086d139bb92d408236fd9988d125ce8df1066",
+        "stdoutSha256": "72e1c0817e91335ab7386c17fc7fba7956fa101591649be139a9a9bf456cef3b"
+      }
+    },
+    {
+      "physicalStart": "macos/build-external-identity-provider",
+      "reusedInThisAttempt": true,
+      "artifactSourceSha256": "4c9a6b8b41ed133a97d329e9e6624773b18caa081fae94a1aea176e01292320d",
+      "receiptSha256": "acee5e594bce3102ff0edec41ed7573dd024dccfc2a22e73178cafce3a4c66bd",
+      "artifactSha256": "2838e652f8dfdc74927518608ea911e126cba94fe30f5bb37ffe0a48c01c9dfe",
+      "logSha256": "b8f64265e14c1a660a52a7dfd435d4f49e0bad9d31d6ebdaea505e846ae9b0e2",
+      "originalIdentityProof": {
+        "candidateSourceSha256": "4c9a6b8b41ed133a97d329e9e6624773b18caa081fae94a1aea176e01292320d",
+        "gateId": "98fb672333cba4081b5c47078a5c88747ee755576b8dbbefbc1a6b7db5007eff",
+        "receiptSha256": "acee5e594bce3102ff0edec41ed7573dd024dccfc2a22e73178cafce3a4c66bd",
+        "stdoutSha256": "72e1c0817e91335ab7386c17fc7fba7956fa101591649be139a9a9bf456cef3b"
+      }
+    }
+  ],
+  "serverBuildStarts": 0,
+  "identityBuildStarts": 0,
+  "retainedPrerequisite": "c20239dd3797416c44dc701b8ba18c7f97bb043b239fbbfa5d9aa98e26cf33b7",
+  "priorPrerequisiteStdoutSha256": "ad30ea89aa7035d655595ebe81265b3f4e239beb2159990986c9936f9c1cd264",
+  "caseCucumberAttemptId": "a931828b-33f1-4b96-8c8a-d7fa59efb76a",
+  "workerSettlement": [
+    {
+      "venue": "linux",
+      "result": {
+        "code": 0,
+        "signal": null
+      },
+      "containerId": "45d7d83fb27b538d880617931c818d6eb1433b8602d1041eebb9d24c574e8ab4",
+      "containerAbsent": true,
+      "forced": false,
+      "runtimeDirectoryAbsent": true
+    },
+    {
+      "venue": "macos",
+      "result": {
+        "code": 0,
+        "signal": null
+      },
+      "forced": false,
+      "runtimeDirectoryAbsent": true
+    }
+  ],
+  "caseFacts": [
+    {
+      "venue": "macos",
+      "runId": "ce6a1e39-3338-4dfd-86b1-8b55de9d9c4d",
+      "resumeSha256": "9a7ae9568f85d92ea3bd060b02be5119c20a49d89e27112af67d6fb817a0bdce",
+      "candidateArtifactSha256": "09b46b160223c4da101f4e5e467b1ef9dd4898fa71278bdd6011523b86462f99",
+      "identityArtifactSha256": "2838e652f8dfdc74927518608ea911e126cba94fe30f5bb37ffe0a48c01c9dfe",
+      "sourceRunId": "ce6a1e39-3338-4dfd-86b1-8b55de9d9c4d",
+      "continuationRunId": "a2cc5f16-72b4-4257-83c2-6ad782cc2d08",
+      "childRunId": "f912f373-538f-48d3-a4fe-819a13f23b3e",
+      "checkpointId": "e86199fb-888a-4a9f-b25a-9b50f24f7172",
+      "predecessorExit": {
+        "code": 0,
+        "signal": null
+      },
+      "predecessorLogSha256": "8951fb04fd9f7246158484942d34aae205490bd685571c6968455b76749879da",
+      "checkpointSha256": "c5036cf7a73fbf0f9bf816074312a65717b4cd90d00e766cec02c66b0aa661cd",
+      "retainedCallSha256": "f456d4106b22b4b4b389813b6117f22e19461baf359e794e3197eabb1837ec40",
+      "sourceRules": {
+        "runId": "ce6a1e39-3338-4dfd-86b1-8b55de9d9c4d",
+        "agentId": "orchestrator-agent",
+        "revision": "sha256:1365b1e9c6dbddeb6aa8d017fc27d4231d7b29c2bd3d7687807be1fc884663ce",
+        "contextStrategy": {
+          "type": "auto"
+        }
+      },
+      "continuationRules": {
+        "runId": "a2cc5f16-72b4-4257-83c2-6ad782cc2d08",
+        "agentId": "orchestrator-agent",
+        "revision": "sha256:1365b1e9c6dbddeb6aa8d017fc27d4231d7b29c2bd3d7687807be1fc884663ce",
+        "contextStrategy": {
+          "type": "auto"
+        }
+      },
+      "catalogRules": {
+        "beforeEdit": {
+          "revision": "sha256:1365b1e9c6dbddeb6aa8d017fc27d4231d7b29c2bd3d7687807be1fc884663ce",
+          "contextStrategy": {
+            "type": "auto"
+          }
+        },
+        "afterEdit": {
+          "revision": "sha256:9fe74bac5a19e0879cf99f00cda69ceee995caff02d03f2b1639836f0717a8e9",
+          "contextStrategy": {
+            "max_messages": 7,
+            "type": "sliding_window"
+          }
+        }
+      }
+    },
+    {
+      "venue": "linux",
+      "runId": "68cecfb8-e934-4c65-9ebc-ca7365255899",
+      "resumeSha256": "0c1f7b73e1298f592ba34657e04b5cd881d055ed663a81f977a4476087f035dc",
+      "candidateArtifactSha256": "937829867bdbd01d1257884d573c335a84993b6ece9fa79c1a6dcac32704d914",
+      "identityArtifactSha256": "471e9e1353716941cbaa80fb144152dbfff2820e5238852f61bb0516721ce27c",
+      "sourceRunId": "68cecfb8-e934-4c65-9ebc-ca7365255899",
+      "continuationRunId": "f0c69a1c-defb-4b1b-a882-6a67b4729a34",
+      "childRunId": "be210128-e777-445f-aa26-c3def10f05ea",
+      "checkpointId": "aea1b514-5955-4d2e-b5b4-8471af188a84",
+      "predecessorExit": {
+        "code": 0,
+        "signal": null
+      },
+      "predecessorLogSha256": "3dae5c399ce4a857ec102c853ace3f19e9751df8b003bbe6afa8bbe0efa3b0d7",
+      "checkpointSha256": "f1620c550918fec0f7d973cfd551a7c85c0df0542ae8278fe66bad1d17725d89",
+      "retainedCallSha256": "a4625273e132ee7a61b00b52c23ea1e8d356e5f3242a4b7363866d0d8e620385",
+      "sourceRules": {
+        "runId": "68cecfb8-e934-4c65-9ebc-ca7365255899",
+        "agentId": "orchestrator-agent",
+        "revision": "sha256:1365b1e9c6dbddeb6aa8d017fc27d4231d7b29c2bd3d7687807be1fc884663ce",
+        "contextStrategy": {
+          "type": "auto"
+        }
+      },
+      "continuationRules": {
+        "runId": "f0c69a1c-defb-4b1b-a882-6a67b4729a34",
+        "agentId": "orchestrator-agent",
+        "revision": "sha256:1365b1e9c6dbddeb6aa8d017fc27d4231d7b29c2bd3d7687807be1fc884663ce",
+        "contextStrategy": {
+          "type": "auto"
+        }
+      },
+      "catalogRules": {
+        "beforeEdit": {
+          "revision": "sha256:1365b1e9c6dbddeb6aa8d017fc27d4231d7b29c2bd3d7687807be1fc884663ce",
+          "contextStrategy": {
+            "type": "auto"
+          }
+        },
+        "afterEdit": {
+          "revision": "sha256:9fe74bac5a19e0879cf99f00cda69ceee995caff02d03f2b1639836f0717a8e9",
+          "contextStrategy": {
+            "max_messages": 7,
+            "type": "sliding_window"
+          }
+        }
+      }
+    }
+  ],
+  "freshNativeWitnesses": [
+    {
+      "venue": "macos",
+      "witness": {
+        "path": "target/runtime-harness-gap-closure/preflight/graph06-recovery.TFrIHx0f/source-tree/target/runtime-harness-gap-closure/b4-build/graph-observer/macos/attempt-001/ce6a1e39-3338-4dfd-86b1-8b55de9d9c4d/graph-resume.json",
+        "sha256": "9a7ae9568f85d92ea3bd060b02be5119c20a49d89e27112af67d6fb817a0bdce"
+      },
+      "channelResultSha256": "3fdebf18aee2ad3c7fd793a15c6bc18df73d33e657619cc4fd7a6fa8fd933f77",
+      "wireCompleteness": {
+        "status": "complete"
+      },
+      "originalReceiptUnchanged": true,
+      "peerEffectCountBefore": 1,
+      "peerEffectCountAfter": 1,
+      "newContinuationReceipts": 0,
+      "deliveryTerminal": "agui.done",
+      "originalRulesReused": true
+    },
+    {
+      "venue": "linux",
+      "witness": {
+        "path": "target/runtime-harness-gap-closure/preflight/graph06-recovery.TFrIHx0f/source-tree/target/runtime-harness-gap-closure/b4-build/graph-observer/linux/attempt-001/68cecfb8-e934-4c65-9ebc-ca7365255899/graph-resume.json",
+        "sha256": "0c1f7b73e1298f592ba34657e04b5cd881d055ed663a81f977a4476087f035dc"
+      },
+      "channelResultSha256": "b65452330217a2dee839de8a1627ee48328fc635926a3944cc8f1cf9f396c147",
+      "wireCompleteness": {
+        "status": "complete"
+      },
+      "originalReceiptUnchanged": true,
+      "peerEffectCountBefore": 1,
+      "peerEffectCountAfter": 1,
+      "newContinuationReceipts": 0,
+      "deliveryTerminal": "agui.done",
+      "originalRulesReused": true
+    }
+  ],
+  "caseStatus": "PASS",
+  "caseInputs": {
+    "macos": {
+      "path": "target/runtime-harness-gap-closure/b4-build/receipts/graph-builds-macos.json",
+      "sha256": "68bd4654e13a9ffd63094f15a039b277ac0aeac837ab66363216556c5b90b1e3"
+    },
+    "linux": {
+      "path": "target/runtime-harness-gap-closure/b4-build/receipts/graph-builds-linux.json",
+      "sha256": "f55ea6d1b3942e9206d2b7e16e8e6b2a1d4f68eb88c0e104a5520f7dba945cbe"
+    }
+  },
+  "status": "PASS",
+  "controlStatus": "PASS",
+  "controlCucumberAttemptId": "6591eb3b-dc66-4ed4-80ef-d23935baa112",
+  "controlInputs": {
+    "caseGuard": {
+      "path": "target/runtime-harness-gap-closure/b4-build/receipts/b4-case-graph.guard.json",
+      "sha256": "0c626700f604eca6b12b2e16a11cea168ba0a1cbbc829d33b272d978cbf38e17"
+    },
+    "caseJson": {
+      "path": "target/runtime-harness-gap-closure/b4-build/receipts/b4-case-graph.json",
+      "sha256": "b16fdfaeb6c99e370b4ffec624dc4c16dd526f7f7c02cd2a304f7a79ddd884e6"
+    },
+    "caseMessages": {
+      "path": "target/runtime-harness-gap-closure/b4-build/receipts/b4-case-graph.ndjson",
+      "sha256": "df52a495e39df569e24b4c6f320bc7796e141572736320fc7edda8d5b339a8eb"
+    }
+  },
+  "falsifiers": [
+    {
+      "venue": "macos",
+      "rejections": [
+        "resume_peer_effect_repeated",
+        "resume_pending_node_unobserved",
+        "resume_originating_rule_changed"
+      ]
+    },
+    {
+      "venue": "linux",
+      "rejections": [
+        "resume_peer_effect_repeated",
+        "resume_pending_node_unobserved",
+        "resume_originating_rule_changed"
+      ]
+    }
+  ]
+}

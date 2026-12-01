@@ -1,0 +1,43 @@
+--- a/scripts/behaviors/support/runtime-harness-parent-b4-graph-supervisor.mjs
++++ b/scripts/behaviors/support/runtime-harness-parent-b4-graph-supervisor.mjs
+@@ -11,6 +11,11 @@
+ const MAX_RUNTIME_LOG = 4 * MAX_BYTES;
+ export const graphEngineLogTarget = 'universal_agent_runtime::uar::runtime::graph::engine';
+ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
++
++export function graphResumeRuntimeLabel(venue, workspaceId) {
++  assert.ok(['macos', 'linux'].includes(venue) && /^[a-f0-9-]{36}$/.test(workspaceId));
++  return `b4-graph-resume-${venue}-${workspaceId}`;
++}
+ 
+ async function ensureDirectory(path, exclusive = false) {
+   try {
+--- a/scripts/behaviors/support/runtime-harness-parent-b4-graph-replay.mjs
++++ b/scripts/behaviors/support/runtime-harness-parent-b4-graph-replay.mjs
+@@ -452,6 +452,26 @@
+   return { checkpoints: checkpoints.bytes.toString('utf8'), outcomes: outcomes.bytes.toString('utf8') };
+ }
+ 
++export async function readOwnedGraphRunRules(scope, runId) {
++  const { read } = ownerReads(scope);
++  requireReplay(isId(runId), 'graph06_inspection_scope_invalid');
++  const { value } = await readJson(await read(`/api/uar/runs/${runId}`, 'application/json'), 200);
++  return {
++    runId: value.run_id,
++    agentId: value.agent_id,
++    revision: value.agent_revision,
++    contextStrategy: value.effective_run_policy?.context_strategy,
++  };
++}
++
++export async function readOwnedGraphResumeSourceHistory(scope) {
++  const { read } = ownerReads(scope);
++  const { runId } = scope;
++  requireReplay(isId(runId), 'graph06_source_history_scope_invalid');
++  const { bytes } = await readJson(await read(`/api/uar/runs/${runId}/events?after=0`, 'application/json'), 200);
++  return bytes.toString('utf8');
++}
++
+ export async function resumeOwnedGraphCheckpoint(scope) {
+   const { read, post, signal } = ownerReads(scope);
+   const { runId: sourceRunId, checkpointId } = scope;
