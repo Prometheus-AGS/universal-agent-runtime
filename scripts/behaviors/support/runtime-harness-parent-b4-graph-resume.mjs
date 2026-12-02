@@ -114,7 +114,7 @@ export function checkOwnedGraphResume(capture) {
   const sourceOutcomes = JSON.parse(before.outcomes);
   fact(sourceOutcomes.run_id === childRunId && sourceOutcomes.receipts?.length === 1
     && sourceOutcomes.receipts[0].call_id === callId && sourceOutcomes.receipts[0].tool === toolName
-    && sourceOutcomes.receipts[0].outcome === 'succeeded' && sourceOutcomes.receipts[0].completeness === 'complete'
+    && sourceOutcomes.receipts[0].outcome === 'succeeded' && isDeepStrictEqual(sourceOutcomes.receipts[0].completeness, { status: 'complete' })
     && sourceOutcomes.receipts[0].legacy_uncertain === false
     && isDeepStrictEqual(JSON.parse(reopened.outcomes), sourceOutcomes)
     && isDeepStrictEqual(JSON.parse(after.outcomes), sourceOutcomes), 'resume_canonical_effect_changed');

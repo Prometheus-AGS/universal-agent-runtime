@@ -249,7 +249,8 @@ pub(crate) async fn delivery_cut(
             receipts.push(GraphEffectReference {
                 run_id: run.into(), sequence: receipt.sequence,
                 call_digest: call.finalize().iter().map(|byte| format!("{byte:02x}")).collect(),
-                value_digest: receipt.typed_value_sha256.clone(),
+                value_digest: receipt.typed_value_sha256.strip_prefix("sha256:")
+                    .ok_or(CheckpointResumeError::Invalid)?.to_owned(),
                 receipt_digest: super::checkpoint::raw_digest(&receipt),
             });
         }

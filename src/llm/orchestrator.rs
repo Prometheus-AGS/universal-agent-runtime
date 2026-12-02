@@ -3454,7 +3454,7 @@ impl Orchestrator {
                     // Later steps reduce body-free history before reattachment.
                     let world_contributor = if iteration > 1 {
                         match &orchestrator.world_state {
-                            Some(world_state) => Some(world_state.contributor(false).await),
+                            Some(world_state) => Some(world_state.prepared_contributor(false).await),
                             None => None,
                         }
                     } else { None };
@@ -3524,7 +3524,7 @@ impl Orchestrator {
                                 }
                                 history.extend(update.messages.iter().cloned());
                                 step_fragments.extend(update.fragments.iter().cloned());
-                                world_state.commit(&update).await;
+                                world_state.commit_prepared(&update).await;
                             }
                             Err(error) => {
                                 yield NormalizedEvent::Error {

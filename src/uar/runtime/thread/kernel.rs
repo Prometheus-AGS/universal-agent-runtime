@@ -611,6 +611,7 @@ impl CapturedThreadKernel {
         let cancellation = turn.cancellation.child_token();
         models.bind_child(&run_id, cancellation.clone())?;
         let bindings = InheritedRunBindings {
+            standalone_tool_admission: self.resources.standalone_tool_admission,
             collaboration_binding: self.resources.collaboration_binding.clone(),
             instance_binding: self.resources.instance_binding.clone(),
             policy: turn.policy,

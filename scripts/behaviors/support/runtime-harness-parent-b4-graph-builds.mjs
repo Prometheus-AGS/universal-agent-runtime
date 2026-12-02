@@ -3,14 +3,18 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
 import { copyFile, link, lstat, open, readFile, realpath, unlink } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
+import { fixturePath, parentB4Inputs } from './runtime-harness-parent-b4-admission.mjs';
+import { focusedGraphB4Inputs, graphFocusProjectKey } from './runtime-harness-graph06-admission.mjs';
 
 const buildRoot = 'target/runtime-harness-gap-closure/b4-build';
 const venues = ['macos', 'linux'];
 const digest = /^[a-f0-9]{64}$/;
+const identityBuildId = 'build-external-identity-provider';
+const verifiedCaseFixtures = new WeakSet();
 const relative = value => typeof value === 'string' && value.split('/').every(part => /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(part));
 const expectedBuilds = venue => [
   [venue === 'macos' ? 'macos-build-server-full' : 'build-server-full', 'server-full/debug/universal-agent-runtime'],
-  ['build-external-identity-provider', 'identity/debug/uar-jwt-proxy'],
+  [identityBuildId, 'identity/debug/uar-jwt-proxy'],
 ];
 const postgresBuild = venue => [venue === 'macos' ? 'macos-build-postgres' : 'build-postgres', 'postgres/debug/universal-agent-runtime'];
 const nativeArgv = {
@@ -144,9 +148,13 @@ async function compareOrRetainAggregate(root, path, value, signal) {
   await compareAggregate(saved, value, signal);
 }
 
-async function compareAggregate(saved, value, signal) {
+async function readAggregate(saved, signal) {
   assert.ok(saved.stat.size <= 32 * 1024 && (saved.stat.mode & 0o077) === 0, 'Graph build aggregate is not a bounded private record');
-  assert.deepEqual(JSON.parse(await readFile(saved.absolute, { signal })), value,
+  return JSON.parse(await readFile(saved.absolute, { signal }));
+}
+
+async function compareAggregate(saved, value, signal) {
+  assert.deepEqual(await readAggregate(saved, signal), value,
     'Graph build aggregate differs from the native settlement records');
 }
 
@@ -241,67 +249,101 @@ async function retainGraphBuildSettlement({ root, venue, fixture, commands, chil
   if (closesGraphPair) await publishGraphVenueBuildsFromSettlements({ root, venue, fixture, commands, signal });
 }
 
-async function readSettlement(root, venue, id, lineage, signal) {
+async function readSettlement(root, venue, id, lineage, signal, expectedSha256) {
   const { absolute, stat } = await stagedFile(root, graphBuildObservationPath(venue, id));
   assert.ok(stat.size <= 16 * 1024 && (stat.mode & 0o077) === 0, 'Native graph build observation is not a bounded private record');
-  const result = JSON.parse(await readFile(absolute, { signal }));
+  const bytes = await readFile(absolute, { signal });
+  if (expectedSha256 !== undefined) assert.equal(createHash('sha256').update(bytes).digest('hex'), expectedSha256,
+    'The retained identity build observation changed');
+  const result = JSON.parse(bytes);
   assert.equal(result.kind, 'uar.b4-native-build-observation/v1', 'Graph build observation has the wrong producer schema');
   assert.deepEqual(result.lineage, lineage, 'Graph build predecessor belongs to another candidate');
   return result.observation;
 }
 
 export async function publishGraphVenueBuildsFromSettlements(options) {
-  const { root, venue, signal } = options;
+  const { root, venue, fixture, signal } = options;
+  const project = process.env[graphFocusProjectKey];
+  const selection = process.env.UAR_B4_SELECTION_ID;
+  if (project !== undefined && selection === 'b4-case-graph') {
+    assert.equal(options.retainedIdentity, undefined, 'The focused case may only read its build prerequisite');
+    if (!verifiedCaseFixtures.has(fixture)) {
+      // The usual launcher API also publishes legacy aggregates. This ordered focused
+      // case may only read the current canonical gate's verified prerequisite.
+      const inputs = focusedGraphB4Inputs(parentB4Inputs(root), root, project, selection, fixturePath);
+      assert.deepEqual(fixture, inputs.admit().fixture, 'The focused case did not use its admitted fixture bytes');
+      verifiedCaseFixtures.add(fixture);
+    }
+    await verifyRetainedGraphVenueBuilds({ ...options, allowRetainedIdentity: true });
+    return;
+  }
   const value = await graphVenueBuildsFromSettlements(options);
   await compareOrRetainAggregate(root, graphBuildInputs[venue].path, value, signal);
 }
 
 export async function verifyRetainedGraphVenueBuilds(options) {
-  const { root, venue, signal } = options;
+  const { root, venue, signal, allowRetainedIdentity = false } = options;
   const saved = await stagedFile(root, graphBuildInputs[venue].path);
   const imported = venue === 'macos' ? options.fixture.importedMacBuilds : undefined;
   if (imported) assert.equal(await fileDigest(saved.absolute, signal), imported.aggregateSha256,
     'Imported Mac build aggregate changed');
+  const actual = await readAggregate(saved, signal);
+  const retainedIdentity = allowRetainedIdentity && !imported ? actual.builds?.[1]?.retained : undefined;
   const value = await graphVenueBuildsFromSettlements(imported
-    ? { ...options, fixture: imported, commands: imported.commands } : options);
-  await compareAggregate(saved, value, signal);
+    ? { ...options, fixture: imported, commands: imported.commands } : { ...options, retainedIdentity });
+  assert.deepEqual(actual, value, 'Graph build aggregate differs from the native settlement records');
 }
 
-async function graphVenueBuildsFromSettlements({ root, venue, fixture, commands, signal }) {
+export function verifyRetainedGraphIdentity(options) {
+  return graphBuildFromSettlement(options, expectedBuilds(options.venue)[1]);
+}
+
+async function graphVenueBuildsFromSettlements(options) {
+  const { fixture, venue, signal } = options;
   const lineage = buildLineage(fixture, venue);
-  const observations = [];
-  for (const [id] of expectedBuilds(venue)) observations.push(await readSettlement(root, venue, id, lineage, signal));
-  assert.ok(venues.includes(venue) && observations.length === 2, 'Expected two exact graph build observations');
   const builds = [];
-  for (const [index, [id, artifactFile]] of expectedBuilds(venue).entries()) {
-    signal.throwIfAborted();
-    const observed = observations[index];
-    const command = commands.find(item => item.id === id);
-    assert.ok(command, 'Graph build is outside the adopted packet');
-    assert.deepEqual([observed.physicalStart, observed.argv, observed.cwd, observed.exitCode, observed.signal, observed.childSettled],
-      [`${venue}/${id}`, command.argv, command.cwd, 0, null, true], 'Graph build process did not settle cleanly');
-    const { absolute: rawLog, stat: logStat } = await stagedFile(root, observed.logPath);
-    assert.ok(logStat.size <= 32 * 1024 * 1024, 'Graph build transcript exceeds the retention limit');
-    const chunks = [];
-    let size = 0;
-    for await (const chunk of createReadStream(rawLog, { signal })) {
-      size += chunk.length;
-      assert.ok(size <= logStat.size, 'Graph build transcript grew during reconciliation');
-      chunks.push(chunk);
-    }
-    assert.equal(size, logStat.size, 'Graph build transcript was truncated');
-    const transcript = Buffer.concat(chunks);
-    checkTranscript(transcript);
-    const log = { path: observed.logPath, sha256: createHash('sha256').update(transcript).digest('hex') };
-    assert.equal(log.sha256, observed.logSha256, 'The graph build transcript changed after native settlement');
-    const { absolute: output, stat: artifactStat } = await stagedFile(root, observed.artifactPath);
-    assert.ok((artifactStat.mode & 0o100) !== 0 && observed.artifactPath.endsWith(`/${artifactFile}`),
-      'Graph build did not produce its expected executable');
-    await checkNativeExecutable(output, venue);
-    const artifact = { path: observed.artifactPath, sha256: await fileDigest(output, signal) };
-    assert.equal(artifact.sha256, observed.artifactSha256, 'The graph build artifact changed after native settlement');
-    builds.push({ physicalStart: observed.physicalStart, argv: observed.argv, cwd: observed.cwd, exitCode: 0, warnings: 0, log, artifact });
-  }
+  for (const row of expectedBuilds(venue)) builds.push(await graphBuildFromSettlement(options, row));
   signal.throwIfAborted();
   return { kind: 'uar.b4-graph-venue-builds/v1', ...lineage, builds };
+}
+
+async function graphBuildFromSettlement({ root, venue, fixture, commands, signal, retainedIdentity }, [id, artifactFile]) {
+  signal.throwIfAborted();
+  const lineage = buildLineage(fixture, venue);
+  const retained = id === identityBuildId ? retainedIdentity : undefined;
+  if (retained !== undefined) {
+    assert.deepEqual(Object.keys(retained).sort(), ['candidateSourceSha256', 'gateId', 'receiptSha256', 'stdoutSha256'],
+      'The retained identity observation is missing its original lineage');
+    assert.ok(Object.values(retained).every(value => typeof value === 'string' && digest.test(value))
+      && retained.candidateSourceSha256 !== lineage.candidateSourceSha256,
+    'The retained identity observation did not come from a distinct candidate');
+    lineage.candidateSourceSha256 = retained.candidateSourceSha256;
+  }
+  const observed = await readSettlement(root, venue, id, lineage, signal, retained?.receiptSha256);
+  const command = commands.find(item => item.id === id);
+  assert.ok(command, 'Graph build is outside the adopted packet');
+  assert.deepEqual([observed.physicalStart, observed.argv, observed.cwd, observed.exitCode, observed.signal, observed.childSettled],
+    [`${venue}/${id}`, command.argv, command.cwd, 0, null, true], 'Graph build process did not settle cleanly');
+  const { absolute: rawLog, stat: logStat } = await stagedFile(root, observed.logPath);
+  assert.ok(logStat.size <= 32 * 1024 * 1024, 'Graph build transcript exceeds the retention limit');
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of createReadStream(rawLog, { signal })) {
+    size += chunk.length;
+    assert.ok(size <= logStat.size, 'Graph build transcript grew during reconciliation');
+    chunks.push(chunk);
+  }
+  assert.equal(size, logStat.size, 'Graph build transcript was truncated');
+  const transcript = Buffer.concat(chunks);
+  checkTranscript(transcript);
+  const log = { path: observed.logPath, sha256: createHash('sha256').update(transcript).digest('hex') };
+  assert.equal(log.sha256, observed.logSha256, 'The graph build transcript changed after native settlement');
+  const { absolute: output, stat: artifactStat } = await stagedFile(root, observed.artifactPath);
+  assert.ok((artifactStat.mode & 0o100) !== 0 && observed.artifactPath.endsWith(`/${artifactFile}`),
+    'Graph build did not produce its expected executable');
+  await checkNativeExecutable(output, venue);
+  const artifact = { path: observed.artifactPath, sha256: await fileDigest(output, signal) };
+  assert.equal(artifact.sha256, observed.artifactSha256, 'The graph build artifact changed after native settlement');
+  return { physicalStart: observed.physicalStart, argv: observed.argv, cwd: observed.cwd,
+    exitCode: 0, warnings: 0, log, artifact, ...(retained && { retained }) };
 }
