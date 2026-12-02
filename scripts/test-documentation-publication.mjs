@@ -32,7 +32,14 @@ function fixture() {
   write(root, ".prometheus/decision.md", "Private decision evidence that is cited but not copied.\n");
   write(root, "openspec/specs/example/spec.md", "# Current specification\n");
   write(root, "website/docs/product/chat.md", "---\nsource_records:\n  - .prometheus/decision.md\ncurrent_authority: /docs/product/chat\n---\n# Chat\n");
-  write(root, ".github/workflows/deploy.yml", "jobs:\n  deploy:\n    steps:\n      - run: kubectl set image x && kubectl rollout status x && curl /readyz && curl /healthz\n");
+  write(root, ".github/workflows/deploy.yml", `jobs:
+  deploy:
+    steps:
+      - run: |
+          image=ghcr.io/prometheus-ags/universal-agent-runtime
+          docker buildx imagetools create --tag "$image:fixture" "$image:fixture-amd64"
+          docker buildx imagetools inspect "$image:fixture"
+`);
   write(root, ".github/workflows/docs.yml", `jobs:
   build:
     steps:
@@ -106,9 +113,14 @@ function expectFailure(name, mutate, expected, { runChildren = false } = {}) {
 function expectValid() {
   const state = fixture();
   try {
+    for (const path of [".prometheus/empty.log", "website/static/.nojekyll"]) {
+      state.trackedPaths.push(path);
+      write(state.root, path, "");
+    }
     const result = validate(state, { runChildren: true });
     if (result.failures.length) throw new Error(`valid fixture failed: ${JSON.stringify(result.failures)}`);
-    if (validateGitHubActionsPolicy(state.root).failures.length) throw new Error("valid Actions fixture failed");
+    const { failures } = validateGitHubActionsPolicy(state.root);
+    if (failures.length) throw new Error(`valid Actions fixture failed: ${JSON.stringify(failures)}`);
     console.log("PASS positive control: complete publication fixture");
   } finally {
     rmSync(state.root, { recursive: true, force: true });
@@ -208,6 +220,12 @@ expectFailure("raw event payload sanitized", (state) => {
 
 expectFailure("private source exact copy sanitized", (state) => {
   write(state.root, "website/docs/product/chat.md", "Private decision evidence that is cited but not copied.\n");
+}, "exact copy of private-synthesis-only source");
+
+expectFailure("Pages marker cannot contain private bytes", (state) => {
+  const path = "website/static/.nojekyll";
+  state.trackedPaths.push(path);
+  write(state.root, path, readFileSync(join(state.root, ".prometheus/decision.md")));
 }, "exact copy of private-synthesis-only source");
 
 expectFailure("child validator failure preserved", (state) => {

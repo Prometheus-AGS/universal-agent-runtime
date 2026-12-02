@@ -8006,9 +8006,6 @@ impl RunManager {
             .as_ref()
             .map_or(&self.global_mcp, |bindings| &bindings.mcp);
         let native_descriptors = native_skills.descriptors().await;
-        let preselection_needs_native_tools = native_descriptors.iter().any(|descriptor| {
-            descriptor.exposure != crate::uar::tools::descriptor::Exposure::Hidden
-        });
         // Elicitation is a governed host interaction, never a tool approval.
         // Children inherit the root's frozen connection/channel projection.
         if !child_run
@@ -8364,14 +8361,38 @@ impl RunManager {
             .into_iter()
             .map(|entry| entry.skill)
             .collect();
-        let preselection_needs_mcp_tools = activation_context
-            .lock()
-            .await
-            .mcp_descriptors()
-            .iter()
-            .any(|descriptor| {
-                descriptor.exposure != crate::uar::tools::descriptor::Exposure::Hidden
-            });
+        let tool_offer_policy = crate::llm::orchestrator::ToolOfferPolicy {
+            agent_id: artifact.id.clone(),
+            approval: effective_policy.tool_approval,
+            engine: self.governance_engine.clone(),
+            gate: self.governance_gate.clone(),
+            child_run,
+        };
+        let mcp_candidates = activation_context.lock().await.mcp_descriptors();
+        let candidates = mcp_candidates
+            .into_iter()
+            .chain(native_skills.descriptors().await)
+            .map(|tool| (tool.provider_name.clone(), tool))
+            .collect();
+        let offered = tool_offer_policy.filter(candidates).await;
+        let tool_projection = crate::mcp::exposure::McpToolExposure::default().project(&offered);
+        let mut preselection_needs_host_tools = !tool_projection.visible().is_empty()
+            || (tool_projection.has_deferred() && tool_offer_policy.allows_search().await);
+        if !preselection_needs_host_tools && actor_root.is_some() && !run_cancellation.is_cancelled() {
+            // Root handlers attach after model capture. Account for eligible controls here;
+            // the attachment and invocation paths independently validate their live authority.
+            match crate::uar::runtime::native_skills::agents::root_control_offers(&effective_policy, &artifact) {
+                Ok(controls) => {
+                    for (name, approval_class) in controls {
+                        if tool_offer_policy.allows(name, approval_class).await {
+                            preselection_needs_host_tools = true;
+                            break;
+                        }
+                    }
+                }
+                Err(error) => tracing::debug!(%error, "Actor root control eligibility rejected"),
+            }
+        }
         let preselection_needs_vision = session
             .messages()
             .iter()
@@ -8385,8 +8406,7 @@ impl RunManager {
                     tools.tool_choice.as_ref(),
                     Some(crate::llm::ToolChoice::Required | crate::llm::ToolChoice::Named(_))
                 )
-        }) || preselection_needs_native_tools
-            || preselection_needs_mcp_tools);
+        }) || preselection_needs_host_tools);
         let preselection_needs_structured_output = response_format
             .as_ref()
             .is_some_and(crate::llm::response_format::ResponseFormat::is_structured);
@@ -10194,10 +10214,11 @@ impl RunManager {
         if emitter.graph_terminal.is_some() {
             let _ = emitter.graph_tool_names.get_or_init(|| authorized_tools.keys().cloned().collect());
         }
+        let offered_tools = tool_offer_policy.filter(authorized_tools.clone()).await;
         let tool_reserved_tokens = {
             let (mut definitions, has_deferred) = {
                 let exposure =
-                    crate::mcp::exposure::McpToolExposure::default().project(&authorized_tools);
+                    crate::mcp::exposure::McpToolExposure::default().project(&offered_tools);
                 (
                     exposure
                         .visible()
@@ -10209,7 +10230,7 @@ impl RunManager {
             };
             // The orchestrator adds the `search_tools` control whenever deferred
             // tools exist, so the first request carries it: count it here too.
-            if has_deferred {
+            if has_deferred && tool_offer_policy.allows_search().await {
                 match crate::uar::runtime::context::reduce::search_tools_definition().await {
                     Some(search) => definitions.push(search),
                     None => tracing::warn!(
@@ -10355,7 +10376,7 @@ impl RunManager {
                 prepared_history: legacy_reduction
                     .as_ref()
                     .map(|(history, _)| history.clone()),
-                authorized_tools: authorized_tools.clone(),
+                authorized_tools: offered_tools.clone(),
                 active_skills: active_for_manifest
                     .iter()
                     .map(|activation| activation.skill.skill_id.clone())
@@ -10733,13 +10754,13 @@ impl RunManager {
             .iter()
             .find_map(|skill| skill.execution_config.max_tokens);
         let initial_exposure =
-            crate::mcp::exposure::McpToolExposure::default().project(&authorized_tools);
+            crate::mcp::exposure::McpToolExposure::default().project(&offered_tools);
         let mut selected_tool_names = initial_exposure
             .visible()
             .keys()
             .cloned()
             .collect::<BTreeSet<_>>();
-        if initial_exposure.has_deferred() {
+        if initial_exposure.has_deferred() && tool_offer_policy.allows_search().await {
             selected_tool_names.insert(
                 crate::uar::runtime::native_skills::search_tools::SEARCH_TOOLS_NAME.to_owned(),
             );
@@ -11384,7 +11405,10 @@ impl RunManager {
                     Arc::new(delegate)
                 });
             (
-                Arc::new(o.with_tool_approval_gate(budget_gate)),
+                Arc::new(
+                    o.with_tool_offer_policy(tool_offer_policy)
+                        .with_tool_approval_gate(budget_gate),
+                ),
                 graph_thread_delegate,
             )
         };

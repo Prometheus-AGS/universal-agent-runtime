@@ -1,5 +1,7 @@
 # UAR Collaboration Document Profile 0.1.0-draft.2
 
+> **Current authority:** [Agent delegation](https://prometheus-ags.github.io/universal-agent-runtime/docs/architecture/delegation)
+
 Status: **contract checkpoint; runtime conformance is not claimed.** Normative owner: Universal Agent Runtime (UAR). Profile identifier: `urn:prometheus:uar:collaboration:0.1.0-draft.2`. This project-owned identifier is not an external standards registration.
 
 MUST and MUST NOT are normative. A schema-valid value proves document shape only. Activation additionally requires immutable dependency closure, supported required semantics, a current private binding, current policy, and current private authority. The draft.1 tree remains an immutable predecessor.

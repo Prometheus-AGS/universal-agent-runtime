@@ -322,7 +322,6 @@ impl Default for HybridRetriever {
 mod tests {
     use super::*;
     use proptest::prelude::*;
-    use uuid::Uuid;
 
     fn make_chunk(id: &str, content: &str) -> KnowledgeChunk {
         KnowledgeChunk {

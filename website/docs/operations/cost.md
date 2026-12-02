@@ -24,7 +24,7 @@ provider, admission and usage mutations serialize where they share budget
 scopes. The persistence guard ends before model I/O. Keep pending liability
 until authoritative evidence is available and treat provider usage and external
 effect settlement as separate decisions. See
-[RC3 team and accounting checks](../release-candidate.md#run-tools-team-tasks-and-protocol-peers).
+[RC3 team and accounting checks](../release-candidate-rc4.md#run-tools-team-tasks-and-protocol-peers).
 
 ## Enable estimates
 

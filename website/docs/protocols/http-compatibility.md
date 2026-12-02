@@ -55,7 +55,7 @@ For native turn recovery, submit stable `client_turn_id` and `user_message_id`
 with the original session and verify the original receipt through the same
 owner/workspace. For a native no-tools call, omit the `tools` member. Caller-owned
 tools have a separate continuation identity. See
-[RC3 chat and A2UI recovery](../release-candidate.md#recover-chat-turns-and-a2ui-actions).
+[RC3 chat and A2UI recovery](../release-candidate-rc4.md#recover-chat-turns-and-a2ui-actions).
 
 ## Streaming selection
 

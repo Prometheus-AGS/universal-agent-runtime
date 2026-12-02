@@ -6,6 +6,8 @@ description: Build, install, operate, upgrade, and remove the UAR user LaunchAge
 
 # macOS LaunchAgent
 
+For the RC.7 Intel standalone PostgreSQL archive, follow the packaged `INSTALL.md`. The upgrade adds checkpoint tables. Take a restorable database backup with the old executable, Settings assets and service configuration before the first start. [Upgrade and rollback](../upgrade-guide.md)
+
 ## Install
 
 Prerequisites are Rust, Node.js, pnpm 11.15.0, Python 3, and the provider

@@ -71,6 +71,12 @@ call because it may have completed remotely.
 
 See [MCP](../protocols/mcp.md) for server configuration, health, and reconnect.
 
+## Inspect a cancelled or interrupted invocation
+
+For an owned run, read `GET /api/uar/runs/{run_id}/tool-admission-evidence` and match the invocation to the exact tool call. The host distinguishes a prepared request, an accepted dispatch and a terminal outcome. A cancelled request that never reached the MCP queue has no remote dispatch. After the queue accepted the call, a lost response can leave its effect unknown. Reconcile that invocation with the remote system before repeating a write. [MCP queue admission](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/mcp/registry.rs).
+
+For an enabled native terminal tool, the trusted host owns the launched process and tracks its lifecycle. The remote sandbox runner has a separate dispatch boundary. A local timeout alone cannot establish whether the remote process completed. Inspect the tool admission record and the runner's cleanup disposition when deciding whether a cancellation settled. [Terminal process ownership](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/uar/tools/terminal_process.rs) and [remote sandbox execution](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/sandbox/remote_runner.rs).
+
 ## Catalog, schema, and execution APIs
 
 `GET /api/tools` exposes the current discovery catalog. The runtime also exposes

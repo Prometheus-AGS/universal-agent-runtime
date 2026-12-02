@@ -7,7 +7,7 @@ title: Introduction
 
 Universal Agent Runtime (UAR) is a Rust/Axum runtime for governed agent execution, typed streaming, model routing, tools, retrieval, and declarative agent UI. The first-party interface is React 19 + TypeScript.
 
-The Rust product is **1.4.0-rc.6**, a release candidate. SDK/package/schema versions
+The Rust product is **1.4.0-rc.7**, a release candidate. SDK/package/schema versions
 are independent; private root tooling/frontend/SDK packages currently retain
 1.0.0, the documentation package 0.0.0 and desktop shell 0.1.0. The distributed
 server/sidecar product is `server-full`; the dependency-light `minimal` profile
@@ -15,7 +15,7 @@ is separate. The [support matrix](https://github.com/Prometheus-AGS/universal-ag
 is the public contract. The first selected lane is Linux amd64 container APIs
 behind a trusted host or gateway, with owned-volume embedded SurrealDB 4.0.0
 on SurrealKV by default and a restricted PostgreSQL 18 lane. Use the
-[RC4 user guide](./release-candidate.md) for setup, verification and recovery. The signed RC4 prerelease qualifies the selected UAR API lane. [RC4 release evidence](https://github.com/Prometheus-AGS/universal-agent-runtime/releases/tag/v1.4.0-rc.4).
+[RC.7 evaluation guide](./release-candidate.md) for the checkpoint restart case, artifact identity checks and upgrade guidance. The signed RC4 prerelease qualifies the selected UAR API lane. [RC4 release evidence](https://github.com/Prometheus-AGS/universal-agent-runtime/releases/tag/v1.4.0-rc.4).
 
 ## Core contracts
 
@@ -56,7 +56,7 @@ React -> hooks -> stores/entity graph -> services -> Axum REST/SSE
 
 ## Next steps
 
-- [Use the RC3 pilot](./release-candidate.md)
+- [Use the RC3 pilot](./release-candidate-rc4.md)
 - [Installation](./installation)
 - [Configuration](./configuration/intro.md)
 - [API reference](./api-reference)

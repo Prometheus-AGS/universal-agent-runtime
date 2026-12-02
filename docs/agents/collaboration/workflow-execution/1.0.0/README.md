@@ -1,5 +1,7 @@
 # Feedback workflow execution 1.0.0
 
+> **Current authority:** [Agent delegation](https://prometheus-ags.github.io/universal-agent-runtime/docs/architecture/delegation)
+
 The required portable capability is `prometheus.workflow-execution/1.0.0`.
 `extension.schema.json` defines the closed draft.2 extension envelope. Existing
 draft.2 schemas/examples are unchanged. `example/package.json` and its four files

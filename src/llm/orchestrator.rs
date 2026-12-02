@@ -917,6 +917,62 @@ struct ToolCallAccumulator {
     arguments: String,
 }
 
+/// Host execution authority used when selecting a model and offering tools to it.
+#[derive(Clone, Default)]
+pub(crate) struct ToolOfferPolicy {
+    pub(crate) agent_id: String,
+    pub(crate) approval: crate::uar::domain::policy::ToolApprovalPolicy,
+    pub(crate) engine: Option<Arc<crate::uar::governance::engine::GovernanceEngine>>,
+    pub(crate) gate: Option<crate::uar::governance::runtime_control::GovernanceGateHandle>,
+    pub(crate) child_run: bool,
+}
+
+impl ToolOfferPolicy {
+    pub(crate) async fn allows(&self, name: &str, approval_class: ApprovalClass) -> bool {
+        use crate::uar::domain::policy::ToolApprovalPolicy;
+
+        if self.approval == ToolApprovalPolicy::Deny {
+            return false;
+        }
+        // Match the existing automatic local-root exception at invocation.
+        if !self.child_run
+            && self.approval == ToolApprovalPolicy::Auto
+            && approval_class == ApprovalClass::NotRequired
+            && self
+                .gate
+                .as_ref()
+                .is_some_and(|gate| !gate.effective_enabled())
+        {
+            return true;
+        }
+        match &self.engine {
+            Some(engine) => engine.is_tool_allowed(&self.agent_id, name).await,
+            None => true,
+        }
+    }
+
+    pub(crate) async fn allows_search(&self) -> bool {
+        self.allows(
+            crate::uar::runtime::native_skills::search_tools::SEARCH_TOOLS_NAME,
+            ApprovalClass::NotRequired,
+        )
+        .await
+    }
+
+    pub(crate) async fn filter(
+        &self,
+        tools: BTreeMap<String, Arc<ToolDescriptor>>,
+    ) -> BTreeMap<String, Arc<ToolDescriptor>> {
+        let mut offered = BTreeMap::new();
+        for (name, tool) in tools {
+            if self.allows(&name, tool.approval_class).await {
+                offered.insert(name, tool);
+            }
+        }
+        offered
+    }
+}
+
 /// LLM orchestrator with tool loop execution.
 ///
 /// The orchestrator wraps an [`LlmDriver`] and adds:
@@ -946,6 +1002,7 @@ pub struct Orchestrator {
     /// Optional gate that is consulted before each tool call execution.
     /// If `None`, all tool calls are approved automatically.
     tool_approval_gate: Option<ToolApprovalGate>,
+    tool_offer_policy: ToolOfferPolicy,
     /// Exact prepared-invocation authority used by standalone and paired hosts.
     tool_admission: Arc<crate::uar::runtime::tool_admission::ToolAdmissionRuntime>,
     #[cfg(feature = "bauar-native-admission-gate")]
@@ -1761,6 +1818,7 @@ impl Orchestrator {
             health_monitor: None,
             native_skills,
             tool_approval_gate: None,
+            tool_offer_policy: ToolOfferPolicy::default(),
             tool_admission: Arc::new(
                 crate::uar::runtime::tool_admission::ToolAdmissionRuntime::standalone_ephemeral(),
             ),
@@ -3030,6 +3088,18 @@ impl Orchestrator {
         &self.mcp
     }
 
+    pub(crate) fn with_tool_offer_policy(mut self, policy: ToolOfferPolicy) -> Self {
+        self.tool_offer_policy = policy;
+        self
+    }
+
+    async fn offered_descriptors(&self) -> anyhow::Result<BTreeMap<String, Arc<ToolDescriptor>>> {
+        Ok(self
+            .tool_offer_policy
+            .filter(self.assembled_descriptors().await?)
+            .await)
+    }
+
     /// Set a tool approval gate that will be consulted before each tool call.
     #[must_use]
     pub fn with_tool_approval_gate(mut self, gate: ToolApprovalGate) -> Self {
@@ -3269,12 +3339,14 @@ impl Orchestrator {
     ) -> anyhow::Result<impl Stream<Item = NormalizedEvent> + Send + 'static + use<>> {
         let request_id = Uuid::new_v4().to_string();
         let exposure = crate::mcp::exposure::McpToolExposure::default();
-        let initial_exposure = exposure.project(&self.assembled_descriptors().await?);
+        let initial_exposure = exposure.project(&self.offered_descriptors().await?);
+        let offer_search =
+            initial_exposure.has_deferred() && self.tool_offer_policy.allows_search().await;
 
         tracing::info!(
             request_id = %request_id,
             message_count = messages.len(),
-            tool_count = initial_exposure.visible().len() + usize::from(initial_exposure.has_deferred()),
+            tool_count = initial_exposure.visible().len() + usize::from(offer_search),
             "Starting orchestrator chat"
         );
 
@@ -3393,9 +3465,25 @@ impl Orchestrator {
                     use crate::uar::runtime::native_skills::search_tools::{SEARCH_TOOLS_NAME, SearchToolsTool};
                     let mut current = orchestrator.assembled_descriptors().await?;
                     if search_registered { current.remove(SEARCH_TOOLS_NAME); }
+                    // A denied host name cannot become caller-owned through offer filtering.
+                    if let Some(client) = orchestrator.resolved_turn.as_ref()
+                        .and_then(|turn| turn.client_tools())
+                        .filter(|client| !client.tools.is_empty())
+                    {
+                        let namespace = exposure.preview(&current);
+                        let collision = namespace.visible().keys().map(String::as_str)
+                            .chain(namespace.has_deferred().then_some(SEARCH_TOOLS_NAME))
+                            .find(|name| client.owns(name));
+                        if let Some(name) = collision {
+                            return Err(crate::uar::runtime::turn::contributors::AssemblyError::ToolChanged {
+                                name: name.to_owned(),
+                            }.into());
+                        }
+                    }
+                    let current = orchestrator.tool_offer_policy.filter(current).await;
                     let snapshot = exposure.project_with_preflight(&current, orchestrator.mcp_preflight.clone());
                     let mut visible = snapshot.visible().clone();
-                    if snapshot.has_deferred() {
+                    if snapshot.has_deferred() && orchestrator.tool_offer_policy.allows_search().await {
                         if !search_registered {
                             if current.contains_key(SEARCH_TOOLS_NAME) {
                                 return Err(ToolCollision { provider_name: SEARCH_TOOLS_NAME.to_owned() }.into());
@@ -3417,7 +3505,12 @@ impl Orchestrator {
                     Ok(visible) => Arc::new(visible),
                     Err(error) => {
                         yield NormalizedEvent::Error {
-                            message: error.to_string(), code: Some("TOOL_ASSEMBLY_FAILED".to_string()),
+                            message: error.to_string(),
+                            code: Some(if error.is::<crate::uar::runtime::turn::contributors::AssemblyError>() {
+                                "TURN_ASSEMBLY_REJECTED"
+                            } else {
+                                "TOOL_ASSEMBLY_FAILED"
+                            }.to_string()),
                         };
                         break;
                     }

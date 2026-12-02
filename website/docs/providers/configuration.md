@@ -25,7 +25,7 @@ registry.
 Native packages can seed the local proxy, Kimi K3, MiniMax M3,
 `alibaba/qwen3.8-max`, GLM, and
 Moonshot from an allowlisted service environment. See [Native
-services](/docs/native-services); bootstrap never overwrites an existing YAML
+services](../native-services/index.md); bootstrap never overwrites an existing YAML
 provider ID or database-backed provider/default-model choice, apart from the
 documented exact migration of the obsolete native Qwen 3.7 selection and seed.
 
@@ -125,5 +125,5 @@ merely because a file on disk changed.
 
 Configuration evidence does not transfer between profiles or deployments. Read
 [Select models](/docs/providers/models) next, then [configure prompt
-caching](/docs/providers/prompt-caching) for provider-specific cache behavior
+caching](./prompt-caching.md) for provider-specific cache behavior
 and precedence.

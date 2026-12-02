@@ -2,6 +2,7 @@ import type { PresentationSelection } from "../presentation-assignments/contract
 
 export const CONFIGURED_PROVIDER_ENTITY = "ConfiguredProvider" as const;
 export const CONFIGURED_MODEL_ENTITY = "ConfiguredModel" as const;
+export const SESSION_MODEL_CHOICE_ENTITY = "SessionModelChoice" as const;
 export const AGENT_SESSION_ENTITY = "AgentSession" as const;
 export const AGENT_SESSION_DRAFT_ENTITY = "AgentSessionDraft" as const;
 export const SESSION_PROMPT_CACHING_ENTITY = "SessionPromptCaching" as const;

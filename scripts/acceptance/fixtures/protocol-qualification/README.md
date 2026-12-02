@@ -1,5 +1,7 @@
 # Bounded independent protocol and artifact fixtures
 
+> **Current authority:** [Local verification](https://prometheus-ags.github.io/universal-agent-runtime/docs/history/local-verification)
+
 Source-authored only. No install, compiler, import, subprocess, Docker, peer or API operation has run while these files were authored. Run them only inside the explicitly approved final whole-set batch. They extend the existing Cucumber framework; they are not a second global acceptance runner.
 
 ## Source identity and independent counterparts

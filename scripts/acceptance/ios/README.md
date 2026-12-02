@@ -1,5 +1,7 @@
 # Actual embedded iOS simulator acceptance
 
+> **Current authority:** [Local verification](https://prometheus-ags.github.io/universal-agent-runtime/docs/history/local-verification)
+
 Gate CLOSED. These are authored sources, not a simulator result. No simulator,
 Cargo, Xcode, syntax checker, or acceptance command has run for this harness.
 The SDK staticlib example links `embedded-mobile` plus the existing

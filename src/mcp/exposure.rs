@@ -76,6 +76,24 @@ impl McpExposureSnapshot {
 }
 
 impl McpToolExposure {
+    /// Inspect the current step's namespace without publishing the unfiltered discovery catalog.
+    pub(crate) fn preview(
+        &self,
+        descriptors: &BTreeMap<String, Arc<ToolDescriptor>>,
+    ) -> McpExposureSnapshot {
+        let selected = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .selected
+            .clone();
+        Self(Arc::new(RwLock::new(DiscoveryState {
+            selected,
+            ..DiscoveryState::default()
+        })))
+        .project(descriptors)
+    }
+
     /// Freeze one host-authorized descriptor set, rechecking earlier selections.
     /// Newest search results take priority; remaining eager slots use name order.
     /// Removed or changed descriptors lose prior selection, without fallback.

@@ -11,16 +11,30 @@ bytes, a document, or an ingestion job are committed. A successful connection,
 health response, writable account, replica count, or later environment change
 does not upgrade that captured eligibility.
 
-The server starts durable discovery alongside the ingestion pool. It scans on startup and every five seconds, and a successful upload sends an optional wake notification. Queue saturation or process death cannot remove the committed job. Acceptance without an available worker is intentional: processing begins when a compatible worker starts against that database.
+The ingestion pool checks for due work at startup, on an upload notification,
+when a worker completes, and when the next scheduled retry becomes due. Both
+PostgreSQL and SurrealDB calculate that delay against the database clock. A
+schedule-read failure triggers another attempt after one second. Committed
+jobs survive queue saturation and process restarts. A compatible worker can
+pick up an upload accepted while the pool was unavailable.
 
 ## Job state and recovery
 
-With the existing authenticated `/api/uar/knowledge-bases` prefix:
+The same owner-scoped routes are mounted at `/api/uar/knowledge-bases` and
+`/api/knowledge`.
 
 - `POST /{kb}/documents` accepts multipart field `file` and returns the existing document response.
 - `GET /{kb}/documents/{document}/ingestion` returns job metadata: state, attempts, generation, retry timestamp, and last error. It never returns source bytes.
+- `GET /{kb}/documents/{document}/ingestion/events` streams job status. After a stream gap, reread the durable job.
 - `POST /{kb}/documents/{document}/retry` resets a failed or retryable job to pending, using its retained source bytes and a new generation. Concurrent changes return 409.
+- `POST /{kb}/documents/{document}/supersede` with `{"source_revision":1}` marks an indexed immutable upload obsolete. The returned job stays indexed with `source_freshness.state` set to `superseded`. Its owner can still inspect the source behind a historical claim. Upload and index a replacement as a separate document.
 - `DELETE /{kb}/documents/{document}` cancels work by atomically deleting the source/job, document and chunks. Deleting the KB applies the same revocation to all its documents.
+
+If a changed embedding model requires a new index, regenerate the knowledge
+base from the retained source and check retrieval after completion. Chat can
+use neighboring passages in a current indexed generation. The claim assessment
+distinguishes current support from evidence available only in superseded
+material. [Retry and regenerate](../../website/docs/knowledge/overview.md#retry-an-upload-or-mark-a-source-obsolete) · [Read a claim assessment](../../website/docs/rag/intro.md#read-a-claim-assessment)
 
 Jobs progress from pending to processing and then indexed. Deterministic extraction rejection, including invalid document structure, missing extraction configuration, or an empty chunk set, becomes failed immediately. Other processing failures keep their existing retry delay of 30 seconds multiplied by the attempt number. The fifth failed attempt becomes terminal. The job metadata distinguishes retryable from failed, and the terminal document status includes the error. An explicit retry begins a new bounded attempt sequence after the operator repairs extraction or embedding configuration. Startup reconciliation marks legacy pending/processing metadata without retained bytes as failed with `source_bytes_missing: reupload required`. Those records need a new upload.
 

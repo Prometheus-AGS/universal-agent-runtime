@@ -77,6 +77,29 @@ function mutate(name, operation, expected) {
 const readManifest = (state) => JSON.parse(readFileSync(join(state.root, "docs/publication/readme-estate.json"), "utf8"));
 const saveManifest = (state, manifest) => writeJson(state.root, "docs/publication/readme-estate.json", manifest);
 
+function addPrivateEvidence(state) {
+  const path = ".prometheus/evidence/README.md";
+  const body = "# Retained evidence\n";
+  write(state.root, path, body);
+  state.tracked.push(path);
+  writeJson(state.root, "docs/publication/sources.json", {rules: [
+    {selector: {paths: [path]}, disposition: "private-synthesis-only", publicationMode: "synthesis"},
+  ]});
+  const manifest = readManifest(state);
+  manifest.entries.push({path, kind: "private-evidence", status: "historical", owner: "fixture",
+    action: "exclude", authority: "/docs/intro", sha256: hash(body), profiles: []});
+  saveManifest(state, manifest);
+}
+
+mutate("private README publication classification", (state) => {
+  addPrivateEvidence(state);
+  writeJson(state.root, "docs/publication/sources.json", {rules: []});
+}, "private synthesis source rule");
+mutate("private README evidence mutation", (state) => {
+  addPrivateEvidence(state);
+  write(state.root, ".prometheus/evidence/README.md", "replacement evidence");
+}, "private evidence README hash differs");
+
 mutate("denominator drift", (state) => state.tracked.push("new/README.md"), "README ownership missing");
 mutate("duplicate ownership", (state) => {
   const manifest = readManifest(state);
@@ -102,6 +125,7 @@ mutate("routine GitHub tests", (state) => write(state.root, "docs/current/README
 
 const valid = fixture();
 try {
+  addPrivateEvidence(valid);
   const result = validateReadmeEstate({ root: valid.root, trackedReadmes: valid.tracked });
   if (result.failures.length) throw new Error(`complete fixture failed: ${JSON.stringify(result.failures)}`);
   console.log("PASS positive control: complete README estate");

@@ -1,5 +1,7 @@
 # Local embedding lifecycle fixture inputs
 
+> **Current authority:** [Local verification](https://prometheus-ags.github.io/universal-agent-runtime/docs/history/local-verification)
+
 `embedding_lifecycle_failover` consumes these documents while it drives the
 production local embedding implementation. They deliberately contain no model
 weights, credentials, endpoints, or personal configuration.

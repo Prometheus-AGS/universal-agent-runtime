@@ -3,6 +3,7 @@ import { ChevronRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useSettingsTypesMeta } from "../model/use-settings-types-meta";
+import { ConfigReloadWarning } from "./config-reload-warning";
 import { GenericSchemaPanel } from "./generic-schema-panel";
 import {
   CATEGORIES,
@@ -83,6 +84,7 @@ export const SettingsPage: FC = () => {
 
       {/* Content */}
       <section aria-label="Settings detail" className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        <ConfigReloadWarning />
         {PANEL_MAP[active]?.() ??
           (activeItem ? (
             <GenericSchemaPanel

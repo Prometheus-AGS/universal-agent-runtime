@@ -67,10 +67,44 @@ The knowledge resource is mounted at `/api/knowledge`:
 | Run | `POST /v1/chat/completions` with the same session identifier | A genuine model response through the selected conversation. |
 | Inspect provenance | Stream the run/chat response | Knowledge-base/document citation events and source identity. |
 
-The search and chat paths share the hardened retrieval pipeline: query
-decomposition, per-query retrieval, deduplication, verification annotation,
-result limiting, and a `rag.retrieval.decision` audit record occur before
-context injection.
+Search and chat both decompose the query, deduplicate matching chunks and limit
+the result count. The search API returns vector-ranked matches. In RC.7, chat
+can also select a qualifying neighboring chunk from the same indexed document.
+For example, a search might locate a policy heading while the next chunk
+contains its exception. The two results can therefore differ. See
+[how chat selects and cites evidence](../rag/intro.md).
+
+## Retry an upload or mark a source obsolete
+
+Read `GET /api/knowledge/{kb_id}/documents/{doc_id}/ingestion` for the durable
+job's state, attempt count, generation, and last error. Its `/events` subroute
+streams owner-scoped updates. After a stream gap, read the job again. An
+upload's `202` response means UAR committed the immutable bytes, document and
+job. PostgreSQL and SurrealDB workers read due jobs and the next retry delay
+from the database clock. When a transient processing failure schedules a
+retry, the job remains available across a worker restart. Wait for `indexed`
+before testing a fact from the file.
+
+* **Processing failed.** Correct the cause shown in the job, then send
+  `POST /api/knowledge/{kb_id}/documents/{doc_id}/retry` to retry the committed
+  bytes. The route accepts jobs in `failed` or `retryable`. For a failed
+  regeneration, retry through the knowledge base's `/regeneration` route.
+* **The embedding model changed.** Start regeneration with
+  `POST /api/knowledge/{kb_id}/regeneration` and poll the same URL with
+  `GET`. After completion, search again for a fact from the original document.
+  A matching vector width alone cannot establish that two models use the same
+  embedding space.
+* **A newer document replaces an indexed source.** Upload and index the
+  replacement. On the old document, send
+  `POST /api/knowledge/{kb_id}/documents/{doc_id}/supersede` with the JSON
+  body `{"source_revision":1}`. Each immutable upload currently has source
+  revision 1. The job stays indexed and its `source_freshness.state` becomes
+  `superseded`. Repeating the same request returns the saved state. If the
+  server returns `409`, reread the job and check its state and revision.
+
+Supersession preserves the original for its owner. Chat can explain that an
+older source supported an answer when the current material does not. Deleting
+the document instead removes its chunks. [RC.7 knowledge API](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f937f9d6a8ed263cac91675eef398e5d5b/src/uar/api/knowledge.rs)
 
 ## RC3 ingestion verification
 
@@ -79,7 +113,7 @@ document. For local English OCR, enable `kreuzberg.ocr_enabled` and use a readab
 scan. The Linux image supplies pinned English data. Require terminal failure
 without an indexed generation for malformed or empty extraction. Rebuild indexes
 when replacing an embedding model, even if vector width matches. See
-[RC3 document and embedding checks](../release-candidate.md#index-documents-embed-data-and-use-memory).
+[RC3 document and embedding checks](../release-candidate-rc4.md#index-documents-embed-data-and-use-memory).
 
 ## Durable authority and live state
 

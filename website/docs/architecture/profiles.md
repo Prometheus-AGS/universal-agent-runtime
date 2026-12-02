@@ -57,7 +57,7 @@ The RC3 Linux amd64 image builds `server-full,postgres-backend`. Its default
 storage is embedded SurrealDB 4.0.0 on SurrealKV. PostgreSQL 18 has a separate
 capability boundary. Read `/api/uar/persistence/capabilities` on the running
 instance before choosing team or checkpoint workflows. See
-[the RC3 user guide](../release-candidate.md).
+[the RC3 user guide](../release-candidate-rc4.md).
 
 ## `embedded-mobile`
 

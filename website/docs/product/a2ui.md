@@ -25,7 +25,7 @@ shared React surface renderer.
 
 Use the original interaction receipt to recover an action with a lost response.
 The source surface generation and semantic input remain part of its identity.
-See [RC3 action recovery](../release-candidate.md#recover-chat-turns-and-a2ui-actions)
+See [RC3 action recovery](../release-candidate-rc4.md#recover-chat-turns-and-a2ui-actions)
 for stale-generation and duplicate-effect controls.
 
 ```mermaid

@@ -1,5 +1,7 @@
 # Illustrative collaboration examples
 
+> **Current authority:** [Agent delegation](https://prometheus-ags.github.io/universal-agent-runtime/docs/architecture/delegation)
+
 Status: documentation fixtures for the official draft. These examples do not install agents, issue commands or publish external content. Marketing/design execution and executive representation are later roadmap items; examples define interoperable authoring shape only.
 
 | Directory / file | Story | Schema |

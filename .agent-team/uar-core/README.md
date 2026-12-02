@@ -1,5 +1,7 @@
 # UAR core team
 
+> **Current authority:** [Contributing guide](https://prometheus-ags.github.io/universal-agent-runtime/docs/contributing/intro)
+
 Seven project-local roles support bounded work on Universal Agent Runtime. Start with one lead and add specialists only for independent work. The default concurrency budget is three active agents, with a maximum of four, including the lead. This is team policy; native scheduler limits and permissions remain authoritative.
 
 | Role | Responsibility |

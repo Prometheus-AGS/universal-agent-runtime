@@ -1,5 +1,7 @@
 # Behavior: prompt the default agent
 
+> **Current authority:** [Local verification](https://prometheus-ags.github.io/universal-agent-runtime/docs/history/local-verification)
+
 **Given** UAR is running with a real provider/model configured and verified in UAR settings.  
 **When** a user sends the default agent a simple arithmetic prompt.  
 **Then** it returns HTTP 200 and the correct answer.

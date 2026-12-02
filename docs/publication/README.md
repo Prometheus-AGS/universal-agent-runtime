@@ -38,9 +38,19 @@ current_authority: /docs/architecture
 
 The page body is reviewed synthesis. Do not paste `.prometheus` records, KBD events, session or conversation logs, wiki entries, machine-local paths, credentials, or private-key material into public Markdown or assets.
 
+List repository paths under `source_records`. Put upstream URLs under
+`external_references` and link them in the page body so readers can consult
+the original documentation.
+
 ## README ownership
 
 UAR-owned READMEs describe their local package or directory and link to the portal for broader guidance. The iterative-evolver READMEs are generated mirrors; update their declared source and regenerate. Files beneath `vendor/` are third-party content and remain semantically unchanged.
+
+A retained evidence README uses the `private-evidence` entry in
+`readme-estate.json`. Record its SHA-256 and historical owner, select
+`exclude`, and classify the path as `private-synthesis-only` with
+`publicationMode` set to `synthesis` in `sources.json`. This preserves the
+original and lets the publication gate reject copies in public assets.
 
 ## Local verification
 

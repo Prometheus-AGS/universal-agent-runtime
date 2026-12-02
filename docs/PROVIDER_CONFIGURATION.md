@@ -340,8 +340,10 @@ If persistence is **disabled**, provider API calls still update the in-memory re
 
 **The system default** is the default provider plus that provider's `default_model`. Change it in the console from the *System default model* panel at the top of **Providers** (or the command palette action *Change system default model*). The console saves the provider's `default_model` with `PUT /api/uar/providers/{id}`, then calls `POST /api/uar/providers/{id}/default`. The change applies to the next turn without a restart; the console shows it as `live` only after the runtime acknowledges.
 
-- `POST /api/uar/providers/{id}/default` is the only writer of `llm.default_provider`. The settings API refuses that key with `422 unsupported_setting` (single PUT, bulk PUT and reset). A bulk settings save that includes it is refused as a whole.
+- Use `POST /api/uar/providers/{id}/default` to change `llm.default_provider` through the API. The general settings API refuses that key with `422 unsupported_setting` (single PUT, bulk PUT and reset). A bulk settings save that includes it is refused as a whole.
 - A disabled provider cannot become the default (`409`, `Provider '<id>' is disabled`); an unknown provider returns `404`.
+
+A standalone local server listening on loopback with PostgreSQL can switch the default by editing the watched YAML `llm.model` from one configured provider to another. Both providers must already be declared in YAML, and the destination model must be that provider's verified default. The watcher updates only a row still marked config-owned. A rejected edit or failed provider activation keeps the previous route and shows a warning in Settings. The activation check resolves the verified destination and probes `/models` for explicit literal-loopback endpoints before publishing the default. This path does not cover same-provider model edits, provider removal, remote deployments, or other stores.
 
 **Which model a turn uses**, first match wins:
 

@@ -1,5 +1,7 @@
 # Illustrative protocol and recovery traces
 
+> **Current authority:** [Agent delegation](https://prometheus-ags.github.io/universal-agent-runtime/docs/architecture/delegation)
+
 These eight JSONL documents are **authored expected behavior**, not captured traffic, integration results or certification. No application was executed to produce them. IDs, timestamps, task outcomes and fixture authority statements are fictional. They contain no real grants, keys, user content or published issue.
 
 Each line follows [trace-row.schema.json](../schemas/trace-row.schema.json): `scenario`, sequential fixture `step`, `channel`, object `frame` and optional `notes`. The wrapper is not a protocol envelope and MUST NOT be sent over AG-UI, A2UI or A2A. Channel selection means:

@@ -1,5 +1,7 @@
 # Independent memory provider-boundary fixture
 
+> **Current authority:** [Local verification](https://prometheus-ags.github.io/universal-agent-runtime/docs/history/local-verification)
+
 Authored only. ALL validation is CLOSED until the whole-set implementation and
 operator's explicit named final batch. Nothing here starts a service or grants
 permission to execute a peer, Cucumber, API call, build, import or probe.

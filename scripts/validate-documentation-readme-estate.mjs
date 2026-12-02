@@ -5,10 +5,11 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { findRule } from "./validate-documentation-publication.mjs";
 
 const scriptPath = fileURLToPath(import.meta.url);
 const defaultRoot = resolve(dirname(scriptPath), "..");
-const allowedKinds = new Set(["root", "uar-owned", "generated-mirror", "vendored"]);
+const allowedKinds = new Set(["root", "uar-owned", "generated-mirror", "vendored", "private-evidence"]);
 const allowedStatuses = new Set(["current", "historical"]);
 const allowedActions = new Set(["reconcile", "replace-placeholder", "preserve-with-banner", "regenerate", "exclude"]);
 const allowedProfiles = new Set(["server-full", "minimal", "embedded-mobile"]);
@@ -48,7 +49,7 @@ function walk(root, directory) {
 }
 
 function trackedReadmePaths(root) {
-  const output = execFileSync("git", ["ls-files", "-z"], { cwd: root });
+  const output = execFileSync("git", ["ls-files", "-z"], { cwd: root, maxBuffer: 8 * 1024 * 1024 });
   return output
     .toString("utf8")
     .split("\0")
@@ -113,6 +114,8 @@ export function validateReadmeEstate({ root = defaultRoot, trackedReadmes = null
 
   const portalRoutes = docusaurusRoutes(resolvedRoot);
   const documents = routeDocuments(resolvedRoot);
+  const sourceRules = entries.some((entry) => entry.kind === "private-evidence")
+    ? readJson(resolvedRoot, "docs/publication/sources.json").rules : [];
   for (const entry of entries) {
     const absolute = join(resolvedRoot, entry.path ?? "");
     if (!existsSync(absolute)) {
@@ -134,6 +137,14 @@ export function validateReadmeEstate({ root = defaultRoot, trackedReadmes = null
     }
 
     const body = readFileSync(absolute, "utf8");
+    if (entry.kind === "private-evidence") {
+      const rule = findRule(entry.path, sourceRules).rule;
+      if (rule?.disposition !== "private-synthesis-only" || rule.publicationMode !== "synthesis"
+        || entry.action !== "exclude" || entry.status !== "historical") {
+        failures.push(`${entry.path}: private evidence requires historical exclusion and a private synthesis source rule`);
+      }
+      if (sha256(readFileSync(absolute)) !== entry.sha256) failures.push(`${entry.path}: private evidence README hash differs`);
+    }
     if (["root", "uar-owned"].includes(entry.kind)) {
       for (const [pattern, label] of unsafePatterns) {
         pattern.lastIndex = 0;

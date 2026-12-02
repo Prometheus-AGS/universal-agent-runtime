@@ -136,17 +136,23 @@ tokens by hand.
 
 | Env Var | Default | Description |
 |---|---|---|
-| `UAR_PERSISTENCE__PROVIDER` | `postgres` | `postgres` or `surreal` |
-| `UAR_PERSISTENCE__DATABASE_URL` | — | Database connection string |
+| `UAR_PERSISTENCE__PROVIDER` | `surreal` | `surreal` or `postgres` (requires a build with `postgres-backend`) |
+| `UAR_PERSISTENCE__DATABASE_URL` | `surrealkv://./data/uar.db` | Application datastore. Use an explicit location when the service working directory can change. |
 | `DATABASE_URL` | — | Alias for `UAR_PERSISTENCE__DATABASE_URL` |
 | `REDIS_URL` | `redis://localhost:6379` | Redis connection string |
+
+For an RC.6 installation, take a consistent backup before the first RC.7
+start. PostgreSQL applies the protected-checkpoint SQLx migration and SurrealDB
+initializes the corresponding tables in the configured database. The upgrade
+guide describes how to check the restored run history and the new checkpoint
+records. [RC.6 to RC.7 storage changes](../website/docs/upgrade-guide.md#upgrade-from-140-rc6-to-rc7)
 
 ### Memory System
 
 | Env Var | Default | Description |
 |---|---|---|
 | `UAR_MEMORY__ENABLED` | `false` | Enable the memory subsystem |
-| `UAR_MEMORY__PROVIDER` | `postgres` | Storage backend for memory |
+| `UAR_MEMORY__DB_PATH` | `./data/memory.db` | Embedded SurrealKV directory for the optional memory subsystem |
 
 ---
 
@@ -262,6 +268,14 @@ providers:
 ```
 
 At runtime, `ProviderRegistry.register_custom_provider()` merges your config with catalog data — model lists, display names, and base URLs from the catalog fill in any gaps you leave blank.
+
+On a standalone local PostgreSQL server listening on loopback, a watched
+YAML edit to `llm.model` can switch the default between two already-configured
+providers. The stored default must still belong to configuration and the target
+model must be the new provider's configured default. If activation fails, the
+previous route remains available. Inspect `GET /api/config/reload-status` and
+confirm which provider serves the next turn in a conversation that inherits
+the default. [Live provider switch and recovery](../website/docs/configuration.md#switch-a-configuration-owned-provider-on-local-postgresql)
 
 See [docs/PROVIDER_CONFIGURATION.md](PROVIDER_CONFIGURATION.md) for the full provider reference.
 

@@ -105,6 +105,7 @@ function ModelOverrideControl({
         Model Override
       </Label>
       <ModelPicker
+        source="session"
         id="model-override"
         testId="session-config-model-trigger"
         ariaLabel="Model override"

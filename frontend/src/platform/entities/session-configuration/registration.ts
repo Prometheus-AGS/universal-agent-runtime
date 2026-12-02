@@ -13,6 +13,7 @@ import {
   AGENT_SESSION_ENTITY,
   CONFIGURED_MODEL_ENTITY,
   CONFIGURED_PROVIDER_ENTITY,
+  SESSION_MODEL_CHOICE_ENTITY,
   SESSION_PROMPT_CACHING_ENTITY,
 } from "./contracts";
 import { SESSION_EFFECTIVE_MODEL_ENTITY } from "./effective-model";
@@ -24,11 +25,13 @@ import type {
 import {
   fetchAgentSessionConfig,
   fetchConfiguredProvidersForEntities,
+  fetchSessionModelChoices,
 } from "./api/session-configuration-api";
 
 export const SESSION_CONFIGURATION_REMOTE_ENTITY_TYPES = [
   CONFIGURED_PROVIDER_ENTITY,
   CONFIGURED_MODEL_ENTITY,
+  SESSION_MODEL_CHOICE_ENTITY,
   AGENT_SESSION_ENTITY,
 ] as const;
 
@@ -102,6 +105,15 @@ const configuredModelTransport: EntityTransport<ConfiguredModel> = {
   },
 };
 
+const sessionModelChoiceTransport: EntityTransport<ConfiguredModel> = {
+  identify: (model) => model.id,
+  authoritative: false,
+  list: async ({ signal }) => {
+    const rows = await fetchSessionModelChoices(signal);
+    return { rows, total: rows.length, nextCursor: null };
+  },
+};
+
 const agentSessionTransport: EntityTransport<AgentSession> = {
   identify: (session) => session.id,
   authoritative: false,
@@ -119,6 +131,7 @@ export function registerSessionConfigurationEntities(): void {
 
   registerSchema({ type: CONFIGURED_PROVIDER_ENTITY });
   registerSchema({ type: CONFIGURED_MODEL_ENTITY });
+  registerSchema({ type: SESSION_MODEL_CHOICE_ENTITY });
   registerSchema({ type: AGENT_SESSION_DRAFT_ENTITY });
   registerSchema({ type: SESSION_PROMPT_CACHING_ENTITY });
   registerSchema({ type: SESSION_EFFECTIVE_MODEL_ENTITY });
@@ -127,6 +140,7 @@ export function registerSessionConfigurationEntities(): void {
     configuredProviderTransport,
   );
   registerEntityTransport(CONFIGURED_MODEL_ENTITY, configuredModelTransport);
+  registerEntityTransport(SESSION_MODEL_CHOICE_ENTITY, sessionModelChoiceTransport);
   registerEntityTransport(AGENT_SESSION_ENTITY, agentSessionTransport);
   registered = true;
 }

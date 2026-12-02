@@ -786,7 +786,7 @@ pub(crate) async fn reduce_history_with_governance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::{MessageContent, MessageRole, ToolCall, ToolCallFunction};
+    use crate::llm::{MessageContent, ToolCall, ToolCallFunction};
 
     fn msg(role: MessageRole, s: &str) -> Message {
         Message {

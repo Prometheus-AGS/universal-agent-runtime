@@ -62,6 +62,10 @@ export default defineConfig({
                 target: process.env.UAR_BACKEND_URL ?? "http://127.0.0.1:1906",
                 changeOrigin: true,
             },
+            "/v1/models": {
+                target: process.env.UAR_BACKEND_URL ?? "http://127.0.0.1:1906",
+                changeOrigin: true,
+            },
             "/healthz": {
                 target: process.env.UAR_BACKEND_URL ?? "http://127.0.0.1:1906",
                 changeOrigin: true,

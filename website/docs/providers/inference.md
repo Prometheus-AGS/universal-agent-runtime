@@ -45,6 +45,18 @@ Failures remain visible: invalid model IDs return `404`; malformed input returns
 `400`; provider initialization, credential, timeout, and upstream failures do
 not become successful completion objects.
 
+## Verify a Groq model with a slash in its name
+
+For provider `groq` and model `openai/gpt-oss-120b`, use **`groq/openai/gpt-oss-120b`** as the UAR route. In provider Settings, keep the model ID **`openai/gpt-oss-120b`**, including its namespace. Verify that model, then select the full UAR route for a fresh text turn.
+
+Two Intel observations on backend `506fb5c2` cover different parts of this path. An isolated recording peer saw the literal model ID and the verifier's catalog-derived output cap of 65,536. Separately, the installed user-only browser session completed a fresh Groq turn with no tools and retained the reply **Hello** in history. The wire capture came from the recording peer. The live run established the selected destination and reply.
+
+## Use a text model when tool execution is denied
+
+When the effective policy forbids tool execution, a text chat can use a model without tool-call support. UAR removes the denied tools before checking the model's required capabilities. Keep the model's actual tool capability and the operator's policy when configuring this route.
+
+The installed Intel backend `38445e46` admitted zero tool definitions for a user-only chat on `local-openai-proxy/gpt-6.2-sol`. The user received a reply, and its run ID matched the saved history. The proxy did not expose its final serialized tool count or physical upstream send count. These observations qualify the named Intel installations. The combined release package needs its own installation evidence. [Select the conversation model](../product/chat.md#choose-a-model-as-an-ordinary-user).
+
 ## Capability, fallback and usage checks in RC3
 
 Verify the actual chosen route with the provider request and returned run
@@ -52,7 +64,7 @@ evidence. An inherited verified chat model can take an authorized pre-output
 fallback. A fixed target remains constrained. The runtime checks the
 destination’s capabilities and recompiles its budgets before dispatch. Preserve
 reported usage, reported zero, and unavailable usage as distinct results.
-See [RC3 routing and image verification](../release-candidate.md#send-images-and-constrain-model-routing).
+See [RC3 routing and image verification](../release-candidate-rc4.md#send-images-and-constrain-model-routing).
 
 ## Packaged UI workflow
 

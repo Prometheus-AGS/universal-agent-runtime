@@ -48,7 +48,7 @@ manifest and use the immutable image reference for subsequent starts.
 docker pull --platform linux/amd64 ghcr.io/prometheus-ags/universal-agent-runtime@sha256:0b6d94d6a776d7de8abd00085856c68dddd12e12251750f1aab8e1f1dc79780e
 ```
 
-Follow the [RC4 setup guide](./release-candidate.md#install-and-check-the-candidate).
+Follow the [RC4 setup guide](./release-candidate-rc4.md#install-and-check-the-candidate).
 [Signed RC4 evidence](https://github.com/Prometheus-AGS/universal-agent-runtime/releases/tag/v1.4.0-rc.4).
 
 ## Source prerequisites

@@ -15,3 +15,4 @@ export * from "./teams";
 
 export * from "./a2ui-actions";
 export * from "./chat-turns";
+export * from "./config-reload";

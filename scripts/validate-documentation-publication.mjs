@@ -44,6 +44,7 @@ function getTrackedPaths(root) {
   const output = execFileSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
     cwd: root,
     encoding: "utf8",
+    maxBuffer: 8 * 1024 * 1024,
   });
   return output.split("\0").filter(Boolean).map(posix).sort();
 }
@@ -68,7 +69,7 @@ function isSelected(path, selectors = {}) {
   );
 }
 
-function findRule(path, rules) {
+export function findRule(path, rules) {
   const matches = rules.filter((rule) => selectorMatches(path, rule.selector));
   return { matches, rule: matches.length === 1 ? matches[0] : null };
 }
@@ -212,7 +213,10 @@ function validatePublicFiles(root, trackedPaths, sourceManifest, resolved, built
     if (!existsSync(absolute) || statSync(absolute).isDirectory()) continue;
     const bodyBuffer = readFileSync(absolute);
     const privateCopy = privateHashes.get(sha256(bodyBuffer));
-    if (privateCopy) failures.push(`${path}: exact copy of private-synthesis-only source (${privateCopy})`);
+    // Pages uses this empty marker. A zero-byte file has no source content to disclose.
+    const emptyPagesMarker = bodyBuffer.length === 0 && (path === "website/static/.nojekyll"
+      || (builtOutput && absolute === resolve(root, builtOutput, ".nojekyll")));
+    if (privateCopy && !emptyPagesMarker) failures.push(`${path}: exact copy of private-synthesis-only source (${privateCopy})`);
     if (!textExtensions.has(extname(path).toLowerCase()) && basename(path) !== "README.md") continue;
     const body = bodyBuffer.toString("utf8");
     for (const [pattern, label] of sanitizerRules) {

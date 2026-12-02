@@ -749,7 +749,7 @@ impl AgentToolContext {
     }
 }
 
-fn explicitly_authorizes_spawn(artifact: &AgentArtifact) -> Result<bool, AgentControlError> {
+pub(crate) fn explicitly_authorizes_spawn(artifact: &AgentArtifact) -> Result<bool, AgentControlError> {
     let extended = artifact
         .extensions
         .get("uar.run_policy")

@@ -13,7 +13,7 @@ The [canonical A2A recovery row](https://github.com/Prometheus-AGS/universal-age
 governs task identity, bounded replay/cursor gaps, cancellation and unknown
 effects. Source wire-version labels and Agent Card fields do not certify every
 optional feature or transport. Earlier independent-client results remain tied to
-their original artifacts. Use the [RC3 pilot protocol checks](../release-candidate.md#run-tools-team-tasks-and-protocol-peers)
+their original artifacts. Use the [RC3 pilot protocol checks](../release-candidate-rc4.md#run-tools-team-tasks-and-protocol-peers)
 and the [finite final checklist](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/main/docs/releases/v1.4.0-final.md).
 
 ## Boundary statement
@@ -22,46 +22,23 @@ and the [finite final checklist](https://github.com/Prometheus-AGS/universal-age
 handler.** A peer-supplied task, context, or tenant-like string is not itself a
 verified tenant identity or an authorization decision.
 
-## Current surface
+## Choose the wire interface
 
-The current source identifies its JSON-RPC types as A2A RC v1.0 and mounts:
+| Client | Discovery and transport | Operations |
+|---|---|---|
+| A2A 1.0 HTTP | `GET /.well-known/agent-card.json`, then `POST /a2a/v1/compiler` or `/a2a/v1/agents/{agent_id}` with `A2A-Version: 1.0` | `SendMessage`, `SendStreamingMessage`, `GetTask`, `ListTasks`, `CancelTask`, `SubscribeToTask` |
+| Legacy HTTP | `GET /.well-known/agent.json`, then `POST /a2a/compiler` or `/a2a/agents/{agent_id}` | `message/send`, `tasks/get`, `tasks/cancel` |
+| gRPC | Configured gRPC listener when the transport is enabled | Use the operations and types for the negotiated service version |
 
-- `GET /.well-known/agent.json` — the compiler agent card;
-- `POST /a2a/compiler` — JSON-RPC 2.0 dispatch;
-- `/a2a/registry` routes — agent and skill discovery.
+The 1.0 HTTP handler requires a verified principal and matching version. It accepts text parts and rejects unsupported push-notification operations. Registry discovery lives under `/a2a/registry`. [HTTP mounts](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/server.rs) and [1.0 wire contract](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/uar/api/a2a/v1.rs).
 
-The dispatcher implements `message/send`, `tasks/get`, and `tasks/cancel`.
-`contextId` maps to the compiler session used for a multi-turn interaction. A
-completed compilation can attach a typed descriptor artifact.
+## Follow a task across a disconnect
 
-`server-full` also enables the tonic gRPC transport on the configured gRPC
-port. Its send/get/cancel operations share the same A2A state and task store.
-The streaming method currently emits a status update rather than incremental
-compiler artifacts.
+1. Send a text message with a stable message ID to the intended registered agent. Keep the returned task ID and context ID alongside the agent and verified owner.
+2. Reconnect to the same agent with `GetTask`. For a live task, `SubscribeToTask` streams updates. For a terminal task, read the final state and artifacts with `GetTask`.
+3. If you request cancellation, inspect the resulting task metadata. `cleanup_unconfirmed` means the host lacks confirmation that all affected work stopped. Preserve the task ID and reconcile the external effect before submitting a replacement.
 
-## Verified tenant boundary
-
-When JWT authentication is required, HTTP and gRPC calls must produce a
-verified tenant claim before A2A task handling proceeds. The task store keys
-task ids and context ids by that verified tenant. Cross-tenant lookup and
-cancellation therefore return no matching task instead of mutating the owning
-tenant's task.
-
-Anonymous mode uses the unpartitioned anonymous scope and does not provide
-tenant isolation. Tenant-aware A2A task/context storage is not a blanket claim
-about every UAR table, cache, event, or API; see
-[Tenancy](../tenancy/overview.md).
-
-## Task and context lifecycle
-
-`message/send` creates a compiler session and task when no matching context is
-found, or appends a turn to the existing tenant-scoped task. `tasks/get`
-returns its current state and artifacts. `tasks/cancel` changes only a
-cancellable submitted, working, or input-required task and best-effort cancels
-the corresponding compiler session.
-
-The current task store is in-memory. Task and context lookup do not survive a
-process restart, even when other UAR resources use durable persistence.
+The 1.0 service uses owner- and agent-scoped durable bindings with a supporting backend. It correlates each turn with a root invocation and checks retained source runs before returning their content. A submitted cancellation, a terminal task and confirmed cleanup answer three different questions. An in-memory-only host cannot supply the durable recovery path. Native GRAPH-06 qualification concerns local graph delivery. Independent A2A transport and peer qualification still require their own matching artifacts. [Task recovery and cancellation](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/uar/api/a2a/thread_service.rs).
 
 ## Registry boundary
 

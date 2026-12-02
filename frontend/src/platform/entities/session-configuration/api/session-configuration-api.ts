@@ -1,8 +1,10 @@
+import { z } from "zod";
 import type { ProvidersResponse } from "@/types";
 import { presentationSelectionSchema } from "../../presentation-assignments/contracts";
 
 import type {
   AgentSessionConfig,
+  ConfiguredModel,
   PromptCachingSource,
   SessionPromptCaching,
 } from "../contracts";
@@ -114,6 +116,47 @@ export function decodeSessionPromptCaching(
     user_override: nullableBoolean(record.user_override, "user_override"),
     global_default: record.global_default,
   };
+}
+
+const sessionTargetCatalog = z.object({
+  object: z.literal("list"),
+  data: z.array(z.object({
+    id: z.string().min(1),
+    uar: z.object({
+      kind: z.string(),
+      available: z.boolean(),
+      provider_id: z.string().optional(),
+      model_id: z.string().optional(),
+      display_name: z.string().optional(),
+    }),
+    capabilities: z.object({ tool_call: z.boolean().nullish() }).optional(),
+  })),
+});
+
+export async function fetchSessionModelChoices(signal?: AbortSignal): Promise<ConfiguredModel[]> {
+  const response = await fetch("/v1/models", { signal });
+  if (!response.ok) throw new Error(`Session models fetch failed: ${response.status}`);
+  const catalog = sessionTargetCatalog.safeParse(await response.json());
+  if (!catalog.success) throw new Error("The session model catalog could not be read.");
+  const choices: ConfiguredModel[] = [];
+  for (const { id, uar, capabilities } of catalog.data.data) {
+    if (uar.kind !== "model" || !uar.available) continue;
+    if (!uar.provider_id || !uar.model_id || id !== `${uar.provider_id}/${uar.model_id}`) {
+      throw new Error("The session model catalog contains an invalid model route.");
+    }
+    choices.push({
+      id,
+      provider_id: uar.provider_id,
+      provider_name: uar.provider_id,
+      model_id: uar.model_id,
+      display_name: uar.display_name || uar.model_id,
+      enabled: true,
+      context_window: null,
+      supports_tools: capabilities?.tool_call ?? null,
+      supports_vision: null,
+    });
+  }
+  return choices;
 }
 
 export function fetchConfiguredProvidersForEntities(

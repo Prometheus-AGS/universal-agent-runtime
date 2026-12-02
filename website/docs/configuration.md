@@ -105,7 +105,9 @@ PostgreSQL. Keep provider and URL explicit for a deployment whose data location
 must not drift.
 
 PostgreSQL requires the `postgres-backend` Cargo feature. `server-full` includes
-the embedded Surreal backend through `minimal`; it does not add PostgreSQL.
+the embedded Surreal backend through `minimal`. The RC.7 release image builds
+with both `server-full` and `postgres-backend`. For another distribution, check
+which features its build selected before choosing a PostgreSQL URL.
 `embedded-mobile` selects no built-in database and requires the host to supply a
 `PersistenceLayer`.
 
@@ -149,6 +151,42 @@ guards. Listener host/port, feature-gated capabilities, database engine,
 process-level crypto provider, and other composition-root resources can require
 a controlled restart. Use the settings UI's source/drift information and verify
 the affected behavior after any change.
+
+### Switch a configuration-owned provider on local PostgreSQL
+
+RC.7 can apply a watched YAML default to the next chat turn on a standalone
+server listening on loopback, using a local deployment profile, PostgreSQL
+persistence and runtime settings. Both providers must already be configured.
+The current default in the registry and the persisted `llm.default_provider`
+must still identify the previous YAML provider. A provider selected through
+operator settings retains its precedence.
+
+1. In the watched YAML file, change `llm.model` from the current
+   `provider/model` to the second provider's ID and its configured
+   `default_model`. A change between two models of the same provider falls
+   outside this live-switch path.
+2. Save the file. UAR stages the PostgreSQL change, verifies that the new route
+   resolves, and checks the model catalog on a literal loopback HTTP(S)
+   endpoint. It commits the staged default after activation succeeds.
+3. Open **Settings** at `/admin/settings`, then send a fresh chat turn that
+   inherits the default. Compare the provider and model serving that turn
+   with the selection. An explicit conversation override takes precedence.
+
+Malformed YAML produces the reload warning `invalid_configuration`. A failed
+activation produces `provider_activation_failed` and rolls back the staged
+write. In either case the previous default remains available. The status API,
+`GET /api/config/reload-status`, returns the latest warning or `{"warning":null}`
+after a successful reload. Those warning categories apply to a reload attempt,
+so use a served turn to confirm which route is active.
+[RC.7 live provider reconciliation](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f937f9d6a8ed263cac91675eef398e5d5b/src/uar/settings/config_default.rs) · [Configuration scenarios](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f937f9d6a8ed263cac91675eef398e5d5b/scripts/behaviors/features/rc7-config-live.feature)
+
+### Read the Settings warning
+
+With **Settings** open, a failed watched-file reload displays **Configuration reload failed** and says the previous default route is still active. For `invalid_configuration`, correct the YAML and save again. For `provider_activation_failed`, check the selected default provider before saving. For `reload_unavailable`, wait until the runtime is available and save again.
+
+If Settings loses contact with the status endpoint, it labels a retained warning as **Showing the last known reload warning**. If it has no earlier warning, it reports **Couldn’t check configuration reload status**. Once the next reload succeeds, the warning clears. Send a fresh turn that inherits the default to check which provider served it.
+
+On the Intel PostgreSQL candidate `ca0c5e88`, a malformed file and a separate post-write activation failure both produced a visible Settings warning. Only the previous provider received the next turn in each case. In the valid-switch case the new provider received the turn and its reply matched across the browser, stream and saved history. These observations describe that local installation.
 
 ## Profile limits
 

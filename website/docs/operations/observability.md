@@ -39,7 +39,7 @@ The metrics recorder is process-global. UAR leaves a preinstalled host recorder
 in place. In this configuration `/metrics` returns HTTP 503 with
 `telemetry_scrape_unavailable` and `metrics_status: host_owned`. The host must
 expose its own scrape endpoint if required. Use the
-[RC3 observability checks](../release-candidate.md#read-usage-and-telemetry-correctly)
+[RC3 observability checks](../release-candidate-rc4.md#read-usage-and-telemetry-correctly)
 to verify ownership and actual exporter delivery separately.
 
 ## Structured logs

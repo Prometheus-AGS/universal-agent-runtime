@@ -7,6 +7,7 @@ import {
   AGENT_SESSION_DRAFT_ENTITY,
   AGENT_SESSION_ENTITY,
   CONFIGURED_MODEL_ENTITY,
+  SESSION_MODEL_CHOICE_ENTITY,
   SESSION_PROMPT_CACHING_ENTITY,
 } from "./contracts";
 import type {
@@ -74,8 +75,10 @@ export function useSessionPresentationMatchCount(draftId: string, search: string
   });
 }
 
-export function useConfiguredModels() {
-  return useEntities<ConfiguredModel>(CONFIGURED_MODEL_ENTITY);
+export function useConfiguredModels(source: "configured" | "session" = "configured") {
+  return useEntities<ConfiguredModel>(
+    source === "session" ? SESSION_MODEL_CHOICE_ENTITY : CONFIGURED_MODEL_ENTITY,
+  );
 }
 
 export function useAgentSession(sessionId: string): AgentSession | null {

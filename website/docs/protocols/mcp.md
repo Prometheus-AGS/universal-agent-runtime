@@ -48,6 +48,12 @@ Names prevent collisions and make provenance visible. They do not grant the
 model or agent permission to call the tool. An effective run can see only the
 filtered catalog its host and policies allow.
 
+## Discover a tool in a large catalog
+
+When a run has eligible tools whose schemas were deferred, its model can call `search_tools` with a JSON object containing a nonempty `query`. For example, a run with an authorized shipment-status tool can search for `{"query":"shipment status"}`, then use the returned name and schema in a later model step. Small catalogs can advertise the tool directly. The two paths give the host a way to limit prompt size while retaining access to authorized tools.
+
+Search is scoped to the current run and prepared server bindings. If an administrator withdraws or replaces a binding after a model sees it, the next discovery filters out the stale generation and dispatch rechecks it. Start from the fresh advertisement when diagnosing an unavailable tool. Neither a result from another run nor an earlier tool name establishes current access. These behaviors are implemented in the candidate. The GRAPH-06 checkpoint receipt does not qualify the separate large-catalog scenarios. [Discovery implementation](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/mcp/exposure.rs) and [discovery cases](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/scripts/behaviors/features/uar-mcp-deferred-discovery-544.feature).
+
 ## Execution boundary
 
 A selected call resolves the namespaced identity back to its registered server
@@ -76,7 +82,7 @@ executed.
 After cancellation, keep the exact invocation and its known or unknown effect
 disposition. Closing the transport cannot settle an unknown external effect.
 A claimed effect can prevent a clean shutdown until the trusted host has
-authoritative evidence. See [RC3 protocol checks](../release-candidate.md#run-tools-team-tasks-and-protocol-peers).
+authoritative evidence. See [RC3 protocol checks](../release-candidate-rc4.md#run-tools-team-tasks-and-protocol-peers).
 
 ## Security and configuration
 

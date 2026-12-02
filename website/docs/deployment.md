@@ -61,7 +61,7 @@ It uses embedded SurrealDB 4.0.0 on an owned SurrealKV volume by default. Keep
 its API private to the gateway, use a fresh volume for evaluation, and bind every
 functional result to its image digest and effective configuration. The existing
 remote Compose and cluster templates have separate deployment boundaries. See
-[the RC3 user guide](./release-candidate.md).
+[the RC3 user guide](./release-candidate-rc4.md).
 
 ## Docker Compose
 

@@ -1,5 +1,7 @@
 # UAR operator shell — design reference
 
+> **Current authority:** [Operator console](https://prometheus-ags.github.io/universal-agent-runtime/docs/operations/runtime-console)
+
 High-fidelity, clickable HTML prototypes for the redesigned UAR web UI and Tauri desktop shell. The
 shell is a single collapsible left sidebar plus a tabbed right inspector, matching the AI chat and agent
 tools the redesign studied. This folder is the design reference for the React 19 frontend in

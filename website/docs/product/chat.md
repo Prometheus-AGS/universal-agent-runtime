@@ -25,7 +25,7 @@ and authoritative server state remain behind UAR's governed boundary.
 For lost responses and immediate reload, reconcile the original native turn
 and read canonical session history before considering a new run. Retain ordered
 assistant segments and media. The
-[RC3 recovery procedure](../release-candidate.md#recover-chat-turns-and-a2ui-actions)
+[RC3 recovery procedure](../release-candidate-rc4.md#recover-chat-turns-and-a2ui-actions)
 shows how to test for an extra POST, provider call, or effect.
 
 ## Start a conversation
@@ -42,6 +42,14 @@ shows how to test for an extra POST, provider call, or effect.
 
 Changing an agent or session setting affects a subsequent request; it does not
 rewrite an in-flight or completed turn.
+
+## Choose a model as an ordinary user
+
+Open a conversation's session configuration and use the model picker. It reads `GET /v1/models` through the user's existing connection. A user can select an available model without access to provider administration. The picker includes available physical model entries and preserves the exact provider and model identifiers. Agent targets and unavailable entries are excluded. An empty catalog displays **No verified models are available**.
+
+Choose the model and save the conversation override. Send a fresh message and inspect the saved selection, the effective route for that run and the reply in thread history. To return to the inherited model, clear the override, save and check the route on the following turn.
+
+On the installed Intel backend `38445e46`, an ordinary user selected `local-openai-proxy/gpt-6.2-sol`. The saved model, effective conversation override and recorded destination agreed, and the new reply appeared in the same run's history. That receipt belongs to the installed backend and its served picker assets. [Provider inference and the no-tools case](../providers/inference.md#use-a-text-model-when-tool-execution-is-denied).
 
 ## State and reconnect behavior
 

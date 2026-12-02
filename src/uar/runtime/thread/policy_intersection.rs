@@ -480,26 +480,7 @@ impl ThreadPolicy {
 
         // The legacy converter lets the extension replace base allow/deny sets.
         // Delegation instead intersects both scopes so neither can erase a deny.
-        let mut base_artifact = artifact.clone();
-        base_artifact.extensions.remove("uar.run_policy");
-        let mut base = policy_from_agent_artifact(&base_artifact);
-        for id in artifact
-            .policy
-            .tools
-            .allow
-            .iter()
-            .chain(&artifact.policy.tools.deny)
-        {
-            if id != "*" {
-                validate_id(id, "artifact tools")?;
-            }
-        }
-        if artifact.policy.tools.deny.iter().any(|id| id == "*") {
-            base.tools = ResourceSelection {
-                mode: SelectionMode::None,
-                ..ResourceSelection::default()
-            };
-        }
+        let base = base_artifact_scope(artifact)?;
         let scopes = [Some(&base), extension.as_ref()];
         for scope in scopes.into_iter().flatten() {
             self.effective.skills = intersect_resources(&self.effective.skills, &scope.skills)?;
@@ -705,6 +686,53 @@ impl ThreadPolicy {
         self.artifact = narrowed;
         Ok(())
     }
+}
+
+fn base_artifact_scope(artifact: &AgentArtifact) -> Result<RunPolicy, PolicyIntersectionError> {
+    let mut base_artifact = artifact.clone();
+    base_artifact.extensions.remove("uar.run_policy");
+    let mut base = policy_from_agent_artifact(&base_artifact);
+    for id in artifact
+        .policy
+        .tools
+        .allow
+        .iter()
+        .chain(&artifact.policy.tools.deny)
+    {
+        if id != "*" {
+            validate_id(id, "artifact tools")?;
+        }
+    }
+    if artifact.policy.tools.deny.iter().any(|id| id == "*") {
+        base.tools = ResourceSelection {
+            mode: SelectionMode::None,
+            ..ResourceSelection::default()
+        };
+    }
+    Ok(base)
+}
+
+/// Root control factories have native bindings before the chosen model's credentials exist.
+pub(crate) fn root_tool_selection(
+    effective: &EffectiveRunPolicy,
+    artifact: &AgentArtifact,
+) -> Result<EffectiveResourceSelection, PolicyIntersectionError> {
+    let base = base_artifact_scope(artifact)?;
+    let extension = artifact
+        .extensions
+        .get("uar.run_policy")
+        .map(|value| strict_decode::<RunPolicy>(value, "uar.run_policy"))
+        .transpose()?;
+    let mut tools = effective.tools.clone();
+    let mut approval = effective.tool_approval;
+    for scope in [Some(&base), extension.as_ref()].into_iter().flatten() {
+        tools = intersect_resources(&tools, &scope.tools)?;
+        approval = intersect_approval(approval, scope.tool_approval)?;
+    }
+    if artifact.policy.tools.max_concurrent == 0 || approval == ToolApprovalPolicy::Deny {
+        return Ok(empty_selection());
+    }
+    Ok(tools)
 }
 
 fn intersect_resources(
