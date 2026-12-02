@@ -27,6 +27,7 @@ function createFixture({ rust = true, typescript = true } = {}) {
       "<h1>/Users/alice/build/out/a2a.rs</h1>",
     );
     writeFixture(join(root, "target", "doc", "static.files", "rustdoc.css"), "body {}");
+    writeFixture(join(root, "target", "doc", ".lock"), "");
   }
   if (typescript) {
     writeFixture(join(root, "sdks", "typescript", "docs", "api", "index.html"), "<h1>TypeScript reference</h1>");
@@ -87,6 +88,7 @@ requireControl(
     stagedRust.includes("Generated source") &&
     !stagedRust.includes("/Users/") &&
     !existsSync(join(completeRoot, "website", "build", "docs", "api", "rust", "src")) &&
+    !existsSync(join(dirname(rustOutput), ".lock")) &&
     readFileSync(typescriptOutput, "utf8").includes("TypeScript reference"),
   `exit=${complete.status}; stderr=${complete.stderr.trim()}`,
 );
