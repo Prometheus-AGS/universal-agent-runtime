@@ -9,7 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { fixturePath, parentB4Inputs } from './support/runtime-harness-parent-b4-admission.mjs';
 import { focusedGraphBuildInputs, graphFocusProjectKey } from './support/runtime-harness-graph06-admission.mjs';
-import { graphBuildInputs, graphBuildObservationPath, runGraphBuildPredecessor } from './support/runtime-harness-parent-b4-graph-builds.mjs';
+import { graphBuildInputs, graphBuildObservationPath, publishGraphVenueBuildsFromSettlements, runGraphBuildPredecessor,
+  verifyRetainedGraphIdentity, verifyRetainedGraphVenueBuilds } from './support/runtime-harness-parent-b4-graph-builds.mjs';
 
 const entry = 'scripts/behaviors/runtime-harness-graph06-builds.mjs';
 const planPath = 'target/runtime-harness-gap-closure/b4-build/focused-graph-plan.json';
@@ -24,6 +25,13 @@ const nativeStarts = [
   'linux/build-external-identity-provider',
   'macos/build-external-identity-provider',
 ];
+const productRepairOverlays = new Set([
+  entry,
+  'scripts/behaviors/support/runtime-harness-parent-b4-graph-builds.mjs',
+  'scripts/behaviors/support/runtime-harness-parent-b4-graph-native-case.mjs',
+  'scripts/behaviors/support/runtime-harness-parent-b4-graph-replay.mjs',
+  'scripts/behaviors/support/runtime-harness-parent-b4-graph-supervisor.mjs',
+]);
 
 function groupExists(pid) {
   if (!pid) return false;
@@ -185,7 +193,8 @@ function linuxWorker(rowId) {
   const fixture = JSON.parse(readFileSync(resolve(nativeSource, fixturePath)));
   const commands = plan.build.commands;
   const row = buildRows(plan, commands).find(item => item.id === rowId);
-  assert.ok(row?.id.startsWith('linux/'), 'The Linux worker received an unselected build');
+  assert.ok(row?.id.startsWith('linux/') && (plan.build.retainedIdentityPrerequisite === undefined
+    || row.id === nativeStarts[0]), 'The Linux worker received an unselected build');
   const env = plan.build.linux.workerEnvironment;
   assert.equal(env.CARGO_NET_OFFLINE, 'true');
   assert.equal(env.CARGO_HOME, '/cargo-cache');
@@ -195,17 +204,12 @@ function linuxWorker(rowId) {
     runOwned: request => runOwned(request, env, work, terminal) });
 }
 
-async function runLinux(root, row, build, work, terminal) {
-  const { daemonId, imageId, dockerTool, cargoHome, targets } = build.linux;
+async function pinnedLinuxDocker(root, { daemonId, imageId, dockerTool }, work) {
   const dockerPath = '/usr/local/bin/docker';
   assert.equal(realpathSync(dockerPath), dockerTool.path, 'Docker client path changed');
   readPinned(dockerTool.path, dockerTool.sha256);
   assert.match(daemonId, /^[a-f0-9-]{36}$/);
   assert.match(imageId, /^sha256:[a-f0-9]{64}$/);
-  const target = rowTarget(row);
-  const targetDir = privateDirectory(root, targets[target]);
-  const cacheDir = privateDirectory(root, cargoHome);
-  assert.notEqual(targetDir, cacheDir);
   const env = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: homedir() };
   const execute = promisify(execFile);
   const docker = async (args, limit, signal = work) => (await execute(dockerPath, ['--context', 'orbstack', ...args], {
@@ -217,7 +221,16 @@ async function runLinux(root, row, build, work, terminal) {
   assert.match(endpoint, /^unix:\/\/\/[^\s]+$/, 'Build context must remain local');
   assert.equal(await docker(['image', 'inspect', '--format', '{{.Id}} {{.Os}} {{.Architecture}}', imageId], 15_000),
     imageId + ' linux amd64', 'Linux image does not match the frozen amd64 build image');
+  return { docker, daemon };
+}
 
+async function runLinux(root, row, build, work, terminal) {
+  const { daemonId, imageId, cargoHome, targets } = build.linux;
+  const target = rowTarget(row);
+  const targetDir = privateDirectory(root, targets[target]);
+  const cacheDir = privateDirectory(root, cargoHome);
+  assert.notEqual(targetDir, cacheDir);
+  const { docker, daemon } = await pinnedLinuxDocker(root, build.linux, work);
   const name = 'uar-kbd-graph06-build-' + randomUUID();
   const label = 'uar.kbd.fixture=' + name;
   const idPattern = /^[a-f0-9]{64}$/;
@@ -292,6 +305,52 @@ async function runLinux(root, row, build, work, terminal) {
   return { containerId: id, containerAbsent: true, daemonId, imageId, mountSha256: sha(JSON.stringify(mounted)) };
 }
 
+async function hashFile(path, signal) {
+  const hash = createHash('sha256');
+  for await (const bytes of createReadStream(path, { signal })) hash.update(bytes);
+  return hash.digest('hex');
+}
+
+async function retainLinuxServer(root, base, linux, fixture, row, command, signal) {
+  const { receiptSha256, containment } = linux.retainedServerFull;
+  assert.equal(row.id, 'linux/build-server-full');
+  assert.ok(pin.test(containment.containerId) && containment.containerAbsent === true
+    && containment.daemonId === linux.daemonId && containment.imageId === linux.imageId,
+  'Retained Linux container does not match the pinned build venue');
+  const receiptPath = graphBuildObservationPath('linux', row.definition);
+  const receiptStat = lstatSync(base.ownedPath(receiptPath));
+  assert.ok(receiptStat.uid === process.getuid() && (receiptStat.mode & 0o077) === 0
+    && receiptStat.size > 0 && receiptStat.size <= 16 * 1024, 'Retained build receipt is not a bounded private record');
+  const { kind, lineage, observation } = base.readJson(receiptPath, receiptSha256);
+  assert.equal(kind, 'uar.b4-native-build-observation/v1');
+  assert.deepEqual(lineage, { venue: 'linux', attemptId: fixture.attemptId, contractDigest: fixture.contractDigest,
+    candidateSourceSha256: fixture.candidateSourceSha256 }, 'Retained Linux build belongs to another candidate');
+  assert.deepEqual([observation.physicalStart, observation.argv, observation.cwd, observation.exitCode,
+    observation.signal, observation.childSettled], [row.id, command.argv, command.cwd, 0, null, true],
+  'Retained Linux build did not settle cleanly with the original command');
+  const logPath = `${buildRoot}/receipts/graph-build-linux-${row.definition}.log`;
+  assert.equal(observation.logPath, logPath);
+  const logStat = lstatSync(base.ownedPath(logPath));
+  assert.ok(logStat.uid === process.getuid() && logStat.size > 0 && logStat.size <= 32 * 1024 * 1024,
+    'Retained build transcript is not a bounded owned file');
+  const transcript = base.readBound(logPath, observation.logSha256).toString('utf8');
+  const lines = transcript.replace(/\x1b\[[0-9;]*m/g, '').split(/[\r\n]+/);
+  assert.ok(lines.some(line => /^\s*Finished /.test(line)) && !lines.some(line => /^\s*(warning|error)(?:\[|:)/.test(line)),
+    'Retained Linux build transcript does not show clean Cargo completion');
+  const artifactPath = `${buildRoot}/linux/server-full/debug/universal-agent-runtime`;
+  assert.equal(observation.artifactPath, artifactPath);
+  const artifact = base.ownedPath(artifactPath);
+  const artifactStat = lstatSync(artifact);
+  assert.ok(artifactStat.isFile() && artifactStat.uid === process.getuid() && (artifactStat.mode & 0o100) !== 0,
+    'Retained Linux build artifact is not an owned executable');
+  assert.equal(await hashFile(artifact, signal), observation.artifactSha256, 'Retained Linux executable bytes changed');
+  const { docker, daemon } = await pinnedLinuxDocker(root, linux, signal);
+  assert.equal(await docker(['container', 'ls', '-aq', '--no-trunc', '--filter', 'id=' + containment.containerId], 15_000),
+    '', 'Retained Linux build container is still present');
+  assert.equal(await daemon(signal), linux.daemonId, 'Local build daemon changed during retained container verification');
+  return { physicalStart: row.id, receiptPath, sha256: receiptSha256, containment, reused: true };
+}
+
 async function verifyPreparedBuildInputs(base, plan, verifyInput) {
   const { sourceFiles, offlineCaches, build } = plan;
   const sourceBytes = verifyInput(sourceFiles.path, sourceFiles.sha256);
@@ -300,16 +359,21 @@ async function verifyPreparedBuildInputs(base, plan, verifyInput) {
   assert.equal(sources.kind, 'uar.graph06-source-file-inventory/v1');
   const cache = JSON.parse(verifyInput(offlineCaches.path, offlineCaches.sha256));
   assert.equal(cache.kind, 'uar.graph06-offline-cache-readback/v1');
-  const hashFile = async path => {
-    const hash = createHash('sha256');
-    for await (const bytes of createReadStream(path, { signal: interrupted.signal })) hash.update(bytes);
-    return hash.digest('hex');
-  };
+  const verifiesOverlays = build.retainedIdentityPrerequisite !== undefined;
+  if (verifiesOverlays) {
+    for (const name of productRepairOverlays) {
+      assert.ok(Object.hasOwn(sources.regular, name), 'The protected inventory lacks the signed overlay: ' + name);
+      verifyInput(name);
+    }
+  }
   for (const [name, expected] of Object.entries(sources.regular)) {
     const path = base.ownedPath(name);
     const info = lstatSync(path);
     assert.ok(info.isFile() && (info.mode & 0o111) === expected.execBits, 'Source file identity changed: ' + name);
-    assert.equal(await hashFile(path), expected.sha256, 'Candidate file bytes changed: ' + name);
+    // Signed fixture overlays do not change the repaired product source inventory.
+    if (verifiesOverlays && productRepairOverlays.has(name)) continue;
+    if (build.linux.retainedServerFull !== undefined && name === entry) verifyInput(name);
+    else assert.equal(await hashFile(path, interrupted.signal), expected.sha256, 'Candidate file bytes changed: ' + name);
   }
   for (const [name, link] of Object.entries(sources.links)) {
     const path = base.insideRoot(name);
@@ -320,9 +384,88 @@ async function verifyPreparedBuildInputs(base, plan, verifyInput) {
     assert.equal(expected.path, cacheDir);
     for (const [name, digest] of Object.entries(expected.inputFileHashes)) {
       const path = base.ownedPath('.native/' + venue + '/cargo/' + name);
-      assert.equal(await hashFile(path), digest, 'Staged Cargo input bytes changed: ' + name);
+      assert.equal(await hashFile(path, interrupted.signal), digest, 'Staged Cargo input bytes changed: ' + name);
     }
   }
+}
+
+async function readRetainedPrerequisite(root, base, fixture, plan, builds, rows, signal) {
+  const { gateId, stdoutSha256, result } = plan.build.retainedPrerequisite;
+  assert.ok(pin.test(gateId ?? '') && pin.test(stdoutSha256 ?? ''),
+    'Retained builds must name the previous settled gate and captured stdout');
+  const { kind, attemptId, contractDigest, candidateSourceSha256, settled, aggregates } = result;
+  assert.deepEqual([kind, attemptId, contractDigest, candidateSourceSha256],
+    ['uar.graph06-build-prerequisite/v1', fixture.attemptId, fixture.contractDigest, fixture.candidateSourceSha256],
+    'Retained build prerequisite belongs to another candidate');
+  assert.deepEqual(settled.map(row => row.physicalStart), rows.map(row => row.id),
+    'Retained build prerequisite must preserve the original physical order');
+  for (const [index, row] of settled.entries()) {
+    signal.throwIfAborted();
+    const [venue] = rows[index].id.split('/');
+    const expected = graphBuildObservationPath(venue, rows[index].definition);
+    assert.ok(row.receiptPath === expected && pin.test(row.sha256 ?? ''), 'Retained build receipt identity changed');
+    base.readBound(expected, row.sha256);
+    if (venue === 'linux') assert.ok(row.containment?.containerAbsent === true
+      && pin.test(row.containment.containerId) && row.containment.daemonId === plan.build.linux.daemonId
+      && row.containment.imageId === plan.build.linux.imageId, 'Retained Linux build containment changed');
+  }
+  const venues = Object.entries(graphBuildInputs);
+  assert.deepEqual(Object.keys(aggregates).sort(), venues.map(([, { path }]) => path).sort(),
+    'Retained graph venue aggregate paths changed');
+  for (const [venue, { path }] of venues) {
+    assert.ok(pin.test(aggregates[path] ?? ''), 'Retained graph venue aggregate is unpinned');
+    base.readBound(path, aggregates[path]);
+    await verifyRetainedGraphVenueBuilds({ root, venue, fixture, commands: builds, signal, allowRetainedIdentity: true });
+  }
+  signal.throwIfAborted();
+  return result;
+}
+
+async function retainGraphIdentities(root, fixture, plan, builds, signal) {
+  const { gateId, stdoutSha256, result } = plan.build.retainedIdentityPrerequisite;
+  const { kind, attemptId, contractDigest, candidateSourceSha256, settled, aggregates } = result;
+  assert.ok([gateId, stdoutSha256, candidateSourceSha256].every(value => typeof value === 'string' && pin.test(value))
+    && candidateSourceSha256 !== fixture.candidateSourceSha256, 'Retained identities must cite the previous build gate and source');
+  assert.deepEqual([kind, attemptId, contractDigest],
+    ['uar.graph06-build-prerequisite/v1', fixture.attemptId, fixture.contractDigest],
+    'Retained identities belong to another fixture');
+  assert.deepEqual(settled.map(row => row.physicalStart), nativeStarts,
+    'The retained prerequisite must preserve the original physical order');
+  assert.deepEqual(Object.keys(aggregates).sort(), Object.values(graphBuildInputs).map(input => input.path).sort(),
+    'The preceding native build result did not bind both venue aggregates');
+  assert.ok(Object.values(aggregates).every(value => typeof value === 'string' && pin.test(value)),
+    'The preceding native build result did not pin both venue aggregates');
+  const identities = settled.slice(2).map(row => {
+    const [venue, id] = row.physicalStart.split('/');
+    assert.equal(row.receiptPath, graphBuildObservationPath(venue, id), 'Retained identity receipt path changed');
+    assert.equal(row.reused, row.retained === undefined ? undefined : true,
+      'The previous identity result did not record how the artifact settled');
+    const retained = row.retained ?? { candidateSourceSha256, gateId, receiptSha256: row.sha256, stdoutSha256 };
+    assert.equal(retained.receiptSha256, row.sha256, 'The preceding identity result changed the original receipt');
+    if (row.retained !== undefined) {
+      assert.notEqual(retained.candidateSourceSha256, candidateSourceSha256,
+        'A reused identity must retain its original build candidate');
+      assert.notEqual(retained.gateId, gateId, 'A reused identity must retain its original build gate');
+    }
+    return { ...row, reused: true, retained };
+  });
+  for (const key of ['candidateSourceSha256', 'gateId', 'stdoutSha256']) {
+    assert.equal(identities[0].retained[key], identities[1].retained[key], 'The original identity build anchors differ');
+  }
+  // Check the original artifacts only after the signed predecessor binds both venues to one original build.
+  for (const row of identities) {
+    const [venue] = row.physicalStart.split('/');
+    await verifyRetainedGraphIdentity({ root, venue, fixture, commands: builds, signal, retainedIdentity: row.retained });
+  }
+  const { containment } = identities[0];
+  const linux = plan.build.linux;
+  assert.ok(containment?.containerAbsent === true && pin.test(containment.containerId)
+    && containment.daemonId === linux.daemonId && containment.imageId === linux.imageId,
+  'Retained Linux identity build belongs to another venue');
+  const { docker } = await pinnedLinuxDocker(root, linux, signal);
+  assert.equal(await docker(['container', 'ls', '-aq', '--no-trunc', '--filter', 'id=' + containment.containerId], 15_000),
+    '', 'Retained Linux identity build container is still present');
+  return identities;
 }
 
 async function runController() {
@@ -335,16 +478,34 @@ async function runController() {
   assert.deepEqual(plan.build.commands, builds);
   for (const file of [entry, 'scripts/behaviors/support/runtime-harness-parent-b4-admission.mjs',
     'scripts/behaviors/support/runtime-harness-parent-b4-graph-builds.mjs', 'Cargo.lock', 'rust-toolchain.toml']) verifyInput(file);
-  verifyInput('.native/linux-ort/libonnxruntime.a', plan.build.linux.ortArchiveSha256);
   const rows = buildRows(plan, builds);
-  requireVacant(base, rows, plan.build);
+  if (plan.build.retainedPrerequisite !== undefined) {
+    const result = await readRetainedPrerequisite(root, base, fixture, plan, builds, rows, interrupted.signal);
+    console.log(JSON.stringify(result));
+    return;
+  }
+  const retainsIdentities = plan.build.retainedIdentityPrerequisite !== undefined;
+  const retainsLinux = plan.build.linux.retainedServerFull !== undefined;
+  assert.ok(!retainsIdentities || !retainsLinux, 'Product repair requires two fresh server builds');
+  verifyInput('.native/linux-ort/libonnxruntime.a', plan.build.linux.ortArchiveSha256);
+  const pending = retainsIdentities ? rows.slice(0, 2) : retainsLinux ? rows.slice(1) : rows;
+  requireVacant(base, pending, plan.build);
   const env = macEnvironment(root, plan.build);
+  if (retainsLinux || retainsIdentities) assert.equal(env.RUSTC_WRAPPER, '', 'The Mac build must bypass sccache for this recovery');
   for (const path of [plan.build.linux.cargoHome, ...Object.values(plan.build.linux.targets),
     ...['receipts', 'linux/server-full/debug', 'linux/identity/debug', 'macos/server-full/debug', 'macos/identity/debug']
       .map(path => resolve(root, buildRoot, path))]) privateDirectory(root, path);
   await verifyPreparedBuildInputs(base, plan, verifyInput);
+  const identityRows = retainsIdentities
+    ? await retainGraphIdentities(root, fixture, plan, builds, interrupted.signal) : [];
   const settled = [];
-  for (const row of rows) {
+  if (retainsLinux) {
+    const row = rows[0];
+    const command = builds.find(item => item.id === row.definition);
+    const { work } = windows(row, interrupted.signal);
+    settled.push(await retainLinuxServer(root, base, plan.build.linux, fixture, row, command, work));
+  }
+  for (const row of pending) {
     const { work, terminal } = windows(row, interrupted.signal);
     const venue = row.id.split('/')[0];
     const containment = venue === 'linux' ? await runLinux(root, row, plan.build, work, terminal) : undefined;
@@ -354,6 +515,12 @@ async function runController() {
     settled.push({ physicalStart: row.id, receiptPath, sha256: sha(base.readBound(receiptPath)), ...(containment && { containment }) });
   }
   await verifyPreparedBuildInputs(base, plan, verifyInput);
+  for (const row of identityRows) {
+    const [venue] = row.physicalStart.split('/');
+    await publishGraphVenueBuildsFromSettlements({ root, venue, fixture, commands: builds,
+      signal: interrupted.signal, retainedIdentity: row.retained });
+    settled.push(row);
+  }
   const aggregates = Object.fromEntries(Object.values(graphBuildInputs).map(({ path }) => [path, sha(base.readBound(path))]));
   console.log(JSON.stringify({ kind: 'uar.graph06-build-prerequisite/v1', attemptId: fixture.attemptId,
     contractDigest: fixture.contractDigest, candidateSourceSha256: fixture.candidateSourceSha256, settled, aggregates }));

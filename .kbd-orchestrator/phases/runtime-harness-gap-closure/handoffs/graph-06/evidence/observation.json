@@ -1,0 +1,55 @@
+{
+  "attemptId": "b7631a7939d4628530e31478dc7d1eaf7fcdfe1217d72da6b2aa0cfd06e62dd5",
+  "budgetConsumption": {
+    "source": "not reported",
+    "values": {}
+  },
+  "entry": {
+    "attempted": "Verified four retained build receipts on candidate 7315234249b4466f51abec895e4b4d730ed05143e8fccd3fb05b3bdca7f6f826 and ran one focused native case and its dependent control.",
+    "evidence": "stdout-b4-prepare-graph-resume.txt sha256:d71598bb4df2da8f7e7925793f416640c96ba2a3aa6347905e6b19e1af6b3781; stderr-b4-prepare-graph-resume.txt sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855; stdout-b4-case-graph-resume.txt sha256:93fa83552a4272fe01c15227a82d0acfe2147a767ad053e131e12c30471ea3e1; stderr-b4-case-graph-resume.txt sha256:0c626700f604eca6b12b2e16a11cea168ba0a1cbbc829d33b272d978cbf38e17; stdout-b4-control-graph-resume.txt sha256:1fed6810e142b8e38849bd17e1a61f485eea8d5bd360d4a979a77efe85d2d127; stderr-b4-control-graph-resume.txt sha256:9e06ab7e6cdab2222b86b5710cb3bc9e6cabfa227de5368edadf898485d3a0d2",
+    "id": "GRAPH-06",
+    "observed": "The Mac and Linux runs reopened their exact protected checkpoints after clean restart and delivered the retained answer once under the original rule. Each retained one unchanged completed tool effect and produced zero continuation tool receipts. The dependent control rejected a repeated tool effect, missing delivery, and substituted current rules on both venues.",
+    "status": "PASS"
+  },
+  "evidenceFiles": [
+    {
+      "path": "stdout-b4-prepare-graph-resume.txt",
+      "sha256": "d71598bb4df2da8f7e7925793f416640c96ba2a3aa6347905e6b19e1af6b3781"
+    },
+    {
+      "path": "stderr-b4-prepare-graph-resume.txt",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "stdout-b4-case-graph-resume.txt",
+      "sha256": "93fa83552a4272fe01c15227a82d0acfe2147a767ad053e131e12c30471ea3e1"
+    },
+    {
+      "path": "stderr-b4-case-graph-resume.txt",
+      "sha256": "0c626700f604eca6b12b2e16a11cea168ba0a1cbbc829d33b272d978cbf38e17"
+    },
+    {
+      "path": "stdout-b4-control-graph-resume.txt",
+      "sha256": "1fed6810e142b8e38849bd17e1a61f485eea8d5bd360d4a979a77efe85d2d127"
+    },
+    {
+      "path": "stderr-b4-control-graph-resume.txt",
+      "sha256": "9e06ab7e6cdab2222b86b5710cb3bc9e6cabfa227de5368edadf898485d3a0d2"
+    }
+  ],
+  "recordedAt": "2026-12-01T17:40:44.795Z",
+  "schema": "kbd.item-observation/v1",
+  "sourceDigests": {
+    "target/runtime-harness-gap-closure/preflight/graph06-recovery.TFrIHx0f/source-tree/scripts/behaviors/runtime-harness-graph06-builds.mjs": "1a4cf617126cf96f2e9d235e10db8dace2d03b37bb9d3587f5b73689477e3297",
+    "target/runtime-harness-gap-closure/preflight/graph06-recovery.TFrIHx0f/source-tree/scripts/behaviors/support/runtime-harness-parent-b4-graph-native-case.mjs": "a11e8d1338eaafa429e35d76524d8457abf9336d9d5001571925fe4abc3511f1",
+    "target/runtime-harness-gap-closure/preflight/graph06-recovery.TFrIHx0f/source-tree/scripts/behaviors/support/runtime-harness-parent-b4-graph-replay.mjs": "040eb301c408d0b5659b6e6db5dcb2f9fd5edacb568273d4cebdb348cb27e236",
+    "target/runtime-harness-gap-closure/preflight/graph06-recovery.TFrIHx0f/source-tree/scripts/behaviors/support/runtime-harness-parent-b4-graph-resume.mjs": "55c6de866ebb8dc75475de51a7a98465e2b53d814033f69c6b8ff906afddda7b",
+    "target/runtime-harness-gap-closure/preflight/graph06-recovery.TFrIHx0f/source-tree/src/llm/orchestrator.rs": "932bb9c036b75cea417e75a6339b0984480ac321bff21054f96b0fdf2a43cdd0",
+    "target/runtime-harness-gap-closure/preflight/graph06-recovery.TFrIHx0f/source-tree/src/session/thread.rs": "f6e3bdb29352b73461552becfe586fd62ad68c28dbff55596ab930eb84add763",
+    "target/runtime-harness-gap-closure/preflight/graph06-recovery.TFrIHx0f/source-tree/src/uar/runtime/manager.rs": "de75999b9fa8b7db7676a191b0c3e4e875aa6853a21eb0bf819fafb47e42d238",
+    "target/runtime-harness-gap-closure/preflight/graph06-recovery.TFrIHx0f/source-tree/src/uar/runtime/world_state/runtime.rs": "1e8a36f3c8c542b22d008ebb1786fd01587d6259f3f11674482c8ee6e2acf6bb",
+    "target/runtime-harness-gap-closure/preflight/graph06-recovery.TFrIHx0f/source-tree/target/runtime-harness-gap-closure/b4-build/fixture-set.json": "4614be66eca597f74e617f9a3310fd972f2661e462c96dfd4a38ca9732081201",
+    "target/runtime-harness-gap-closure/preflight/graph06-recovery.TFrIHx0f/source-tree/target/runtime-harness-gap-closure/b4-build/focused-graph-plan.json": "ef3ff95496fa89dd80fcecbf85ac0dfc3bc30ab3c45a94c1e2bc5c098e8a05dc",
+    "target/runtime-harness-gap-closure/preflight/graph06-recovery.TFrIHx0f/source-tree/target/runtime-harness-gap-closure/b4-build/source-inventory.json": "7315234249b4466f51abec895e4b4d730ed05143e8fccd3fb05b3bdca7f6f826"
+  }
+}

@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { startDedicatedRuntime } from '../../acceptance/fixtures/dedicated-runtime.mjs';
 import { startProviderPeer } from './deferred-mcp-peers.mjs';
 import { startGraphAccountingToolPeer, startGraphReplayToolPeer } from './runtime-harness-parent-b4-graph-peer.mjs';
-import { observeOwnedGraphAccounting, observeOwnedGraphDenial, observeOwnedGraphSuccess, readOwnedGraphCheckpoint, readOwnedGraphResumeSourceHistory, readOwnedGraphRunRules, resumeOwnedGraphCheckpoint, runNativeGraphReplayCase } from './runtime-harness-parent-b4-graph-replay.mjs';
+import { observeOwnedGraphAccounting, observeOwnedGraphDenial, observeOwnedGraphSuccess, readOwnedGraphCheckpoint, readOwnedGraphResumeSourceHistory, readOwnedGraphRunRules, requireGraph06Response, resumeOwnedGraphCheckpoint, runNativeGraphReplayCase } from './runtime-harness-parent-b4-graph-replay.mjs';
 import { graphEngineLogTarget, graphResumeRuntimeLabel, publishGraphAccountingWitness, publishGraphDenialWitness, publishGraphResumeWitness, publishGraphTraceWitness, serveGraphReplayVenue } from './runtime-harness-parent-b4-graph-supervisor.mjs';
 import { compareRemoteGraph05, observeLocalGraphCancellation, observeOwnedUndispatchedRemote, runRemoteGraphCancellationCase } from './runtime-harness-parent-b4-graph-cancel.mjs';
 import { startGraphUndispatchedPeer } from './runtime-harness-parent-b4-graph-cancel-peer.mjs';
@@ -93,9 +93,9 @@ async function editOwnedGraphResumeRule({ baseUrl, workspaceId, signal }) {
   const url = new URL('/api/agents/orchestrator-agent', baseUrl);
   const headers = { Accept: 'application/json', 'x-uar-workspace-id': workspaceId };
   const request = { headers, signal, redirect: 'error', credentials: 'omit', cache: 'no-store' };
-  const readCatalog = async () => {
+  const readCatalog = async operation => {
     const response = await fetch(url, request);
-    assert.equal(response.status, 200, 'The owned resume fixture could not inspect its catalog entry');
+    await requireGraph06Response(response, 200, operation);
     const artifact = await response.json();
     assert.equal(artifact.id, 'orchestrator-agent');
     return artifact;
@@ -104,7 +104,7 @@ async function editOwnedGraphResumeRule({ baseUrl, workspaceId, signal }) {
     revision: artifact.extensions['uar.catalog']?.revision,
     contextStrategy: artifact.extensions['uar.run_policy']?.context_strategy,
   });
-  const original = await readCatalog();
+  const original = await readCatalog('read-catalog-after-restart');
   const beforeEdit = observeRule(original);
   assert.match(beforeEdit.revision ?? '', /^sha256:[a-f0-9]{64}$/);
   assert.deepEqual(beforeEdit.contextStrategy, { type: 'auto' });
@@ -112,9 +112,9 @@ async function editOwnedGraphResumeRule({ baseUrl, workspaceId, signal }) {
   edit.extensions['uar.run_policy'].context_strategy = { type: 'sliding_window', max_messages: 7 };
   const updated = await fetch(url, { ...request, method: 'PUT', body: JSON.stringify(edit),
     headers: { ...headers, 'If-Match': beforeEdit.revision, 'Content-Type': 'application/json' } });
-  assert.equal(updated.status, 200, 'The owned resume fixture could not save the new context rule');
+  await requireGraph06Response(updated, 200, 'save-catalog-rule');
   await updated.json();
-  const current = await readCatalog();
+  const current = await readCatalog('verify-saved-catalog-rule');
   const afterEdit = observeRule(current);
   delete edit.extensions['uar.catalog'].revision;
   delete current.extensions['uar.catalog'].revision;
@@ -637,6 +637,93 @@ export async function serveOwnedGraphAccounting(parameters) {
   }, signal);
 }
 
+// GRAPH-06 owns this dedicated loopback instance and its disposable store.
+async function enableOwnedGraphResumeGovernance(runtime, signal) {
+  const base = runtime.runtime;
+  assert.ok(base instanceof URL && base.protocol === 'http:' && base.hostname === '127.0.0.1'
+    && base.port && base.pathname === '/' && !base.username && !base.password && !base.search && !base.hash,
+  'Graph resume governance requires its direct private runtime');
+  const key = 'governance.enabled';
+  const setting = new URL(`/api/uar/settings/${key}`, base);
+  const request = { signal, redirect: 'error', credentials: 'omit', cache: 'no-store',
+    headers: { Accept: 'application/json' } };
+  const current = await fetch(setting, request);
+  assert.equal(current.status, 200, 'Graph resume governance setting was not readable');
+  const previous = await current.json();
+  assert.equal(previous.key, key, 'Graph resume governance read a different setting');
+  assert.match(previous.revision ?? '', /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/, 'Graph resume governance has no settings revision');
+  const updated = await fetch(setting, { ...request, method: 'PUT',
+    headers: { ...request.headers, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ value: true, expected_revision: previous.revision }) });
+  assert.equal(updated.status, 200, 'Graph resume governance update did not commit');
+  const result = await updated.json();
+  assert.deepEqual([result.status, result.key, result.namespace, result.setting?.key,
+    result.setting?.saved, result.setting?.effective, result.setting?.application_status],
+  ['updated', key, 'governance', key, true, true, 'effective'], 'Graph resume governance was not saved and applied');
+  assert.match(result.setting?.revision ?? '', /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/, 'Graph resume governance update has no settings revision');
+  assert.notEqual(result.setting.revision, previous.revision, 'Graph resume governance revision did not advance');
+
+  const statusUrl = new URL('/api/uar/settings/governance/status', base);
+  const readBoot = async operation => {
+    const response = await fetch(statusUrl, request);
+    await requireGraph06Response(response, 200, operation);
+    const status = await response.json();
+    assert.deepEqual([status.phase, status.effective_state, status.effective_enabled, status.jwt_required],
+      ['on', 'on', true, false], 'Graph resume requires governance On in its existing local authority context');
+    assert.match(status.boot_instance_id ?? '', /^[a-f0-9-]{36}$/, 'Graph resume governance has no boot identity');
+    return status.boot_instance_id;
+  };
+  return { readBoot, boot: await readBoot('read-source-governance-status') };
+}
+
+const checkpointLogStages = new Set([
+  'envelope_validation', 'host_save', 'store_initialization_query', 'store_initialization_statements',
+  'save_query', 'save_readback', 'save_readback_identity', 'save_transaction', 'save_conflict_readback',
+  'transaction_statement',
+]);
+const checkpointLogClasses = new Set([
+  'resume_metadata_error', 'unsupported', 'protected_metadata_invalid', 'persistence_error', 'checkpoint_conflict',
+  'executor_closed', 'predecessor_uncertain', 'admission_denied', 'execution_unavailable', 'storage_error',
+  'table_not_found', 'record_not_found', 'namespace_not_found', 'database_not_found', 'query_not_executed',
+  'query_cancelled', 'query_timed_out', 'transaction_conflict', 'query_parse_error', 'invalid_content',
+  'invalid_parameter', 'serialization_error', 'deserialization_error',
+]);
+
+async function logGraph06CheckpointFailure(runtime, venue, toolServer) {
+  let checkpoint = null;
+  let replacementMcpReconnectFailed = null;
+  if (runtime.uarLogs.length === 2) {
+    try {
+      const maximumBytes = 1024 * 1024;
+      const stream = createReadStream(runtime.uarLogs[1], { encoding: 'utf8', end: maximumBytes - 1 });
+      let log = '';
+      for await (const part of stream) log += part;
+      const failure = log.split('\n').some(line => {
+        try {
+          const { fields } = JSON.parse(line);
+          return fields?.message === 'persisted MCP server could not reconnect' && fields.server === toolServer;
+        } catch {
+          return false;
+        }
+      });
+      if (failure || stream.bytesRead < maximumBytes) replacementMcpReconnectFailed = failure;
+    } catch {
+      // A cleaned or partial boot log leaves the reconnect outcome unavailable.
+    }
+  }
+  try {
+    checkpoint = (await runtime.logEntries()).map(row => row?.fields)
+      .filter(fields => checkpointLogStages.has(fields?.checkpoint_stage)).slice(-8).map(fields => ({
+        stage: fields.checkpoint_stage,
+        errorClass: checkpointLogClasses.has(fields.checkpoint_error_class) ? fields.checkpoint_error_class : null,
+        statement: Number.isSafeInteger(fields.checkpoint_statement_index) ? fields.checkpoint_statement_index : null,
+      }));
+  } catch {
+    // A missing log must not replace the owner response failure.
+  }
+  console.error(`GRAPH-06 checkpoint runtime diagnostics ${JSON.stringify({ venue, checkpoint, replacementMcpReconnectFailed })}`);
+}
+
 async function runOwnedGraphResume({ selection, candidatePath, identityPath, workspaceId, signal }) {
   const input = `B4 resume registered graph ${randomUUID()}`;
   const answer = `The owned effect completed ${randomUUID()}.`;
@@ -659,26 +746,32 @@ async function runOwnedGraphResume({ selection, candidatePath, identityPath, wor
   let observed;
   let resumeDenial;
   let modelRequests = 0;
+  let lastModelChecks;
   try {
     provider = await startProviderPeer(({ messages, model, tools = [] }) => {
       modelRequests += 1;
       const request = JSON.stringify(messages.filter(message => message.role === 'user'));
       const index = openings.length;
-      assert.ok(index < 3 && model === destination.model && request.includes(input), 'Unexpected model work in the graph resume fixture');
+      lastModelChecks = { index, expectedModel: model === destination.model, hasOriginalInput: request.includes(input) };
+      assert.ok(index < 3 && lastModelChecks.expectedModel && lastModelChecks.hasOriginalInput,
+        'Unexpected model work in the graph resume fixture');
       const receiptId = randomUUID();
       openings.push(receiptId);
       const usage = expectedUsage[index];
       if (index === 0) {
-        assert.ok(request.includes('Routing data (JSON)'), 'Original graph did not classify the owned input');
+        lastModelChecks.routesOriginalInput = request.includes('Routing data (JSON)');
+        assert.ok(lastModelChecks.routesOriginalInput, 'Original graph did not classify the owned input');
         return { text: 'general-purpose', receiptId, usage };
       }
       if (index === 1) {
-        assert.ok(tools.some(tool => (tool.function?.name ?? tool.name) === peer.qualifiedTool), 'Original graph child did not see the owned tool');
+        lastModelChecks.advertisesTool = tools.some(tool => (tool.function?.name ?? tool.name) === peer.qualifiedTool);
+        assert.ok(lastModelChecks.advertisesTool, 'Original graph child did not see the owned tool');
         return { calls: [{ id: callId, name: peer.qualifiedTool, args: { marker } }], receiptId, usage };
       }
       const results = messages.filter(message => message.role === 'tool');
-      assert.ok(results.length === 1 && results[0].tool_call_id === callId
-        && JSON.stringify(results[0].content).includes(`Observed ${marker}`), 'Original child did not observe its completed effect');
+      lastModelChecks.hasToolResult = results.length === 1 && results[0].tool_call_id === callId
+        && JSON.stringify(results[0].content).includes(`Observed ${marker}`);
+      assert.ok(lastModelChecks.hasToolResult, 'Original child did not observe its completed effect');
       return { text: answer, receiptId, usage };
     }, { modelId: destination.model, onResponseWritten: receipt => providerReceipts.push(receipt) });
     const runtime = await startDedicatedRuntime({}, holder, {
@@ -686,40 +779,66 @@ async function runOwnedGraphResume({ selection, candidatePath, identityPath, wor
       embeddedSurreal: true, signal, toolPolicy: graphDenialPolicySource('graph-owner', peer.qualifiedTool),
       config: { ...ownedProviderConfig(provider.baseUrl, destination), server: { mcp_shared_transports_enabled: true } },
     });
+    const governance = await enableOwnedGraphResumeGovernance(runtime, signal);
     await assertOwnedModel(runtime.base, workspaceId, provider.baseUrl, signal, destination);
     await registerToolPeer(runtime.base, workspaceId, peer, signal);
     await installGraphToolFixture(runtime, workspaceId, peer, signal, {
       budgets: { max_tokens_per_turn: limit }, contextStrategy: { type: 'auto' }, destination,
     });
     const scope = { baseUrl: runtime.base, workspaceId, observationTimeoutMs: 180_000, signal };
-    const source = await observeOwnedGraphAccounting({ ...scope, sessionId: randomUUID(), input, expectedCalls: [{ marker, callId }],
+    const sessionId = randomUUID();
+    const source = await observeOwnedGraphAccounting({ ...scope, sessionId, input, expectedCalls: [{ marker, callId }],
       toolName: peer.qualifiedTool, observeTerminal: () => openings.length });
     const capturePeer = (observeUnexpectedCount = false) => peer.readEffects({ venue: selection.venue,
       attemptId: selection.attemptId, runId: source.runId, events: source.snapshot.events, signal, observeUnexpectedCount });
-    const beforePeer = await capturePeer();
+    let beforePeer;
+    try {
+      beforePeer = await capturePeer();
+    } catch (error) {
+      if (error.code !== 'ERR_ASSERTION' || !Number.isSafeInteger(error.actual) || error.expected !== 1
+        || !error.message.startsWith('Unexpected count of actual graph tool effects')) throw error;
+      const terminal = snapshot => {
+        const entry = snapshot.events.findLast(row => ['agui.done', 'agui.error', 'agui.cancelled'].includes(row.eventName));
+        const code = entry?.data?.code;
+        return { event: entry?.eventName ?? null, code: typeof code === 'string' && /^[a-z0-9_]{1,64}$/.test(code) ? code : null };
+      };
+      const failure = {
+        venue: selection.venue, effects: error.actual, modelRequests,
+        modelReplies: providerReceipts.length, lastModelChecks, providerErrors: provider.errors.map(row => row.stage),
+        rootTerminal: terminal(source.snapshot), childTerminal: terminal(source.childSnapshot),
+      };
+      console.error(`GRAPH-06 original graph tool effects: ${JSON.stringify(failure)}`);
+      throw error;
+    }
     const sourceScope = { ...scope, runId: source.runId, childRunId: source.childRunId };
-    const before = await readOwnedGraphCheckpoint(sourceScope);
+    const before = await readOwnedGraphCheckpoint(sourceScope, 'before-restart');
     const matches = JSON.parse(before.checkpoints).checkpoints?.filter(row => row.node_id === 'selected-agent' && row.iteration === 2);
     assert.equal(matches?.length, 1, 'Original graph did not preserve its exact post-effect checkpoint');
     const checkpointId = matches[0].id;
-    const sourceRules = await readOwnedGraphRunRules(scope, source.runId);
+    let sourceActivatedSkillCount = null;
+    const sourceRules = await readOwnedGraphRunRules(scope, source.runId, 'source-before-restart', count => { sourceActivatedSkillCount = count; });
     assert.ok(source.snapshot.events.at(-1)?.data?.code === 'budget_admission_failed'
       && !source.snapshot.events.some(row => row.data?.graph?.node_id === 'deliver-answer'),
     'Original graph did not stop after the effect and before delivery');
     await runtime.restartUar();
+    assert.notEqual(await governance.readBoot('read-governance-status-after-restart'), governance.boot, 'Graph resume governance did not load on a new runtime boot');
     await assertOwnedModel(runtime.base, workspaceId, provider.baseUrl, signal, destination);
     const catalogRules = await editOwnedGraphResumeRule(scope);
-    const reopened = await readOwnedGraphCheckpoint(sourceScope);
+    const reopened = await readOwnedGraphCheckpoint(sourceScope, 'after-restart');
     assert.deepEqual(provider.errors, []);
-    const resumed = await resumeOwnedGraphCheckpoint({ ...sourceScope, checkpointId });
-    const continuationRules = await readOwnedGraphRunRules(scope, resumed.runId);
-    const after = await readOwnedGraphCheckpoint(sourceScope);
+    const resumed = await resumeOwnedGraphCheckpoint({
+      ...sourceScope, sessionId, checkpointId, reopenedCheckpoints: reopened.checkpoints, sourceActivatedSkillCount,
+      sourceAdmissionEvidence: source.admissions,
+    });
+    const continuationRules = await readOwnedGraphRunRules(scope, resumed.runId, 'continuation');
+    const after = await readOwnedGraphCheckpoint(sourceScope, 'after-resume');
     const retainedSourceHistory = await readOwnedGraphResumeSourceHistory(sourceScope);
     const afterPeer = await capturePeer(true);
     observed = { source, before, reopened, resumed, after, beforePeer, afterPeer, answer, callId,
       toolName: peer.qualifiedTool, checkpointId, limit, restart: runtime.lastUarRestart, providerReceipts,
       catalogRules, sourceRules, continuationRules, retainedSourceHistory };
   } catch (error) {
+    if (error?.graph06OwnerResponse && holder.handle) await logGraph06CheckpointFailure(holder.handle, selection.venue, peer.serverName);
     resumeDenial = error?.graphResumeDenial;
     throw error;
   } finally {

@@ -80,6 +80,7 @@ pub(crate) fn validate_effective_binding_artifact(
 /// Host-only child inputs. The manager must not resolve replacements from its
 /// global registries when any inherited binding is unavailable.
 pub(crate) struct InheritedRunBindings {
+    pub(crate) standalone_tool_admission: bool,
     pub(crate) collaboration_binding: Option<super::CollaborationRunBinding>,
     pub(crate) instance_binding: Option<crate::uar::runtime::instance::InstanceEpochBinding>,
     pub(crate) policy: Arc<ThreadPolicy>,
@@ -100,6 +101,8 @@ pub(crate) struct InheritedRunBindings {
 /// clients. The run index holds only a weak reference to this capture.
 pub(crate) struct RunDelegationBindings {
     pub(crate) secret_scrubber: super::host::RunSecretScrubber,
+    /// The live root used default admission and no request-owned tool or host resources.
+    pub(crate) standalone_tool_admission: bool,
     pub(crate) collaboration_binding: Option<super::CollaborationRunBinding>,
     pub(crate) instance_binding: Option<crate::uar::runtime::instance::InstanceEpochBinding>,
     pub(crate) owner: crate::uar::runtime::actor::messages::ActorOwner,

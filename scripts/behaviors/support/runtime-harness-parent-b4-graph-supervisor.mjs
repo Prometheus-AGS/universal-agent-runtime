@@ -12,6 +12,11 @@ const MAX_RUNTIME_LOG = 4 * MAX_BYTES;
 export const graphEngineLogTarget = 'universal_agent_runtime::uar::runtime::graph::engine';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
+export function graphResumeRuntimeLabel(venue, workspaceId) {
+  assert.ok(['macos', 'linux'].includes(venue) && /^[a-f0-9-]{36}$/.test(workspaceId));
+  return `b4-graph-resume-${venue}-${workspaceId}`;
+}
+
 async function ensureDirectory(path, exclusive = false) {
   try {
     await mkdir(path, { mode: 0o700 });

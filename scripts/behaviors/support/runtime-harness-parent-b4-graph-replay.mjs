@@ -77,7 +77,52 @@ async function* body(response) {
   }
 }
 
-async function readJson(response, expectedStatus) {
+const graph06ResponseCodes = new Set([
+  'approval_persistence_unavailable', 'checkpoint_admission_denied', 'checkpoint_execution_unavailable',
+  'checkpoint_executor_closed', 'checkpoint_predecessor_uncertain', 'checkpoint_resume_conflict',
+  'checkpoint_resume_evidence_unavailable', 'checkpoint_resume_invalid', 'checkpoint_resume_unavailable',
+  'checkpoint_resume_unsupported', 'durable_tool_outcomes_unsupported', 'history_invalid',
+  'knowledge_evidence_blocked', 'principal_invalid', 'run_artifact_mismatch', 'run_artifact_snapshot_unavailable',
+  'run_binding_changed', 'run_binding_invalid', 'run_binding_owner_mismatch', 'run_mcp_grant_authentication_required',
+  'run_target_changed', 'service_binding_invalid', 'service_binding_unavailable', 'service_instance_incompatible',
+  'service_reattachment_mismatch', 'target_model_unavailable', 'tool_outcomes_storage_unavailable', 'TOOL_OUTCOME_UNKNOWN',
+]);
+
+export async function requireGraph06Response(response, expectedStatus, operation) {
+  if (response.status === expectedStatus) return;
+  const details = { operation, status: response.status, expectedStatus, responseCode: null, responseSha256: null };
+  try {
+    const chunks = [];
+    if (response.body) for await (const chunk of body(response)) chunks.push(chunk);
+    const bytes = Buffer.concat(chunks);
+    details.responseSha256 = hash(bytes);
+    details.responseBody = bytes.length ? 'other' : 'empty';
+    if (bytes.length && /^application\/(?:[a-z0-9.+-]+\+)?json\b/i.test(response.headers.get('content-type') ?? '')) {
+      try {
+        const payload = JSON.parse(bytes.toString('utf8'));
+        details.responseBody = 'json';
+        if (graph06ResponseCodes.has(payload?.code)) details.responseCode = payload.code;
+        if (operation === 'resume-checkpoint' && response.status === 422 && typeof payload?.error === 'string') {
+          // Protected state errors can contain checkpoint IDs and parser text.
+          if (/^checkpoint \S+ has an unreadable state bag:/.test(payload.error)) details.reason = 'invalid_checkpoint_state';
+          else if (/^checkpoint \S+ message \d+ is not a valid conversation message:/.test(payload.error)) {
+            details.reason = 'invalid_checkpoint_message';
+          }
+        }
+      } catch {
+        details.responseBody = 'invalid_json';
+      }
+    }
+  } catch (error) {
+    details.responseBody = error?.code === 'owner_body_too_large' ? 'too_large' : 'unreadable';
+  }
+  throw Object.assign(new Error(`GRAPH-06 owner response ${JSON.stringify(details)}`), {
+    graph06OwnerResponse: true, graph06OwnerResponseDetails: details,
+  });
+}
+
+async function readJson(response, expectedStatus, graph06Operation) {
+  if (graph06Operation !== undefined) await requireGraph06Response(response, expectedStatus, graph06Operation);
   if (response.status !== expectedStatus) {
     await response.body?.cancel();
     throw Object.assign(new Error('GRAPH-02 unexpected owner response status'), {
@@ -443,32 +488,254 @@ export async function observeOwnedGraphAccounting(scope) {
     raw: { owner: history.bytes.toString('utf8'), child: child.bytes.toString('utf8'), admissions: admissions.bytes.toString('utf8') } };
 }
 
-export async function readOwnedGraphCheckpoint(scope) {
+export async function readOwnedGraphCheckpoint(scope, stage) {
   const { read } = ownerReads(scope);
   const { runId, childRunId } = scope;
   requireReplay(isId(runId) && isId(childRunId) && runId !== childRunId, 'graph06_origin_scope_changed');
-  const checkpoints = await readJson(await read(`/api/uar/runs/${runId}/checkpoints`, 'application/json'), 200);
-  const outcomes = await readJson(await read(`/api/uar/runs/${childRunId}/tool-outcomes`, 'application/json'), 200);
+  const checkpoints = await readJson(await read(`/api/uar/runs/${runId}/checkpoints`, 'application/json'), 200, `${stage}:source-checkpoints`);
+  const outcomes = await readJson(await read(`/api/uar/runs/${childRunId}/tool-outcomes`, 'application/json'), 200, `${stage}:original-child-tool-outcomes`);
   return { checkpoints: checkpoints.bytes.toString('utf8'), outcomes: outcomes.bytes.toString('utf8') };
+}
+
+export async function readOwnedGraphRunRules(scope, runId, stage, onActivatedSkillCount) {
+  const { read } = ownerReads(scope);
+  requireReplay(isId(runId), 'graph06_inspection_scope_invalid');
+  const { value } = await readJson(await read(`/api/uar/runs/${runId}`, 'application/json'), 200, `${stage}:run-rules`);
+  onActivatedSkillCount?.(Array.isArray(value.activated_skills) ? value.activated_skills.length : null);
+  return {
+    runId: value.run_id,
+    agentId: value.agent_id,
+    revision: value.agent_revision,
+    contextStrategy: value.effective_run_policy?.context_strategy,
+  };
+}
+
+export async function readOwnedGraphResumeSourceHistory(scope) {
+  const { read } = ownerReads(scope);
+  const { runId } = scope;
+  requireReplay(isId(runId), 'graph06_source_history_scope_invalid');
+  const { bytes } = await readJson(await read(`/api/uar/runs/${runId}/events?after=0`, 'application/json'), 200, 'source-history-after-resume');
+  return bytes.toString('utf8');
+}
+
+const graph06ContinuationErrorCodes = new Set([
+  'actor_root_mismatch', 'approval_channel_unavailable', 'approval_persistence_unavailable', 'budget_admission_failed',
+  'budget_root_deadline_exceeded', 'canonical_history_invalid', 'checkpoint_admission_required',
+  'checkpoint_authorization_revoked', 'child_bindings_unavailable', 'delegated_result_claim_mismatch',
+  'durable_client_tools_unavailable', 'embedding_space_mismatch', 'graph_admission_unconfirmed',
+  'graph_checkpoint_admission_denied', 'graph_checkpoint_definition_mismatch', 'graph_checkpoint_invalid',
+  'graph_finalization_unconfirmed', 'graph_node_failed', 'graph_root_failed', 'graph_terminal_unconfirmed',
+  'kernel_completion_closed', 'kernel_panicked',
+  'invalid_response_format', 'knowledge_evidence_blocked', 'knowledge_regeneration_incomplete',
+  'mcp_capture_mismatch', 'mcp_catalog_unavailable', 'mcp_interaction_admission_failed', 'mcp_preflight_failed',
+  'mcp_server_not_run_scoped', 'model_binding_unavailable', 'orchestrator_start_failed', 'output_budget_unavailable',
+  'protected_history_unavailable', 'provider_model_unavailable', 'remote_budget_invalid', 'remote_sandbox_incompatible',
+  'remote_sandbox_unavailable', 'representation_admission_denied', 'run_owner_mismatch', 'sandbox_binding_unavailable',
+  'session_owner_invalid', 'session_persist_failed', 'session_restore_failed', 'skill_activation_invalidated',
+  'skill_matching_unavailable', 'skill_selection_unavailable', 'structured_graph_unsupported', 'summary_binding_unavailable',
+  'thread_attachment_failed', 'thread_cleanup_unconfirmed', 'tool_admission_context_failed', 'turn_assembly_rejected',
+  'world_state_assembly_failed', 'world_state_budget_exceeded', 'world_state_load_failed',
+  'EXECUTABLE_ARTIFACT_UNAVAILABLE', 'SECRET_IN_EXECUTABLE_ARTIFACT', 'TOOL_OUTCOME_UNKNOWN',
+]);
+const graph06MessageRoles = new Set(['system', 'user', 'assistant', 'tool']);
+const graph06RunStatuses = new Set(['pending', 'running', 'paused', 'done', 'error', 'cancelled']);
+const graph06GapReasons = new Set(['retention-gap', 'cursor-ahead']);
+const graph06EventNames = new Set([
+  ...TERMINALS, 'agui.agent.selected', 'agui.artifact', 'agui.budget.alert', 'agui.client_tools.requested',
+  'agui.context.update', 'agui.custom', 'agui.guardrail', 'agui.mcp.state', 'agui.message.delta',
+  'agui.runtime.step', 'agui.skill.activated', 'agui.state.patch', 'agui.stream.start', 'agui.subagent.error',
+  'agui.subagent.finished', 'agui.subagent.started', 'agui.subagent.updated', 'agui.tool_call.approval_required',
+  'agui.tool_call.complete', 'agui.tool_call.denied', 'agui.tool_result',
+]);
+const graph06Nodes = new Set(['router', 'selected-agent', 'deliver-answer']);
+const graph06StepStatuses = new Set(['started', 'finished', 'failed', 'tool_succeeded', 'tool_unsuccessful']);
+const graph06AdmissionStates = new Set([
+  'awaiting_approval', 'claim_intent', 'succeeded', 'failed', 'application_failed',
+  'transport_failed', 'denied', 'cancelled', 'invalidated', 'interrupted', 'outcome_unknown',
+]);
+const graph06AuthorizationFields = [
+  'version', 'chat_mode', 'agent_id', 'model', 'skills', 'tools', 'mcp_servers', 'knowledge_bases',
+  'presentations', 'memory_enabled', 'prompt_caching_enabled', 'context_strategy', 'tool_approval', 'provenance', 'warnings',
+];
+
+async function graph06DenialJson(response) {
+  if (response.status === 200) return (await readJson(response, 200)).value;
+  await response.body?.cancel();
+  return null;
+}
+
+function projectGraph06History(snapshot, runId) {
+  const rows = Array.isArray(snapshot?.events) ? snapshot.events : [];
+  const events = rows.slice(-24).map(row => {
+    const name = graph06EventNames.has(row?.eventName) ? row.eventName : 'other';
+    const data = row?.data;
+    const event = { id: isCursor(row?.eventId) ? row.eventId : null, name, ownerMatches: data?.request_id === runId };
+    if (graph06ContinuationErrorCodes.has(data?.code)) event.code = data.code;
+    if (name === 'agui.runtime.step') {
+      event.node = graph06Nodes.has(data?.graph?.node_id) ? data.graph.node_id : null;
+      event.iteration = isCursor(data?.graph?.iteration) ? data.graph.iteration : null;
+      event.status = graph06StepStatuses.has(data?.status) ? data.status : null;
+    }
+    return event;
+  });
+  return {
+    ownerMatches: snapshot?.runId === runId,
+    after: isCursor(snapshot?.after) ? snapshot.after : null,
+    cursor: isCursor(snapshot?.cursor) ? snapshot.cursor : null,
+    firstAvailableEventId: isCursor(snapshot?.firstAvailableEventId) ? snapshot.firstAvailableEventId : null,
+    retention: RETENTION.has(snapshot?.retention) ? snapshot.retention : null,
+    gap: snapshot?.gapReason === null ? null : graph06GapReasons.has(snapshot?.gapReason) ? snapshot.gapReason : 'unknown',
+    eventCount: Array.isArray(snapshot?.events) ? rows.length : null,
+    terminalCount: rows.filter(row => TERMINALS.has(row?.eventName)).length,
+    events,
+  };
+}
+
+function projectGraph06SourceAdmissions(source, runId, childRunId) {
+  if (source?.version !== 1 || source.runId !== runId || !Array.isArray(source.records)) return null;
+  const counts = { root: {}, child: {}, unrelated: 0, unknownState: 0 };
+  for (const row of source.records) {
+    if (row?.root_run_id !== runId || (row.run_id !== runId && row.run_id !== childRunId)) {
+      counts.unrelated++;
+      continue;
+    }
+    if (!graph06AdmissionStates.has(row.state)) {
+      counts.unknownState++;
+      continue;
+    }
+    const scoped = row.run_id === runId ? counts.root : counts.child;
+    scoped[row.state] = (scoped[row.state] ?? 0) + 1;
+  }
+  return counts;
+}
+
+async function observeGraph06ResumeDenial(scope, signal) {
+  const { sessionId, runId, childRunId, checkpointId, reopenedCheckpoints, sourceAdmissionEvidence, sourceActivatedSkillCount } = scope;
+  const evidence = {
+    terminalObservation: 'unavailable', sessionComparison: 'unavailable',
+    sourceActivatedSkillCount: Number.isSafeInteger(sourceActivatedSkillCount) ? sourceActivatedSkillCount : null,
+  };
+  if (!isId(sessionId) || !isId(childRunId) || childRunId === runId) return evidence;
+  evidence.sourceAdmissionStatesBeforeRestart = projectGraph06SourceAdmissions(sourceAdmissionEvidence, runId, childRunId);
+  const { read, signal: readSignal } = ownerReads({ ...scope, signal: AbortSignal.any([signal, AbortSignal.timeout(4000)]) });
+  const observeSession = async () => {
+    const response = await read(`/api/uar/sessions/${sessionId}`, 'application/json');
+    evidence.sessionStatus = response.status;
+    const session = await graph06DenialJson(response);
+    const checkpoint = JSON.parse(reopenedCheckpoints).checkpoints?.find(row => row.id === checkpointId);
+    if (session?.id !== sessionId || checkpoint?.run_id !== runId || checkpoint.thread_id !== sessionId
+      || !Array.isArray(session.messages) || !Array.isArray(checkpoint.messages)) return;
+    const actual = session.messages;
+    const expected = checkpoint.messages;
+    evidence.protectedHistoryPresent = session.protected_history != null;
+    evidence.sessionMessageMetadataCount = session.message_metadata && typeof session.message_metadata === 'object'
+      ? Object.keys(session.message_metadata).length : null;
+    if (isDeepStrictEqual(actual, expected)) {
+      evidence.sessionComparison = 'matches';
+      return;
+    }
+    evidence.sessionComparison = 'differs';
+    evidence.messageCounts = { session: actual.length, checkpoint: expected.length };
+    const differingIndex = actual.findIndex((message, index) => !isDeepStrictEqual(message, expected[index]));
+    const index = differingIndex < 0 ? Math.min(actual.length, expected.length) : differingIndex;
+    const publicRole = message => graph06MessageRoles.has(message?.role) ? message.role : null;
+    evidence.firstDifference = { index, sessionRole: publicRole(actual[index]), checkpointRole: publicRole(expected[index]) };
+  };
+  const observeRun = async () => {
+    const list = await read('/api/uar/runs', 'application/json');
+    evidence.runsStatus = list.status;
+    const runs = await graph06DenialJson(list);
+    if (!Array.isArray(runs)) return;
+    const continuations = runs.filter(row => row?.conversation_id === sessionId && row.agent_id === 'orchestrator-agent'
+      && isId(row.run_id) && row.run_id !== runId && row.run_id !== childRunId);
+    evidence.continuationCount = continuations.length;
+    if (continuations.length !== 1) {
+      evidence.terminalObservation = continuations.length === 0 ? 'no_visible_continuation' : 'ambiguous_continuation';
+      return;
+    }
+    const continuation = continuations[0];
+    const continuationId = continuation.run_id;
+    const publicStatus = value => graph06RunStatuses.has(value) ? value : null;
+    evidence.continuationStatusAtList = publicStatus(continuation.status);
+    evidence.continuationArtifactRevisionAvailable = isDigest(continuation.agent_revision?.replace(/^sha256:/, ''));
+    evidence.historyPolls = 0;
+    for (let poll = 0; poll < 20 && !readSignal.aborted; poll++) {
+      try {
+        const history = await read(`/api/uar/runs/${continuationId}/events?after=0`, 'application/json');
+        evidence.historyStatus = history.status;
+        evidence.historyPolls++;
+        const snapshot = await graph06DenialJson(history);
+        if (!snapshot) break;
+        const projected = projectGraph06History(snapshot, continuationId);
+        evidence.firstHistory ??= projected;
+        evidence.latestHistory = projected;
+        if (snapshot.runId !== continuationId) break;
+        const terminals = snapshotEvents(snapshot, continuationId, 0).filter(row => TERMINALS.has(row.eventName));
+        if (terminals.length === 1 && terminals[0].data?.request_id === continuationId) {
+          const { eventName, data, eventId } = terminals[0];
+          evidence.terminalObservation = snapshot.gapReason === null && snapshot.firstAvailableEventId === 1
+            && eventId === snapshot.cursor ? 'correlated' : 'correlated_with_history_limit';
+          evidence.terminal = eventName;
+          evidence.terminalCode = graph06ContinuationErrorCodes.has(data.code) ? data.code : null;
+          break;
+        }
+        if (poll < 19) await delay(140, undefined, { signal: readSignal });
+      } catch {
+        break;
+      }
+    }
+    if (isDeepStrictEqual(evidence.firstHistory, evidence.latestHistory)) delete evidence.firstHistory;
+    if (!readSignal.aborted) {
+      const response = await read(`/api/uar/runs/${continuationId}`, 'application/json');
+      evidence.continuationStatusRead = response.status;
+      const current = await graph06DenialJson(response);
+      if (current?.run_id === continuationId && current.conversation_id === sessionId && current.agent_id === 'orchestrator-agent') {
+        evidence.continuationStatusAfterHistory = publicStatus(current.status);
+      }
+    }
+    evidence.policyComparison = 'unavailable';
+    const currentPolicy = continuation.effective_run_policy;
+    if (!currentPolicy || typeof currentPolicy !== 'object' || Array.isArray(currentPolicy)) return;
+    const response = await read(`/api/uar/runs/${runId}`, 'application/json');
+    const source = await graph06DenialJson(response);
+    const originalPolicy = source?.effective_run_policy;
+    if (source?.run_id !== runId || source.conversation_id !== sessionId || source.agent_id !== 'orchestrator-agent'
+      || !originalPolicy || typeof originalPolicy !== 'object' || Array.isArray(originalPolicy)) return;
+    evidence.policyComparison = 'compared';
+    evidence.changedPolicyFields = graph06AuthorizationFields
+      .filter(field => !isDeepStrictEqual(originalPolicy[field], currentPolicy[field]));
+  };
+  await Promise.allSettled([observeSession(), observeRun()]);
+  return evidence;
 }
 
 export async function resumeOwnedGraphCheckpoint(scope) {
   const { read, post, signal } = ownerReads(scope);
   const { runId: sourceRunId, checkpointId } = scope;
   requireReplay(isId(sourceRunId) && isId(checkpointId), 'graph06_resume_scope_changed');
-  const admitted = await readJson(await post(`/api/uar/runs/${sourceRunId}/resume/${checkpointId}`, {}), 200);
+  let admitted;
+  try {
+    admitted = await readJson(await post(`/api/uar/runs/${sourceRunId}/resume/${checkpointId}`, {}), 200, 'resume-checkpoint');
+  } catch (error) {
+    const details = error?.graph06OwnerResponseDetails;
+    if (details?.operation === 'resume-checkpoint' && details.status === 409 && details.responseCode === 'checkpoint_admission_denied') {
+      const evidence = await observeGraph06ResumeDenial(scope, signal);
+      console.error(`GRAPH-06 resume denial readback ${JSON.stringify(evidence)}`);
+    }
+    throw error;
+  }
   const runId = admitted.value.run_id;
   requireReplay(isId(runId) && runId !== sourceRunId && admitted.value.checkpoint_id === checkpointId
     && admitted.value.stream_url === `/api/uar/runs/${runId}/stream`, 'graph06_resume_admission_changed');
   let history;
   for (;;) {
-    history = await readJson(await read(`/api/uar/runs/${runId}/events?after=0`, 'application/json'), 200);
+    history = await readJson(await read(`/api/uar/runs/${runId}/events?after=0`, 'application/json'), 200, 'continuation-history');
     const events = snapshotEvents(history.value, runId, 0);
     requireReplay(history.value.gapReason === null && history.value.firstAvailableEventId === 1, 'graph06_history_incomplete');
     if (events.some(row => TERMINALS.has(row.eventName))) break;
     await delay(50, undefined, { signal });
   }
-  const outcomes = await readJson(await read(`/api/uar/runs/${runId}/tool-outcomes`, 'application/json'), 200);
+  const outcomes = await readJson(await read(`/api/uar/runs/${runId}/tool-outcomes`, 'application/json'), 200, 'continuation-tool-outcomes');
   return { runId, admission: admitted.bytes.toString('utf8'), history: history.bytes.toString('utf8'),
     outcomes: outcomes.bytes.toString('utf8') };
 }

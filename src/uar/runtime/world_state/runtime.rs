@@ -13,12 +13,19 @@ use crate::uar::runtime::project_instructions::{ProjectInstructions, ProjectInst
 use super::contributor::{WorldStateBaseline, WorldStateContributor, WorldStateUpdate};
 use super::sections::{Clock, WorldStateConfig, WorldStateSnapshot};
 
+/// Only host-prepared commits may supply a baseline for trusted incremental rows.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct InstalledWorldStateBaseline {
+    pub(crate) baseline: WorldStateBaseline,
+    pub(crate) host_prepared: bool,
+}
+
 /// Per-run host state. Neither contributors nor models receive this write handle.
 pub struct WorldStateRuntime {
     session: Session,
     secret_scrubber: crate::uar::runtime::turn::host::RunSecretScrubber,
     pub instructions: Arc<Mutex<ProjectInstructions>>,
-    baseline: Mutex<WorldStateBaseline>,
+    baseline: Mutex<InstalledWorldStateBaseline>,
     cwd: PathBuf,
     workspace_roots: Vec<PathBuf>,
     policy: EffectiveRunPolicy,
@@ -83,17 +90,37 @@ impl WorldStateRuntime {
 
     /// Build an owned, side-effect-free contributor from the current host state.
     pub async fn contributor(&self, history_rewritten: bool) -> WorldStateContributor {
+        self.contributor_with_baseline(history_rewritten, false).await
+    }
+
+    /// Use only a host-prepared baseline when the result can receive host provenance.
+    pub(crate) async fn prepared_contributor(&self, history_rewritten: bool) -> WorldStateContributor {
+        self.contributor_with_baseline(history_rewritten, true).await
+    }
+
+    async fn contributor_with_baseline(
+        &self,
+        history_rewritten: bool,
+        require_host_baseline: bool,
+    ) -> WorldStateContributor {
         let instructions = self.instructions.lock().await.files();
+        let snapshot = WorldStateSnapshot::capture(
+            &self.cwd,
+            &self.workspace_roots,
+            &self.policy,
+            &instructions,
+            self.clock.as_ref(),
+            self.config,
+        );
+        let installed = self.baseline.lock().await;
+        let baseline = if require_host_baseline && !installed.host_prepared {
+            WorldStateBaseline::default()
+        } else {
+            installed.baseline.clone()
+        };
         WorldStateContributor {
-            snapshot: WorldStateSnapshot::capture(
-                &self.cwd,
-                &self.workspace_roots,
-                &self.policy,
-                &instructions,
-                self.clock.as_ref(),
-                self.config,
-            ),
-            baseline: self.baseline.lock().await.clone(),
+            snapshot,
+            baseline,
             history_rewritten,
         }
     }
@@ -115,13 +142,26 @@ impl WorldStateRuntime {
 
     /// Publish only the selected path, never a speculative shadow contribution.
     pub async fn commit(&self, update: &WorldStateUpdate) {
+        self.commit_update(update, false).await;
+    }
+
+    /// Publish a host-prepared update with source-free provenance at the run's append boundary.
+    pub(crate) async fn commit_prepared(&self, update: &WorldStateUpdate) {
+        self.commit_update(update, true).await;
+    }
+
+    async fn commit_update(&self, update: &WorldStateUpdate, host_prepared: bool) {
         let instructions = self.instructions.lock().await.clone();
         let mut baseline = self.baseline.lock().await;
         let mut projected = update.clone();
         for message in &mut projected.messages {
             self.secret_scrubber.project_message(message);
         }
-        self.session.record_world_state(&projected, instructions);
-        *baseline = update.baseline.clone();
+        self.session
+            .record_world_state(&projected, instructions, host_prepared);
+        *baseline = InstalledWorldStateBaseline {
+            baseline: update.baseline.clone(),
+            host_prepared,
+        };
     }
 }

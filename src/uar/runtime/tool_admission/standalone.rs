@@ -15,9 +15,35 @@ use super::{
 
 /// UAR remains fully usable without The Boss while routing every execution
 /// through the same exact-invocation seam.
-#[derive(Debug)]
 pub struct StandaloneToolAdmissionPort {
     binding: HostAdmissionBinding,
+    child: Option<LocalChildBinding>,
+}
+
+impl std::fmt::Debug for StandaloneToolAdmissionPort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StandaloneToolAdmissionPort")
+            .field("binding", &self.binding)
+            .field("child_scoped", &self.child.is_some())
+            .finish()
+    }
+}
+
+struct LocalChildBinding {
+    root_run_id: String,
+    executing_run_id: String,
+    owner_id: String,
+    principal_id: String,
+}
+
+impl LocalChildBinding {
+    fn matches(&self, invocation: &PreparedToolInvocation) -> bool {
+        invocation.execution_kind == ToolExecutionKind::HostMcp
+            && invocation.root_run_id == self.root_run_id
+            && invocation.executing_run_id == self.executing_run_id
+            && invocation.owner_id == self.owner_id
+            && invocation.principal_id == self.principal_id
+    }
 }
 
 impl StandaloneToolAdmissionPort {
@@ -28,7 +54,24 @@ impl StandaloneToolAdmissionPort {
                 version: TOOL_ADMISSION_PROTOCOL_VERSION,
                 host_epoch: format!("standalone:{runtime_epoch}"),
             },
+            child: None,
         }
+    }
+
+    /// Capture the verified local child identity. The runtime still rechecks Cedar at claim time.
+    pub(in crate::uar::runtime) fn for_governed_child(
+        runtime_epoch: &str,
+        thread: &crate::uar::runtime::thread::AgentThread,
+        executing_run_id: String,
+    ) -> Self {
+        let mut port = Self::new(runtime_epoch);
+        port.child = Some(LocalChildBinding {
+            root_run_id: thread.root_run_id.clone(),
+            executing_run_id,
+            owner_id: thread.owner_id.clone(),
+            principal_id: thread.artifact_id.clone(),
+        });
+        port
     }
 }
 
@@ -46,6 +89,10 @@ impl HostToolAdmissionPort for StandaloneToolAdmissionPort {
             invocation.version == self.binding.version
                 && invocation.host_epoch == self.binding.host_epoch,
             "Tool invocation belongs to another host admission binding"
+        );
+        anyhow::ensure!(
+            self.child.as_ref().is_none_or(|child| child.matches(&invocation)),
+            "Tool invocation belongs to another local child"
         );
         let mut action_display = serde_json::json!({
             "operation": invocation.provider_tool_name,
@@ -126,10 +173,20 @@ impl HostToolAdmissionPort for StandaloneToolAdmissionPort {
     ) -> anyhow::Result<HostAdmissionReceipt> {
         let invocation = admitted.prepared.as_ref();
         invocation.validate_authority_envelope()?;
+        let within_scope = match &self.child {
+            Some(child) => {
+                child.matches(invocation)
+                    && matches!(
+                        admitted.local_disposition,
+                        LocalAdmissionDisposition::Allowed | LocalAdmissionDisposition::Approved
+                    )
+            }
+            None => invocation.root_run_id == invocation.executing_run_id,
+        };
         anyhow::ensure!(
             invocation.version == self.binding.version
                 && invocation.host_epoch == self.binding.host_epoch
-                && invocation.root_run_id == invocation.executing_run_id
+                && within_scope
                 && admitted.host_receipt.invocation_id == invocation.invocation_id
                 && admitted.host_receipt.version == invocation.version
                 && admitted.host_receipt.execution_kind == invocation.execution_kind
@@ -137,7 +194,7 @@ impl HostToolAdmissionPort for StandaloneToolAdmissionPort {
                 && admitted.host_receipt.host_epoch == invocation.host_epoch
                 && admitted.host_receipt.authority_revision == invocation.authority_revision
                 && !admitted.host_receipt.managed_mcp_metadata,
-            "Standalone claim is not a constrained local root invocation"
+            "Standalone claim does not match its constrained local invocation"
         );
         Ok(admitted.host_receipt.clone())
     }

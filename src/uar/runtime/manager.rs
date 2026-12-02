@@ -20,6 +20,9 @@ use crate::uar::domain::{
     },
     runs::{Run, RunStatus},
 };
+use crate::uar::governance::runtime_control::{
+    GovernanceRuntimePhase, GovernanceStatusReason,
+};
 use crate::uar::rag::{
     authority::{KnowledgeAuthority, KnowledgeBlocked, KnowledgeLease, KnowledgeLineage},
     citation_stream::CitationStream,
@@ -36,6 +39,7 @@ use crate::uar::runtime::prompt::{
 use crate::uar::runtime::skills::SkillRegistry;
 use crate::uar::runtime::skills::service::SkillService;
 use crate::uar::runtime::thread::approvals::{ApprovalBroker, ApprovalOutcome};
+use crate::uar::runtime::tool_admission::{HostToolAdmissionPort, StandaloneToolAdmissionPort};
 use futures::StreamExt;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -1382,6 +1386,21 @@ struct CheckpointResumePermit {
     approval: Option<crate::uar::persistence::approval_decisions::ApprovalRecord>,
 }
 
+/// Compare registered definitions at a delivery-only cut without a later
+/// context strategy for fresh work. Other fields and catalog provenance stay bound.
+fn delivery_checkpoint_definition_revision(mut artifact: AgentArtifact) -> Option<String> {
+    if let Some(run_policy) = artifact.extensions.get_mut("uar.run_policy") {
+        let run_policy = run_policy.as_object_mut()?;
+        if let Some(strategy) = run_policy.remove("context_strategy") {
+            let _ = serde_json::from_value::<Option<crate::uar::context::ContextStrategy>>(strategy).ok()?;
+        }
+        if run_policy.is_empty() {
+            artifact.extensions.remove("uar.run_policy");
+        }
+    }
+    Some(artifact.content_revision())
+}
+
 fn checkpoint_request_identity(
     request: &crate::uar::runtime::turn::RunExecutionRequest,
 ) -> anyhow::Result<serde_json::Value> {
@@ -1537,9 +1556,8 @@ pub struct RunManager {
     mcp_auth_revision: Uuid,
     /// Runtime boot identity bound into every prepared tool invocation.
     tool_runtime_epoch: String,
-    /// Host admission implementation. Standalone UAR installs a local adapter;
-    /// a paired host replaces it before serving runs.
-    host_tool_admission: Arc<dyn crate::uar::runtime::tool_admission::HostToolAdmissionPort>,
+    /// An explicit manager-wide override for the default standalone adapter.
+    host_tool_admission: Option<Arc<dyn HostToolAdmissionPort>>,
     sessions: SessionStore,
     skills: Arc<RwLock<SkillRegistry>>,
     vector_matcher: Arc<crate::uar::runtime::matching::VectorMatcher>,
@@ -1991,7 +2009,9 @@ impl RunManager {
             Some(revision) => revision.await,
             None => "cedar:unavailable".to_string(),
         };
-        let host = Arc::clone(&self.host_tool_admission);
+        let host = self.host_tool_admission.clone().unwrap_or_else(|| {
+            Arc::new(StandaloneToolAdmissionPort::new(&self.tool_runtime_epoch))
+        });
         let context = ToolAdmissionContext::direct(
             owner_id,
             principal_id,
@@ -2113,13 +2133,6 @@ impl RunManager {
         });
 
         let tool_runtime_epoch = Uuid::new_v4().to_string();
-        let host_tool_admission: Arc<
-            dyn crate::uar::runtime::tool_admission::HostToolAdmissionPort,
-        > = Arc::new(
-            crate::uar::runtime::tool_admission::StandaloneToolAdmissionPort::new(
-                &tool_runtime_epoch,
-            ),
-        );
         let approvals = ApprovalBroker::new(persistence.clone(), tool_runtime_epoch.clone());
         let run_history = RunHistoryWriter::start(&persistence);
         let (run_admission_generation, _) = watch::channel(0);
@@ -2142,7 +2155,7 @@ impl RunManager {
             mcp_environment: None,
             mcp_auth_revision: Uuid::new_v4(),
             tool_runtime_epoch,
-            host_tool_admission,
+            host_tool_admission: None,
             sessions,
             skills,
             vector_matcher,
@@ -2920,11 +2933,8 @@ impl RunManager {
     /// Replace standalone admission with a host-owned paired adapter before
     /// this manager accepts runs.
     #[must_use]
-    pub fn with_host_tool_admission(
-        mut self,
-        admission: Arc<dyn crate::uar::runtime::tool_admission::HostToolAdmissionPort>,
-    ) -> Self {
-        self.host_tool_admission = admission;
+    pub fn with_host_tool_admission(mut self, admission: Arc<dyn HostToolAdmissionPort>) -> Self {
+        self.host_tool_admission = Some(admission);
         self
     }
 
@@ -4915,8 +4925,15 @@ impl RunManager {
         {
             let current = self.resolve_registered_agent(&source.agent_id).await
                 .map_err(|_| CheckpointResumeError::AdmissionDenied)?;
-            anyhow::ensure!(current.definition_revision() == source_artifact.artifact.definition_revision(),
-                CheckpointResumeError::AdmissionDenied);
+            if current.definition_revision() != source_artifact.artifact.definition_revision() {
+                anyhow::ensure!(envelope.graph_cut()?.is_some(), CheckpointResumeError::AdmissionDenied);
+                let saved = delivery_checkpoint_definition_revision(source_artifact.artifact.clone())
+                    .ok_or(CheckpointResumeError::AdmissionDenied)?;
+                anyhow::ensure!(
+                    delivery_checkpoint_definition_revision(current).as_deref() == Some(saved.as_str()),
+                    CheckpointResumeError::AdmissionDenied
+                );
+            }
         }
         if persistence.supports_durable_a2a_bindings() && checkpoint.thread_id.starts_with("a2a-context-") {
             for row in persistence.list_a2a_bindings(&envelope.owner_key, &source.agent_id).await? {
@@ -5638,6 +5655,9 @@ impl RunManager {
                         || binding.team_attempt.is_some()
                         || binding.team_instructions.is_some()
                 });
+        // Record ingress ownership before the manager captures the ordinary root MCP catalog.
+        let has_request_tool_resources =
+            request.mcp_resources.is_some() || request.run_credentials.is_some();
         let plan = crate::uar::runtime::turn::TurnAssemblyPlan::for_request(&request);
         let harness_config = match &inherited {
             Some(bindings) => bindings.harness.clone(),
@@ -6206,13 +6226,15 @@ impl RunManager {
         // SessionState excludes host-only world-state records. Restore those
         // records on the detached view without publishing shared history.
         if let Some(instructions) = retained_session.project_instructions() {
+            let installed = retained_session.world_state_baseline();
             session.record_world_state(
                 &crate::uar::runtime::world_state::contributor::WorldStateUpdate {
                     fragments: Vec::new(),
                     messages: Vec::new(),
-                    baseline: retained_session.world_state_baseline(),
+                    baseline: installed.baseline,
                 },
                 instructions,
+                installed.host_prepared,
             );
         }
         let staged_replaces_history = supplied_history.is_some() || a2a_snapshot.is_some();
@@ -7053,8 +7075,41 @@ impl RunManager {
             || run_id.clone(),
             |bindings| bindings.thread.root_run_id.clone(),
         );
-        let host_tool_admission =
-            host_tool_admission.unwrap_or_else(|| Arc::clone(&self.host_tool_admission));
+        let host_override = host_tool_admission.or_else(|| self.host_tool_admission.clone());
+        let standalone_delegation = host_override.is_none()
+            && !checkpoint_has_host_resources
+            && !has_request_tool_resources
+            && a2a_delegation.is_none();
+        let host_tool_admission = host_override.unwrap_or_else(|| {
+            let governed_local_child = inherited.as_ref().filter(|bindings| {
+                bindings.standalone_tool_admission
+                    && bindings.thread.root_run_id != run_id
+                    && bindings.thread.remote.is_none()
+                    && self.governance_engine.is_some()
+                    && self.governance_gate.as_ref().is_some_and(|gate| {
+                        // The server seals launch-token presence into the governance posture
+                        // before opening ingress. A supervised sidecar stays host-owned.
+                        let posture = gate.snapshot();
+                        posture.phase == GovernanceRuntimePhase::On
+                            && !posture.reasons.iter().any(|reason| {
+                                matches!(
+                                    reason,
+                                    GovernanceStatusReason::InitializationIncomplete
+                                        | GovernanceStatusReason::HostTokenRequired
+                                )
+                            })
+                    })
+            });
+            let adapter = match governed_local_child {
+                Some(bindings) => StandaloneToolAdmissionPort::for_governed_child(
+                    &self.tool_runtime_epoch,
+                    &bindings.thread,
+                    run_id.clone(),
+                ),
+                None => StandaloneToolAdmissionPort::new(&self.tool_runtime_epoch),
+            };
+            Arc::new(adapter)
+        });
         let governance_policy_revision = match &self.governance_engine {
             Some(engine) => engine.policy_revision().await,
             None => "cedar:unavailable".to_string(),
@@ -9293,8 +9348,10 @@ impl RunManager {
                 return run_id;
             }
         };
-        world_state
-            .bind_retained_session(retained_session.clone(), emitter.secret_scrubber.clone());
+        world_state.bind_retained_session(
+            retained_session.with_run_context(&run_id, client_turn_id.clone()),
+            emitter.secret_scrubber.clone(),
+        );
         let world_state = Arc::new(world_state);
         let governed_supplied = (staged_replaces_history && governed_positions.is_some()).then(|| session.detached_copy());
         let mut projected_history = session.messages();
@@ -9543,6 +9600,7 @@ impl RunManager {
             verified_owner.clone().filter(|_| !child_run).map(|owner| {
                 Arc::new(crate::uar::runtime::turn::bindings::RunDelegationBindings {
                     secret_scrubber: emitter.secret_scrubber.clone(),
+                    standalone_tool_admission: standalone_delegation,
                     collaboration_binding: collaboration_binding.clone(),
                     instance_binding: instance_binding.clone(),
                     owner,
@@ -10061,7 +10119,7 @@ impl RunManager {
                 })
                 .min(context_limit.saturating_sub(output_token_cap.unwrap_or(0) as usize)),
         };
-        let mut world_contributor = world_state.contributor(plan.restore_checkpoint).await;
+        let mut world_contributor = world_state.prepared_contributor(plan.restore_checkpoint).await;
         let world_reserved_tokens = match world_contributor
             .reserved_tokens(&messages, &context_model)
         {
@@ -10521,7 +10579,7 @@ impl RunManager {
         }
 
         if graph_resume_cut.is_none() && let Some(update) = &world_update {
-            world_state.commit(update).await;
+            world_state.commit_prepared(update).await;
         }
         // The source graph checkpoint must bind the admitted conversation including
         // the host's committed world-state records. Provider prompts are separate.

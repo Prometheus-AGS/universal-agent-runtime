@@ -52,7 +52,7 @@ struct SessionInner {
     /// Optional system prompt.
     system_prompt: RwLock<Option<String>>,
     /// Host-only baseline. It is not accepted through serialized session input.
-    world_state: RwLock<crate::uar::runtime::world_state::contributor::WorldStateBaseline>,
+    world_state: RwLock<crate::uar::runtime::world_state::runtime::InstalledWorldStateBaseline>,
     project_instructions:
         RwLock<Option<crate::uar::runtime::project_instructions::ProjectInstructions>>,
     /// Store-owned activity generation. Standalone deserialized sessions do
@@ -522,7 +522,7 @@ impl Session {
     /// Snapshot the host-only baseline owned by this exact tenant session.
     pub(crate) fn world_state_baseline(
         &self,
-    ) -> crate::uar::runtime::world_state::contributor::WorldStateBaseline {
+    ) -> crate::uar::runtime::world_state::runtime::InstalledWorldStateBaseline {
         self.inner.world_state.read().unwrap().clone()
     }
 
@@ -531,12 +531,30 @@ impl Session {
         &self,
         update: &crate::uar::runtime::world_state::contributor::WorldStateUpdate,
         instructions: crate::uar::runtime::project_instructions::ProjectInstructions,
+        host_prepared: bool,
     ) {
         {
             let mut messages = self.inner.messages.write().unwrap();
+            if host_prepared && let Some((run_id, client_turn_id)) = &self.history_run {
+                let mut identities = self.inner.message_metadata.write().unwrap();
+                for index in messages.len()..messages.len() + update.messages.len() {
+                    let mut metadata = super::SessionMessageMetadata::for_run(
+                        Uuid::new_v4().to_string(),
+                        run_id.clone(),
+                        client_turn_id.clone(),
+                        super::SessionMessageStatus::Running,
+                    );
+                    // World-state records describe the host environment and carry no KB content.
+                    metadata.knowledge_origin = Some(super::history::KnowledgeOrigin::HostChecked);
+                    identities.insert(index, metadata);
+                }
+            }
             let mut baseline = self.inner.world_state.write().unwrap();
             messages.extend(update.messages.iter().cloned());
-            *baseline = update.baseline.clone();
+            *baseline = crate::uar::runtime::world_state::runtime::InstalledWorldStateBaseline {
+                baseline: update.baseline.clone(),
+                host_prepared,
+            };
             *self.inner.project_instructions.write().unwrap() = Some(instructions);
         }
         self.touch();
