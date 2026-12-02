@@ -1,6 +1,7 @@
 //! Native web_fetch tool — performs HTTP GET/POST requests on behalf of the agent.
 
 use crate::uar::runtime::native_skill::NativeSkill;
+use crate::uar::runtime::tool_admission::{DEFAULT_EFFECT_AUTHORITY_TTL_SECONDS, DispatchOutcomeUnknown, HostDispatch};
 use crate::uar::tools::descriptor::{ToolEffect, ToolSource};
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -89,6 +90,25 @@ impl WebFetchTool {
         }
     }
 
+    /// Give the hostname only to an already-running resolver worker. A saturated
+    /// blocking pool cannot retain an undisclosed name past revocation or timeout.
+    async fn resolve_knowledge_host(&self, host: &str, port: u16) -> anyhow::Result<Vec<std::net::SocketAddr>> {
+        let (ready, waiting) = tokio::sync::oneshot::channel();
+        let (release, input) = tokio::sync::oneshot::channel::<String>();
+        let worker = crate::uar::runtime::lifecycle::spawn_blocking("web-fetch-dns", move || {
+            use std::net::ToSocketAddrs;
+            if ready.send(()).is_err() { return Vec::new(); }
+            let Ok(host) = input.blocking_recv() else { return Vec::new(); };
+            (host.as_str(), port).to_socket_addrs().map(|addrs| addrs.collect()).unwrap_or_default()
+        }).map_err(|_| anyhow::anyhow!("DNS resolver is unavailable"))?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(self.timeout_secs.min(DEFAULT_EFFECT_AUTHORITY_TTL_SECONDS));
+        tokio::time::timeout_at(deadline, waiting).await??;
+        let _leases = HostDispatch::argument_leases().await?;
+        if tokio::time::Instant::now() >= deadline { return Ok(Vec::new()); }
+        release.send(host.to_owned()).map_err(|_| anyhow::anyhow!("DNS resolver is unavailable"))?;
+        Ok(tokio::time::timeout_at(deadline, worker).await??)
+    }
+
     /// Parse, resolve, and refuse the URL if it points at address space this
     /// tool must never reach.
     ///
@@ -98,14 +118,14 @@ impl WebFetchTool {
     async fn guard_url(
         &self,
         url: &url::Url,
-    ) -> Result<Vec<std::net::SocketAddr>, super::fetch_guard::FetchDenial> {
+    ) -> anyhow::Result<Vec<std::net::SocketAddr>> {
         use super::fetch_guard::{FetchDenial, check_resolved_addresses, check_scheme};
 
-        check_scheme(url)?;
+        check_scheme(url).map_err(anyhow::Error::msg)?;
 
         let host = url
             .host_str()
-            .ok_or_else(|| FetchDenial::UnresolvableHost(url.to_string()))?
+            .ok_or_else(|| anyhow::Error::msg(FetchDenial::UnresolvableHost(url.to_string())))?
             .to_string();
 
         // A literal IP needs no DNS round-trip, and must not get one: resolving
@@ -116,20 +136,20 @@ impl WebFetchTool {
             .trim_end_matches(']')
             .parse::<std::net::IpAddr>()
         {
-            check_resolved_addresses(&host, &[ip])?;
+            check_resolved_addresses(&host, &[ip]).map_err(anyhow::Error::msg)?;
             return Ok(vec![std::net::SocketAddr::new(ip, port)]);
         }
 
-        let lookup_host = host.clone();
-        let resolved = crate::uar::runtime::lifecycle::spawn_blocking("web-fetch-dns", move || {
-            use std::net::ToSocketAddrs;
-            (lookup_host.as_str(), port)
-                .to_socket_addrs()
-                .map(|addrs| addrs.collect::<Vec<_>>())
-                .unwrap_or_default()
-        }).map_err(|_| FetchDenial::UnresolvableHost(host.clone()))?
-        .await
-        .unwrap_or_default();
+        let resolved = if HostDispatch::tracks_knowledge() {
+            self.resolve_knowledge_host(&host, port).await?
+        } else {
+            let lookup_host = host.clone();
+            crate::uar::runtime::lifecycle::spawn_blocking("web-fetch-dns", move || {
+                use std::net::ToSocketAddrs;
+                (lookup_host.as_str(), port).to_socket_addrs().map(|addrs| addrs.collect::<Vec<_>>()).unwrap_or_default()
+            }).map_err(|_| anyhow::Error::msg(FetchDenial::UnresolvableHost(host.clone())))?
+            .await.unwrap_or_default()
+        };
 
         check_resolved_addresses(
             &host,
@@ -137,7 +157,7 @@ impl WebFetchTool {
                 .iter()
                 .map(std::net::SocketAddr::ip)
                 .collect::<Vec<_>>(),
-        )?;
+        ).map_err(anyhow::Error::msg)?;
         Ok(resolved)
     }
 }
@@ -201,6 +221,7 @@ impl NativeSkill for WebFetchTool {
         // untrusted input that can instruct it to fetch somewhere else.
         let addresses = match self.guard_url(&parsed).await {
             Ok(addresses) => addresses,
+            Err(error) if error.is::<crate::uar::rag::authority::KnowledgeBlocked>() || error.is::<DispatchOutcomeUnknown>() => return Err(error),
             Err(denial) => return Ok(json!({"ok": false, "error": denial.to_string()})),
         };
         let method = args.get("method").and_then(Value::as_str).unwrap_or("GET");
@@ -242,9 +263,32 @@ impl NativeSkill for WebFetchTool {
                 }
             }
         }
-        let mut response = match req.send().await {
-            Ok(r) => r,
-            Err(e) => return Ok(json!({"ok": false, "error": format!("Request failed: {}", e)})),
+        let mut response = if HostDispatch::tracks_knowledge() {
+            let request = match req.timeout(Duration::from_secs(self.timeout_secs.min(DEFAULT_EFFECT_AUTHORITY_TTL_SECONDS))).build() {
+                Ok(request) => request,
+                Err(_) => {
+                    HostDispatch::record_unsubmitted().await?;
+                    return Err(crate::uar::runtime::tool_admission::DispatchNotSubmitted.into());
+                }
+            };
+            let mut leases = HostDispatch::leases().await?;
+            // This request's URL, headers and optional body are all sensitive.
+            // reqwest's configured request timeout bounds the wait for headers.
+            for lease in &mut leases { lease.commit(); }
+            let response = client.execute(request).await;
+            drop(leases);
+            match response {
+                Ok(response) => response,
+                Err(_) => {
+                    HostDispatch::record_unknown().await?;
+                    return Err(DispatchOutcomeUnknown.into());
+                }
+            }
+        } else {
+            match req.send().await {
+                Ok(r) => r,
+                Err(e) => return Ok(json!({"ok": false, "error": format!("Request failed: {}", e)})),
+            }
         };
         let status = response.status().as_u16();
         let content_type = response

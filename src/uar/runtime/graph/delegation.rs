@@ -30,7 +30,16 @@ pub(crate) struct GraphCallerHandoff {
     text: String,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ModeledRootPin {
+    pub(crate) model: String,
+    pub(crate) connection_fingerprint: String,
+    pub(crate) registration_revision: String,
+    pub(crate) target_digest: String,
+}
+
 struct GraphCallerHost {
+    modeled_root_destination: Option<ModeledRootPin>,
     capture: GraphCallerTurnCapture,
     manager: crate::uar::runtime::manager::RunManager,
     persistence: Arc<dyn crate::uar::persistence::PersistenceLayer>,
@@ -117,20 +126,27 @@ impl GraphThreadDelegate {
     pub(crate) async fn eligible_local_agents(&self) -> anyhow::Result<AgentRoutingRoster> {
         let host = self.routing.as_ref()
             .ok_or_else(|| anyhow::anyhow!("graph_routing_host_missing"))?;
+        Self::current_local_roster(&host.manager, &host.source_agent_id, &self.run_id, &self.controls).await
+    }
+
+    pub(crate) async fn current_local_roster(
+        manager: &crate::uar::runtime::manager::RunManager, source_agent_id: &str, run_id: &str,
+        controls: &AgentToolContext,
+    ) -> anyhow::Result<AgentRoutingRoster> {
         anyhow::ensure!(
-            host.source_agent_id == self.controls.scope().caller().artifact_id
-                && self.controls.scope().caller().run_id.as_deref() == Some(self.run_id.as_str()),
+            source_agent_id == controls.scope().caller().artifact_id
+                && controls.scope().caller().run_id.as_deref() == Some(run_id),
             "graph_routing_host_scope_mismatch"
         );
         anyhow::ensure!(
-            self.controls.permits("spawn_agent") && self.controls.permits("wait_agents"),
+            controls.permits("spawn_agent") && controls.permits("wait_agents"),
             "Graph policy does not authorize child spawning and waiting"
         );
-        let agents = host.manager.list_registered_agents().await?;
+        let agents = manager.list_registered_agents().await?;
         let mut candidates = Vec::new();
         for agent in agents {
-            if agent.id == host.source_agent_id || agent.runtime.entry == "orchestrator"
-                || self.controls.scope().policy().intersect(&agent).is_err()
+            if agent.id == source_agent_id || agent.runtime.entry == "orchestrator"
+                || controls.scope().policy().intersect(&agent).is_err()
             {
                 continue;
             }
@@ -155,12 +171,13 @@ impl GraphThreadDelegate {
     pub(crate) fn with_caller_tools(
         mut self,
         capture: GraphCallerTurnCapture,
+        modeled_root_destination: Option<ModeledRootPin>,
         manager: crate::uar::runtime::manager::RunManager,
         persistence: Arc<dyn crate::uar::persistence::PersistenceLayer>,
         owner: crate::uar::runtime::actor::messages::ActorOwner,
         events: Arc<dyn RuntimeEventSink>,
     ) -> Self {
-        self.caller = Some(GraphCallerHost { capture, manager, persistence, owner, events });
+        self.caller = Some(GraphCallerHost { capture, modeled_root_destination, manager, persistence, owner, events });
         self
     }
 
@@ -357,15 +374,28 @@ impl GraphThreadDelegate {
         };
         // The same host gate charges the root tool budget. The service then
         // intersects policies and enforces the shared tree/model budget.
-        let result = match &self.caller {
-            Some(host) => {
-                let capture = GraphCallerTurnCapture::new(host.capture.input().clone(),
-                    host.capture.root_agent_id().to_owned(), host.capture.root_run_id().to_owned(),
-                    host.capture.root_session_id().to_owned(), graph_state);
-                self.controls.spawn_graph(request, capture).await
-            }
-            None => self.controls.spawn(request).await,
-        }.map_err(|error| {
+        let result = self.admission.dispatch(&admitted, async {
+            let result = match &self.caller {
+                Some(host) => {
+                    let mut graph_state = graph_state;
+                    if let Some(destination) = &host.modeled_root_destination
+                        && graph_state.pointer("/data/_client_tool_resume_node").and_then(serde_json::Value::as_str)
+                            .is_some_and(|node| host.manager.is_terminal_graph_node(node))
+                    {
+                        let data = graph_state.get_mut("data").and_then(serde_json::Value::as_object_mut)
+                            .ok_or_else(|| anyhow::anyhow!("graph_caller_state_invalid"))?;
+                        data.insert("_uar_modeled_root_destination".into(), serde_json::json!(destination.model));
+                        data.insert("_uar_modeled_root_pin".into(), serde_json::json!(destination));
+                    }
+                    let capture = GraphCallerTurnCapture::new(host.capture.input().clone(),
+                        host.capture.root_agent_id().to_owned(), host.capture.root_run_id().to_owned(),
+                        host.capture.root_session_id().to_owned(), graph_state);
+                    self.controls.spawn_graph(request, capture).await
+                }
+                None => self.controls.spawn(request).await,
+            };
+            result.map_err(anyhow::Error::from)
+        }).await?.map_err(|error| {
             tracing::error!(
                 run_id,
                 step,
@@ -432,7 +462,7 @@ impl GraphThreadDelegate {
             }),
         )
         .await?;
-        let outcome: anyhow::Result<AgentTurnOutcome> = match self.controls.spawn_remote(request).await {
+        let outcome: anyhow::Result<AgentTurnOutcome> = match self.admission.dispatch(&admitted, self.controls.spawn_remote(request)).await? {
             Ok(child) => self
                 .controls
                 .wait_first_turn(&child.thread_id)

@@ -17,11 +17,15 @@
 //! [`crate::uar::domain::context::ContextStrategy`] is derived from it here and
 //! is not part of any persisted policy.
 
-use crate::llm::{LlmDriver, Message};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
+
+use crate::llm::{LlmDriver, Message, MessageRole};
 use crate::uar::context::{
     ContextStrategy as DeclaredStrategy, split_pinned_system,
 };
-use crate::uar::context::strategy::trim_history_with_marked_prose_receipt_with_allowance;
+use crate::uar::context::strategy::{StrategyApplication, trim_history_with_marked_prose_receipt_with_allowance};
+use crate::uar::runtime::checkpoint::raw_digest;
 use crate::uar::domain::context::{
     ContextAction, ContextConfig, ContextStrategy as BudgetStrategy,
 };
@@ -38,23 +42,29 @@ use super::token_service::TokenService;
 pub fn canonical_prose_spans(messages: &[Message]) -> Vec<HostMarkedProseSpan> {
     let offset = usize::from(messages.first().is_some_and(|message|
         message.role == crate::llm::MessageRole::System));
-    let history = &messages[offset..];
-    let eligible = |message: &Message| matches!(message.role,
-        crate::llm::MessageRole::User | crate::llm::MessageRole::Assistant)
-        && message.tool_call_id.is_none()
-        && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
-        && matches!(&message.content, crate::llm::MessageContent::Text { content }
-            if !content.trim().is_empty());
+    prose_spans(&messages[offset..], |_| true)
+}
+
+fn prose_spans(history: &[Message], granted: impl Fn(usize) -> bool) -> Vec<HostMarkedProseSpan> {
+    let eligible = |index: usize| {
+        let message = &history[index];
+        granted(index)
+            && matches!(message.role, MessageRole::User | MessageRole::Assistant)
+            && message.tool_call_id.is_none()
+            && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
+            && matches!(&message.content, crate::llm::MessageContent::Text { content }
+                if !content.trim().is_empty())
+    };
     let mut spans = Vec::new();
     let mut index = 0;
     while index < history.len() {
-        if !eligible(&history[index]) {
+        if !eligible(index) {
             index += 1;
             continue;
         }
         let start = index;
         index += 1;
-        while index < history.len() && eligible(&history[index])
+        while index < history.len() && eligible(index)
             && history[index].role == history[start].role
         {
             index += 1;
@@ -62,6 +72,136 @@ pub fn canonical_prose_spans(messages: &[Message]) -> Vec<HostMarkedProseSpan> {
         spans.push(HostMarkedProseSpan::new(format!("canonical-prose-{start}-{index}"), start, index));
     }
     spans
+}
+
+/// Host snapshot ordered by occurrence, excluding the rendered system prompt.
+/// The grant is narrowed to plain dialogue before either reducer sees it.
+#[derive(Clone)]
+pub(crate) struct GovernedHistory {
+    digests: Vec<String>,
+    spans: Vec<HostMarkedProseSpan>,
+    eligible: BTreeSet<usize>,
+    prepared: Arc<OnceLock<Vec<Message>>>,
+}
+
+impl std::fmt::Debug for GovernedHistory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("GovernedHistory")
+            .field("occurrences", &self.digests.len())
+            .field("prepared", &self.prepared.get().is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl GovernedHistory {
+    pub(crate) fn new(history: &[Message], eligible_positions: &BTreeSet<usize>) -> Self {
+        let spans = prose_spans(history, |index| eligible_positions.contains(&index));
+        let eligible = spans.iter().flat_map(|span| span.start..span.end).collect();
+        Self {
+            digests: history.iter().map(raw_digest).collect(),
+            spans,
+            eligible,
+            prepared: Arc::new(OnceLock::new()),
+        }
+    }
+
+    fn missing(index: usize) -> ReduceHistoryError {
+        ReduceHistoryError::ProtectedHistoryOverflow {
+            protected_records: vec![format!("history_index_{index}")],
+        }
+    }
+
+    /// The caller captures the admitted turn along with the original history.
+    fn verify_source(&self, history: &[Message]) -> Result<(), ReduceHistoryError> {
+        if history.len() != self.digests.len() {
+            return Err(Self::missing(self.digests.len().min(history.len())));
+        }
+        for (index, expected) in self.digests.iter().enumerate() {
+            if !history.get(index).is_some_and(|record| raw_digest(record) == *expected) {
+                return Err(Self::missing(index));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prepared_messages(&self) -> Result<Vec<Message>, ReduceHistoryError> {
+        self.prepared.get().cloned().ok_or_else(|| Self::missing(0))
+    }
+
+    pub(crate) fn verify_prepared(&self, body: &[Message]) -> Result<(), ReduceHistoryError> {
+        let sealed = self.prepared.get().ok_or_else(|| Self::missing(0))?;
+        if raw_digest(sealed) != raw_digest(body) {
+            return Err(Self::missing(0));
+        }
+        Ok(())
+    }
+
+    /// Keep originals on the host. The structural reducer handles opaque
+    /// positional references and granted prose only. References retain their
+    /// roles for turn boundaries and cannot satisfy the prose span validator.
+    fn take_originals(&self, history: &mut [Message]) -> BTreeMap<usize, Message> {
+        let mut originals = BTreeMap::new();
+        for (index, record) in history.iter_mut().enumerate() {
+            if !self.eligible.contains(&index) {
+                let reference = Message {
+                    role: record.role.clone(),
+                    content: crate::llm::MessageContent::text(""),
+                    tool_call_id: Some(index.to_string()),
+                    tool_calls: None,
+                };
+                originals.insert(index, std::mem::replace(record, reference));
+            }
+        }
+        originals
+    }
+
+    /// Only references minted above have a tool_call_id. A generated summary
+    /// is plain text, so even a byte-identical answer cannot claim an occurrence.
+    fn restore_originals(
+        originals: BTreeMap<usize, Message>,
+        body: &mut [Message],
+    ) -> Result<Vec<Option<usize>>, ReduceHistoryError> {
+        let mut expected = originals.into_iter();
+        let mut origins = Vec::with_capacity(body.len());
+        for record in body {
+            let Some(reference) = &record.tool_call_id else {
+                origins.push(None);
+                continue;
+            };
+            let (index, original) = expected.next().ok_or_else(|| Self::missing(0))?;
+            if reference != &index.to_string() || record.role != original.role {
+                return Err(Self::missing(index));
+            }
+            *record = original;
+            origins.push(Some(index));
+        }
+        if let Some((index, _)) = expected.next() {
+            return Err(Self::missing(index));
+        }
+        Ok(origins)
+    }
+
+    fn seal(&self, body: &[Message], origins: &[Option<usize>]) -> Result<(), ReduceHistoryError> {
+        if body.len() != origins.len() {
+            return Err(Self::missing(0));
+        }
+        let mut protected = (0..self.digests.len()).filter(|index| !self.eligible.contains(index));
+        for (message, origin) in body.iter().zip(origins) {
+            if let Some(index) = origin
+                && (protected.next() != Some(*index) || raw_digest(message) != self.digests[*index])
+            {
+                return Err(Self::missing(*index));
+            }
+        }
+        if let Some(index) = protected.next() {
+            return Err(Self::missing(index));
+        }
+        let existing = self.prepared.get_or_init(|| body.to_vec());
+        if raw_digest(existing) != raw_digest(body) {
+            return Err(Self::missing(0));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug)]
@@ -422,25 +562,139 @@ pub async fn reduce_history_with_input_allowance_and_auxiliary(
     auxiliary_allowance: Option<&super::budget::AuxiliaryRequestAllowance>,
     eligible_prose: &[HostMarkedProseSpan],
 ) -> Result<(Vec<Message>, ReduceReport), ReduceHistoryError> {
+    reduce_history_with_governance(messages, declared, model, input_allowance, driver,
+        auxiliary_allowance, eligible_prose, None).await
+}
+
+/// Count-based strategies operate on original indices. A protected occurrence
+/// outside the ordinary count window is retained at its original position.
+fn trim_governed_window(
+    system: Option<Message>,
+    history: Vec<Message>,
+    declared: &DeclaredStrategy,
+    governed: &GovernedHistory,
+) -> (StrategyApplication, BTreeSet<usize>) {
+    let indices: Vec<_> = (0..history.len()).collect();
+    let ordinary: BTreeSet<_> = crate::uar::context::trim_count(indices, declared).into_iter().collect();
+    let mut kept: Vec<_> = system.into_iter().collect();
+    let mut removable = BTreeSet::new();
+    for (index, message) in history.into_iter().enumerate() {
+        if governed.eligible.contains(&index) {
+            if !ordinary.contains(&index) {
+                continue;
+            }
+            removable.insert(kept.len());
+        }
+        kept.push(message);
+    }
+    (StrategyApplication { messages: kept, tier_receipts: Vec::new() }, removable)
+}
+
+fn fit_governed_window(
+    messages: Vec<Message>,
+    removable: &BTreeSet<usize>,
+    declared: &DeclaredStrategy,
+    model: &str,
+    allowance: usize,
+) -> (Vec<Message>, Option<ContextAction>, BTreeSet<usize>) {
+    let mut tokens = TokenService::count_messages(model, &messages);
+    if tokens <= allowance {
+        return (messages, None, BTreeSet::new());
+    }
+    let before = tokens;
+    let priming = TokenService::count_messages(model, &[]);
+    let mut dropped = BTreeSet::new();
+    // KeepFirstLast normally gives its first non-system record priority.
+    let head = if matches!(declared, DeclaredStrategy::TruncateMiddle { .. }) {
+        messages.iter().position(|record| record.role != MessageRole::System)
+    } else {
+        None
+    };
+    for index in removable.iter().copied().filter(|index| Some(*index) != head)
+        .chain(head.filter(|index| removable.contains(index)))
+    {
+        if tokens <= allowance {
+            break;
+        }
+        let singleton = std::slice::from_ref(&messages[index]);
+        let cost = TokenService::count_messages(model, singleton).saturating_sub(priming);
+        tokens = tokens.saturating_sub(cost);
+        dropped.insert(index);
+    }
+    let action = ContextAction {
+        strategy: budget_strategy_for(declared),
+        messages_removed: dropped.len(),
+        tokens_saved: before.saturating_sub(tokens),
+        was_applied: !dropped.is_empty(),
+        summary_generated: false,
+    };
+    let kept = messages.into_iter().enumerate()
+        .filter_map(|(index, record)| (!dropped.contains(&index)).then_some(record))
+        .collect();
+    (kept, Some(action), dropped)
+}
+
+pub(crate) async fn reduce_history_with_governance(
+    messages: Vec<Message>,
+    declared: &DeclaredStrategy,
+    model: &str,
+    input_allowance: usize,
+    driver: Option<&dyn LlmDriver>,
+    auxiliary_allowance: Option<&super::budget::AuxiliaryRequestAllowance>,
+    eligible_prose: &[HostMarkedProseSpan],
+    governed: Option<&GovernedHistory>,
+) -> Result<(Vec<Message>, ReduceReport), ReduceHistoryError> {
     let original_history = serde_json::json!(&messages);
     let original_tokens = TokenService::count_messages(model, &messages);
     let original_message_count = messages.len();
     let normalize = normalize_history(&messages)?;
     let protected = protected_groups(&messages);
-    let (system, history) = split_pinned_system(messages);
+    let (system, mut history) = split_pinned_system(messages);
+    let pinned = usize::from(system.is_some());
+    let mut governed_spans;
+    let eligible_prose = if let Some(constraint) = governed {
+        constraint.verify_source(&history)?;
+        let protected_history = history.iter().enumerate()
+            .filter_map(|(index, record)| (!constraint.eligible.contains(&index)).then_some(record));
+        let protected: Vec<_> = system.iter().chain(protected_history).cloned().collect();
+        let required_tokens = TokenService::count_messages(model, &protected);
+        if required_tokens > input_allowance {
+            return Err(ReduceHistoryError::ContextOverflow { required_tokens, input_allowance });
+        }
+        governed_spans = constraint.spans.clone();
+        if let DeclaredStrategy::Summarize { threshold, .. } = declared {
+            let end = history.len().saturating_sub(*threshold);
+            governed_spans.retain_mut(|span| {
+                span.end = span.end.min(end);
+                span.start < span.end
+            });
+        }
+        &governed_spans
+    } else {
+        eligible_prose
+    };
+    let originals = governed.map(|constraint| constraint.take_originals(&mut history));
 
     // Stage 1, structural: message-count trimming and LLM summarization.
-    let structural = trim_history_with_marked_prose_receipt_with_allowance(
-        system,
-        history,
-        declared,
-        driver,
-        model,
-        auxiliary_allowance,
-        eligible_prose,
-    )
-    .await;
-    let after_structural = structural.messages;
+    let (structural, removable) = if let Some(constraint) = governed
+        && matches!(declared, DeclaredStrategy::SlidingWindow { .. } | DeclaredStrategy::TruncateMiddle { .. } | DeclaredStrategy::Auto)
+    {
+        let (structural, removable) = trim_governed_window(system, history, declared, constraint);
+        (structural, Some(removable))
+    } else {
+        (trim_history_with_marked_prose_receipt_with_allowance(system, history, declared,
+            driver, model, auxiliary_allowance, eligible_prose).await, None)
+    };
+    let mut after_structural = structural.messages;
+    let mut origins = if let Some(originals) = originals {
+        let body = &mut after_structural[pinned..];
+        let body_origins = GovernedHistory::restore_originals(originals, body)?;
+        let mut all = vec![None; pinned];
+        all.extend(body_origins);
+        Some(all)
+    } else {
+        None
+    };
     let structural_action = (original_history != serde_json::json!(&after_structural)).then(|| ContextAction {
         strategy: budget_strategy_for(declared),
         messages_removed: original_message_count.saturating_sub(after_structural.len()),
@@ -465,14 +719,23 @@ pub async fn reduce_history_with_input_allowance_and_auxiliary(
 
     // Stage 2, token budget: enforce the model's window. The manager preserves
     // system messages itself, so the pinned message can travel with the list.
-    let mut config = budget_config(declared, input_allowance);
-    config.max_tokens = Some(input_allowance);
-    let manager = ContextManager::for_model(config, model);
-    let (after_budget, mut context_action) = manager
+    let (after_budget, mut context_action) = if let Some(removable) = removable {
+        let (messages, action, dropped) =
+            fit_governed_window(after_structural, &removable, declared, model, input_allowance);
+        origins = origins.map(|source| source.into_iter().enumerate()
+            .filter_map(|(index, origin)| (!dropped.contains(&index)).then_some(origin)).collect());
+        (messages, action)
+    } else if governed.is_some() {
+        // No token-stage grant permits reducing a generated summary.
+        (after_structural, None)
+    } else {
+        let mut config = budget_config(declared, input_allowance);
+        config.max_tokens = Some(input_allowance);
+        let manager = ContextManager::for_model(config, model);
         // Structural summarization has already consumed the marks. Generated
         // summaries do not inherit eligibility implicitly and cannot recurse.
-        .apply_with_marked_prose(after_structural, input_allowance, driver, None, &[])
-        .await;
+        manager.apply_with_marked_prose(after_structural, input_allowance, driver, None, &[]).await
+    };
     if let Some(structural) = structural_action {
         match &mut context_action {
             Some(action) => {
@@ -495,6 +758,10 @@ pub async fn reduce_history_with_input_allowance_and_auxiliary(
             required_tokens,
             input_allowance,
         });
+    }
+    if let Some(constraint) = governed {
+        let origins = origins.as_ref().ok_or_else(|| GovernedHistory::missing(0))?;
+        constraint.seal(&final_messages[pinned..], &origins[pinned..])?;
     }
     structural_receipt["final_sha256"] = format!("sha256:{}",
         crate::uar::runtime::checkpoint::raw_digest(&final_messages)).into();

@@ -33,6 +33,7 @@ pub mod provider_error;
 pub mod registry;
 pub mod response_format;
 pub mod router;
+pub(crate) mod task_classifier;
 pub(crate) mod team_failure;
 pub mod team_profile;
 mod tool_call_identity;
@@ -424,13 +425,14 @@ impl LlmRequest {
 /// Proven reservation evidence from a driver's already prepared final request.
 ///
 /// This is available only from a captured driver that can serialize the same
-/// endpoint-bound representation it will dispatch. It does not certify provider
-/// image-token capacity or infer a capability from a model name.
+/// endpoint-bound representation it will dispatch. Image evidence is specific
+/// to the admitted synthetic endpoint and never inferred from a model name.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreparedFinalWireBudget {
     pub(crate) input_tokens: u64,
     pub(crate) output_tokens: u64,
+    pub(crate) bounded_image_wire_sha256: Option<[u8; 32]>,
 }
 
 /// Trait for LLM streaming drivers.
@@ -456,6 +458,13 @@ pub trait LlmDriver: Send + Sync {
     /// This is a construction fact, not a provider or model-name capability
     /// declaration. Native adapters retain their own established paths.
     fn supports_admitted_inline_images(&self) -> bool {
+        false
+    }
+
+    /// Whether the governed graph host supplies native media separately from
+    /// the registered router's textual dialogue projection.
+    #[doc(hidden)]
+    fn supplies_typed_graph_media(&self) -> bool {
         false
     }
 

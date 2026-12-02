@@ -24,7 +24,11 @@ pub enum SerializedCountingContract {
     ExactCl100kJsonV1,
     /// The same local estimate without a proven destination framing contract.
     ApproximateCl100kJsonV1,
+    /// Owned loopback peer: one unit per wire JSON byte plus four for the pinned PNG.
+    SyntheticImageEnvelopeV1,
 }
+
+pub(crate) const SYNTHETIC_IMAGE_COUNTING_REVISION: &str = "synthetic-image-envelope-v1";
 
 /// Which tiktoken encoding a model resolves to.
 ///
@@ -70,15 +74,11 @@ impl TokenService {
     /// Count one complete serialized request under an explicit framing contract.
     ///
     /// # Errors
-    /// Returns an error when the supplied bytes are not UTF-8 JSON text.
+    /// Returns an error for invalid UTF-8 or a failed synthetic image proof.
     pub fn count_serialized(
         contract: SerializedCountingContract,
         request_bytes: &[u8],
-    ) -> Result<CountedTokens, std::str::Utf8Error> {
-        let request = std::str::from_utf8(request_bytes)?;
-        let tokens = cl100k_base_singleton()
-            .encode_with_special_tokens(request)
-            .len() as u64;
+    ) -> anyhow::Result<CountedTokens> {
         let (quality, revision) = match contract {
             SerializedCountingContract::ExactCl100kJsonV1 => {
                 (CountQuality::Exact, "exact-cl100k-json-v1")
@@ -86,12 +86,65 @@ impl TokenService {
             SerializedCountingContract::ApproximateCl100kJsonV1 => {
                 (CountQuality::Approximate, "approximate-cl100k-json-v1")
             }
+            SerializedCountingContract::SyntheticImageEnvelopeV1 => {
+                return Self::count_synthetic_image_envelope(request_bytes);
+            }
         };
+        let request = std::str::from_utf8(request_bytes)?;
+        let tokens = cl100k_base_singleton()
+            .encode_with_special_tokens(request)
+            .len() as u64;
         Ok(CountedTokens {
             tokens,
             quality,
             revision: revision.to_string(),
         })
+    }
+
+    fn count_synthetic_image_envelope(bytes: &[u8]) -> anyhow::Result<CountedTokens> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use serde_json::Value;
+        use sha2::{Digest as _, Sha256};
+
+        const PNG_SHA256: [u8; 32] = [
+            0xab, 0xb0, 0x52, 0xa9, 0x7d, 0xde, 0x1d, 0x81, 0x48, 0x40, 0xe5, 0x56, 0xc2, 0x0b, 0x34, 0x80,
+            0x09, 0xf7, 0xeb, 0x10, 0xdb, 0xc6, 0xd9, 0x99, 0x81, 0x45, 0xb2, 0x11, 0xa4, 0x23, 0x4b, 0xc3,
+        ];
+        const PNG_BASE64_LEN: usize = 108;
+        const PNG_PIXELS: u64 = 4;
+
+        let body: Value = serde_json::from_slice(bytes)?;
+        let messages = body.get("messages").and_then(Value::as_array)
+            .ok_or_else(|| anyhow::anyhow!("synthetic image tariff requires messages"))?;
+        let mut images = messages.iter()
+            .filter_map(|message| message.get("content").and_then(Value::as_array))
+            .flatten()
+            .filter(|part| part.get("type").and_then(Value::as_str) != Some("text"));
+        let part = images.next().ok_or_else(|| anyhow::anyhow!("synthetic image tariff requires one image"))?;
+        anyhow::ensure!(
+            images.next().is_none()
+                && part.get("type").and_then(Value::as_str) == Some("image_url")
+                && part.pointer("/image_url/detail").and_then(Value::as_str) == Some("low"),
+            "synthetic image tariff requires exactly one image at low detail"
+        );
+        let encoded = part.pointer("/image_url/url").and_then(Value::as_str)
+            .and_then(|url| url.strip_prefix("data:image/png;base64,"))
+            .filter(|encoded| encoded.len() == PNG_BASE64_LEN)
+            .ok_or_else(|| anyhow::anyhow!("synthetic image tariff requires the pinned inline PNG"))?;
+        let image = STANDARD.decode(encoded)
+            .map_err(|_| anyhow::anyhow!("synthetic image tariff requires valid PNG encoding"))?;
+        let image_sha256: [u8; 32] = Sha256::digest(&image).into();
+        anyhow::ensure!(
+            image_sha256 == PNG_SHA256,
+            "synthetic image tariff requires the pinned 2 by 2 PNG"
+        );
+        anyhow::ensure!(
+            std::str::from_utf8(bytes)?.matches(encoded).take(2).count() == 1,
+            "synthetic image tariff requires one copy of the pinned payload"
+        );
+        let tokens = u64::try_from(bytes.len())?.checked_add(PNG_PIXELS)
+            .ok_or_else(|| anyhow::anyhow!("synthetic image tariff overflow"))?;
+        Ok(CountedTokens { tokens, quality: CountQuality::Exact, revision: SYNTHETIC_IMAGE_COUNTING_REVISION.to_owned() })
     }
 
     /// Resolve a model identifier to its tiktoken encoding.

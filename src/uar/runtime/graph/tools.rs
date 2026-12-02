@@ -19,6 +19,17 @@ enum GraphOutput {
 
 type PendingCall = Pin<Box<dyn Future<Output = anyhow::Result<GraphOutput>> + Send>>;
 
+// The shutdown waiter can poll a retained operation after its originating
+// graph node was cancelled. Carry the node identity with the future itself.
+fn retain_operation(
+    operation: impl Future<Output = anyhow::Result<GraphOutput>> + Send + 'static,
+) -> PendingCall {
+    match super::engine::ACTIVE_GRAPH_STEP.try_with(Clone::clone) {
+        Ok(graph) => Box::pin(super::engine::ACTIVE_GRAPH_STEP.scope(graph, operation)),
+        Err(_) => Box::pin(operation),
+    }
+}
+
 #[derive(Default)]
 struct Calls {
     pending: Option<PendingCall>,
@@ -44,6 +55,7 @@ pub struct GraphToolHost {
     run_id: String,
     orchestrator: Arc<Orchestrator>,
     events: Arc<dyn RuntimeEventSink>,
+    claim_review: Option<Arc<super::super::manager::KnowledgeAnswerReview>>,
     closed: AtomicBool,
     cancellation: tokio_util::sync::CancellationToken,
     dialogue: crate::session::Session,
@@ -73,11 +85,13 @@ impl GraphToolHost {
         persistence: Option<Arc<dyn crate::uar::persistence::PersistenceLayer>>,
         a2ui: Arc<dyn A2uiReplayBackbone>,
         presentations: Arc<super::super::presentations::RunPresentationSnapshot>,
+        claim_review: Option<Arc<super::super::manager::KnowledgeAnswerReview>>,
     ) -> Self {
         Self {
             run_id,
             orchestrator,
             events,
+            claim_review,
             dialogue,
             conversation,
             persistence,
@@ -114,7 +128,7 @@ impl GraphToolHost {
         let orchestrator = Arc::clone(&self.orchestrator);
         let events = Arc::clone(&self.events);
         let cancellation = self.cancellation.clone();
-        calls.pending = Some(Box::pin(async move {
+        calls.pending = Some(retain_operation(async move {
             std::panic::AssertUnwindSafe(orchestrator.execute_graph_mcp_tool(
                 &run_id,
                 step,
@@ -180,6 +194,7 @@ impl GraphToolHost {
             Arc::clone(&self.a2ui),
             Arc::clone(&self.presentations),
             cancellation.clone(),
+            self.claim_review.clone(),
         );
         // Node instructions apply to this request only, not subsequent nodes
         // or the persisted dialogue returned by the transcript.
@@ -228,7 +243,7 @@ impl GraphToolHost {
             }
             Ok(GraphOutput::Model(result))
         };
-        calls.pending = Some(Box::pin(async move {
+        calls.pending = Some(retain_operation(async move {
             // Cover finalization and persistence too: a completed, panicked
             // future must never remain available for shutdown to poll again.
             std::panic::AssertUnwindSafe(operation)

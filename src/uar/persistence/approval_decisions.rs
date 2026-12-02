@@ -51,6 +51,9 @@ pub struct ApprovalRecord {
     pub updated_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<ApprovalContinuation>,
+    /// The issuing host retained this undecided challenge after orderly cleanup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shutdown_preserved_at: Option<DateTime<Utc>>,
 }
 
 /// Read-time availability is local to this broker, never persisted authority.
@@ -78,9 +81,22 @@ impl ApprovalRecord {
         Self { state: ApprovalState::Expired, decision: None, updated_at: self.expires_at, ..self.clone() }
     }
 
+    pub(crate) fn preserve_on_shutdown(&self, now: DateTime<Utc>) -> Self {
+        Self { shutdown_preserved_at: Some(now), updated_at: now, ..self.clone() }
+    }
+
     pub fn validate_transition(&self, next: &Self) -> anyhow::Result<()> {
-        anyhow::ensure!(self.state == ApprovalState::Pending && next.state != ApprovalState::Pending,
-            "Approval transition requires a pending challenge");
+        if next.state == ApprovalState::Pending {
+            let preserved = next.shutdown_preserved_at
+                .ok_or_else(|| anyhow::anyhow!("Pending transition has no shutdown evidence"))?;
+            anyhow::ensure!(self.state == ApprovalState::Pending && self.decision.is_none()
+                && self.continuation.is_some()
+                && self.shutdown_preserved_at.is_none() && self.updated_at <= preserved
+                && preserved < self.expires_at && *next == self.preserve_on_shutdown(preserved),
+                "Shutdown preservation must retain the exact pending challenge");
+            return Ok(());
+        }
+        anyhow::ensure!(self.state == ApprovalState::Pending, "Approval transition requires a pending challenge");
         let mut identity = next.clone();
         identity.state = self.state;
         identity.decision = self.decision.clone();

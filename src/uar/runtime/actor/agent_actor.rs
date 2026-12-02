@@ -126,6 +126,7 @@ impl Actor for AgentActor {
                 content,
                 credential_capture,
                 client_tools,
+                dispatch,
                 artifacts,
                 reply,
             } => {
@@ -134,7 +135,7 @@ impl Actor for AgentActor {
                 } else {
                     let mut session = state.session.lock().await;
                     match session.refresh_owner(owner) {
-                        Ok(()) => session.execute_named_with_client_tools(content, run_id, Some(artifacts.clone()), credential_capture, client_tools)
+                        Ok(()) => session.execute_named_with_client_tools(content, run_id, Some(artifacts.clone()), credential_capture, client_tools, dispatch)
                             .await.map_err(super::messages::ActorRunError::Host),
                         Err(error) => Err(super::messages::ActorRunError::Host(error)),
                     }

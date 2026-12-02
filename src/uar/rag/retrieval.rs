@@ -7,7 +7,113 @@ use crate::uar::domain::{
     graph::{Citation, RAGContext},
     knowledge::{KnowledgeChunk, KnowledgeMatch},
 };
+use crate::uar::{
+    domain::knowledge::{DocumentStatus, EmbeddingFingerprint},
+    persistence::{PersistenceLayer, ingestion_records::{IngestionJob, IngestionState}},
+};
+use super::authority::KnowledgeBlocked;
 use std::collections::HashMap;
+use uuid::Uuid;
+
+/// Follow the previous and next positions in the durable ingestion sequence.
+/// Older uploads without the generation-bound position keep ordinary vector retrieval.
+pub(crate) async fn document_neighbors(
+    store: &dyn PersistenceLayer, owner: &str, selected_kbs: &[String], space: &EmbeddingFingerprint,
+    seed: &KnowledgeChunk, query: &[f32], min_score: f32,
+) -> anyhow::Result<Vec<KnowledgeMatch>> {
+    if !store.supports_durable_ingestion() { return Ok(Vec::new()); }
+    let Some(meta) = &seed.metadata else { return Ok(Vec::new()) };
+    if meta.get("ingestion_generation").is_none() { return Ok(Vec::new()); }
+    let document = seed.document_id.as_deref().ok_or(KnowledgeBlocked)?;
+    let index = meta["index"].as_u64().ok_or(KnowledgeBlocked)?;
+    anyhow::ensure!(seed.owner_id == owner && selected_kbs.contains(&seed.kb_id), KnowledgeBlocked);
+    let job = store.get_ingestion_job(owner, document).await?.ok_or(KnowledgeBlocked)?;
+    job.validate_namespace()?;
+    let recorded_space = serde_json::to_value(space)?;
+    anyhow::ensure!(job.owner_id == owner && job.document_id == document && job.kb_id == seed.kb_id
+        && job.state == IngestionState::Indexed && !job.generation.is_empty()
+        && position_matches(seed, &job, index, &recorded_space), KnowledgeBlocked);
+    if !job.source_freshness.is_current() { return Ok(Vec::new()); }
+    let kb = store.get_knowledge_base(owner, &seed.kb_id).await?.ok_or(KnowledgeBlocked)?;
+    let doc = store.get_document(owner, document).await?.ok_or(KnowledgeBlocked)?;
+    anyhow::ensure!(kb.owner_id == owner && kb.id == seed.kb_id && !kb.regeneration_unavailable()
+        && kb.config.indexed_embedding.as_ref() == Some(space)
+        && doc.owner_id == owner && doc.id == document && doc.kb_id == kb.id
+        && doc.status == DocumentStatus::Indexed && index < doc.chunk_count as u64, KnowledgeBlocked);
+    let mut adjacent = Vec::with_capacity(2);
+    for position in [index.checked_sub(1), index.checked_add(1)].into_iter().flatten()
+        .filter(|position| *position < doc.chunk_count as u64) {
+        let hit = store.score_knowledge_chunk(owner, job.chunk_id(position), query).await?.ok_or(KnowledgeBlocked)?;
+        anyhow::ensure!(position_matches(&hit.chunk, &job, position, &recorded_space), KnowledgeBlocked);
+        if hit.score.is_finite() && hit.score >= min_score { adjacent.push(hit); }
+    }
+    // Point reads can straddle regeneration or withdrawal on another host.
+    let after = store.get_knowledge_base(owner, &kb.id).await?.ok_or(KnowledgeBlocked)?;
+    anyhow::ensure!(after.owner_id == owner && after.id == kb.id && after.created_at == kb.created_at
+        && after.config.indexed_embedding == kb.config.indexed_embedding && after.config.regeneration == kb.config.regeneration
+        && store.get_ingestion_job(owner, document).await?.as_ref() == Some(&job)
+        && store.get_document(owner, document).await?.is_some_and(|current| current.owner_id == owner
+            && current.kb_id == kb.id && current.id == doc.id && current.status == doc.status
+            && current.updated_at == doc.updated_at && current.chunk_count == doc.chunk_count), KnowledgeBlocked);
+    adjacent.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.chunk.id.cmp(&b.chunk.id)));
+    Ok(adjacent)
+}
+
+fn position_matches(chunk: &KnowledgeChunk, job: &IngestionJob, position: u64, space: &serde_json::Value) -> bool {
+    chunk.id == job.chunk_id(position) && chunk.owner_id == job.owner_id && chunk.kb_id == job.kb_id
+        && chunk.document_id.as_deref() == Some(job.document_id.as_str())
+        && chunk.metadata.as_ref().is_some_and(|meta| meta["index"].as_u64() == Some(position)
+            && meta["ingestion_generation"].as_str() == Some(job.generation.as_str())
+            && meta["embedding_space"] == *space
+            && meta["knowledge_regeneration"].as_str() == job.regeneration.as_deref())
+}
+
+#[derive(Default)]
+pub(crate) struct RankedKnowledge {
+    pub matches: Vec<KnowledgeMatch>,
+    pub adjacency: Vec<DocumentRank>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct DocumentRank {
+    pub chunk_id: Uuid,
+    vector_rank: Option<usize>,
+    graph_rank: Option<usize>,
+    pub seed_chunk_id: Option<Uuid>,
+    fused_rank: usize,
+}
+
+pub(crate) fn rank_document_neighbors(
+    vector: Vec<KnowledgeMatch>, mut neighbors: Vec<KnowledgeMatch>, limit: usize,
+) -> RankedKnowledge {
+    let Some(seed_id) = vector.first().map(|m| m.chunk.id) else { return RankedKnowledge::default() };
+    if neighbors.is_empty() || limit < 2 {
+        return RankedKnowledge { matches: vector, adjacency: Vec::new() };
+    }
+    let original: HashMap<_, _> = vector.iter().enumerate().map(|(rank, m)| (m.chunk.id, (rank + 1, m.score))).collect();
+    let outside = neighbors.iter().find(|m| !original.contains_key(&m.chunk.id)).map(|m| m.chunk.id);
+    neighbors.retain(|m| original.contains_key(&m.chunk.id) || Some(m.chunk.id) == outside);
+    let graph_scores: HashMap<_, _> = neighbors.iter().map(|m| (m.chunk.id, m.score)).collect();
+    // Fuse full lane ranks. Reserve one final place by displacing the lowest
+    // vector-only non-seed after scoring when a structural hit missed the full pool.
+    let displaced = (vector.len() == limit && outside.is_some()).then(|| vector.iter().rev()
+        .find(|m| m.chunk.id != seed_id && !graph_scores.contains_key(&m.chunk.id)).map(|m| m.chunk.id)).flatten();
+    let fused = HybridRetriever::with_config(HybridRetrieverConfig {
+        max_results: limit.saturating_add(neighbors.len()), ..Default::default()
+    })
+        .fuse(vector, neighbors);
+    let mut ranked = RankedKnowledge::default();
+    for (index, hit) in fused.into_iter().filter(|hit| Some(hit.chunk.id) != displaced).take(limit).enumerate() {
+        let id = hit.chunk.id;
+        let vector = original.get(&id);
+        let score = vector.map(|entry| entry.1).unwrap_or_else(|| graph_scores[&id]);
+        ranked.adjacency.push(DocumentRank { chunk_id: id, vector_rank: vector.map(|entry| entry.0),
+            graph_rank: hit.graph_rank.map(|rank| rank + 1), seed_chunk_id: hit.graph_rank.map(|_| seed_id),
+            fused_rank: index + 1 });
+        ranked.matches.push(KnowledgeMatch { chunk: hit.chunk, score });
+    }
+    ranked
+}
 
 // =============================================================================
 // Configuration

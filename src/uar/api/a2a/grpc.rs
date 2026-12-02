@@ -170,6 +170,46 @@ impl GrpcAgentService {
     }
 }
 
+impl GrpcAgentService {
+    async fn send_task(
+        &self,
+        request: Request<SendMessageRequest>,
+    ) -> Result<(Task, UserContext, String), Status> {
+        let (owner, user, instance_id, agent_id, credential_capture) = self.caller(&request).await?;
+        self.state
+            .admission
+            .admit(&user, &agent_id)
+            .await
+            .map_err(admission_error)?;
+        let req = request.into_inner();
+        let message = req
+            .message
+            .ok_or_else(|| Status::invalid_argument("message is required"))?;
+        if message.role != "user" {
+            return Err(Status::invalid_argument("agent input must have user role"));
+        }
+        let task = self
+            .state
+            .threads
+            .send_with_capture(
+                &owner,
+                &user,
+                instance_id.as_deref(),
+                &agent_id,
+                MessageSendParams {
+                    message: pb_message_to_a2a(&message),
+                    task_id: (!req.task_id.is_empty()).then_some(req.task_id),
+                    context_id: None,
+                    metadata: Default::default(),
+                },
+                credential_capture,
+            )
+            .await
+            .map_err(task_error)?;
+        Ok((task, user, agent_id))
+    }
+}
+
 fn admission_error(error: A2aAdmissionError) -> Status {
     match error {
         A2aAdmissionError::Forbidden => Status::permission_denied("insufficient scope"),
@@ -177,7 +217,16 @@ fn admission_error(error: A2aAdmissionError) -> Status {
     }
 }
 
+pub(super) fn read_refusal_status(reason: crate::uar::api::run_events::PublicReadRefusal) -> Status {
+    use crate::uar::api::run_events::PublicReadRefusal;
+    match reason {
+        PublicReadRefusal::KnowledgeBlocked => Status::permission_denied(reason.code()),
+        PublicReadRefusal::ToolOutcomeUnknown => Status::failed_precondition(reason.code()),
+    }
+}
+
 fn task_error(error: TaskError) -> Status {
+    if let Some(reason) = error.read_refusal() { return read_refusal_status(reason); }
     match error {
         TaskError::NotFound => Status::not_found("task not found"),
         TaskError::Conflict => {
@@ -233,39 +282,11 @@ fn grpc_expected_revision<T>(request: &Request<T>) -> Result<Option<u64>, Status
 #[tonic::async_trait]
 impl AgentService for GrpcAgentService {
     async fn message_send(
-        &self,
-        request: Request<SendMessageRequest>,
+        &self, request: Request<SendMessageRequest>,
     ) -> Result<Response<PbTaskResponse>, Status> {
-        let (owner, user, instance_id, agent_id, credential_capture) = self.caller(&request).await?;
-        self.state
-            .admission
-            .admit(&user, &agent_id)
-            .await
-            .map_err(admission_error)?;
-        let req = request.into_inner();
-        let message = req
-            .message
-            .ok_or_else(|| Status::invalid_argument("message is required"))?;
-        if message.role != "user" {
-            return Err(Status::invalid_argument("agent input must have user role"));
-        }
-        let task = self
-            .state
-            .threads
-            .send_with_capture(
-                &owner,
-                instance_id.as_deref(),
-                &agent_id,
-                MessageSendParams {
-                    message: pb_message_to_a2a(&message),
-                    task_id: (!req.task_id.is_empty()).then_some(req.task_id),
-                    context_id: None,
-                    metadata: Default::default(),
-                },
-                credential_capture,
-            )
-            .await
-            .map_err(task_error)?;
+        let (task, user, agent) = self.send_task(request).await?;
+        let mut lease = None;
+        self.state.threads.authorize_task_output(&user, &agent, &task, &mut lease).await.map_err(task_error)?;
         Ok(Response::new(task_to_pb(&task)))
     }
 
@@ -273,9 +294,10 @@ impl AgentService for GrpcAgentService {
         &self,
         request: Request<GetTaskRequest>,
     ) -> Result<Response<PbTaskResponse>, Status> {
-        let (owner, _, _, agent_id, _) = self.caller(&request).await?;
+        let (owner, user, _, agent_id, _) = self.caller(&request).await?;
         let workspace_id = grpc_workspace(&request)?;
         let task_id = request.into_inner().task_id;
+        let mut lease = None;
         let task = if let Some(authority) = self.state.threads.full_harness()
             && authority.is_task_id(&task_id)
         {
@@ -289,11 +311,13 @@ impl AgentService for GrpcAgentService {
                 .await
                 .map_err(full_harness_task_error)?
         } else {
-            self.state
+            let task = self.state
                 .threads
                 .get(&owner, &agent_id, &task_id)
                 .await
-                .map_err(task_error)?
+                .map_err(task_error)?;
+            self.state.threads.authorize_task_output(&user, &agent_id, &task, &mut lease).await.map_err(task_error)?;
+            task
         };
         Ok(Response::new(task_to_pb(&task)))
     }
@@ -302,9 +326,10 @@ impl AgentService for GrpcAgentService {
         &self,
         request: Request<CancelTaskRequest>,
     ) -> Result<Response<PbTaskResponse>, Status> {
-        let (owner, _, _, agent_id, _) = self.caller(&request).await?;
+        let (owner, user, _, agent_id, _) = self.caller(&request).await?;
         let workspace_id = grpc_workspace(&request)?;
         let task_id = request.get_ref().task_id.clone();
+        let mut lease = None;
         let task = if let Some(authority) = self.state.threads.full_harness()
             && authority.is_task_id(&task_id)
         {
@@ -324,11 +349,13 @@ impl AgentService for GrpcAgentService {
                 .await
                 .map_err(full_harness_task_error)?
         } else {
-            self.state
+            let task = self.state
                 .threads
                 .cancel(&owner, &agent_id, &task_id)
                 .await
-                .map_err(task_error)?
+                .map_err(task_error)?;
+            self.state.threads.authorize_task_output(&user, &agent_id, &task, &mut lease).await.map_err(task_error)?;
+            task
         };
         Ok(Response::new(task_to_pb(&task)))
     }
@@ -341,14 +368,15 @@ impl AgentService for GrpcAgentService {
         &self,
         request: Request<SendMessageRequest>,
     ) -> Result<Response<Self::MessageStreamStream>, Status> {
-        let task_response = self.message_send(request).await?.into_inner();
-        let event = PbTaskEvent {
-            task_id: task_response.task_id.clone(),
-            event_type: "status_update".to_owned(),
-            state: Some(task_response),
-        };
+        let (task, user, agent) = self.send_task(request).await?;
+        let threads = Arc::clone(&self.state.threads);
         Ok(Response::new(Box::pin(futures::stream::once(async move {
-            Ok(event)
+            let mut lease = None;
+            threads.authorize_task_output(&user, &agent, &task, &mut lease).await.map_err(task_error)?;
+            Ok(PbTaskEvent {
+                task_id: task.id.clone(), event_type: "status_update".to_owned(),
+                state: Some(task_to_pb(&task)),
+            })
         }))))
     }
 }

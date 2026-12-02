@@ -8,6 +8,7 @@ use crate::uar::security::credential_capture::AuthenticatedCredentialCapture;
 use super::handler::{AcpSessionStore, dispatch_with_capture};
 use super::types::{JsonRpcRequest, JsonRpcResponse, RPC_PARSE_ERROR};
 use crate::AppState;
+use crate::uar::api::run_events::{PublicReadRefusal, checked_retained_knowledge, guard_finite_json};
 use crate::uar::security::claims::UserContext;
 use axum::{
     Extension, Json, Router,
@@ -106,8 +107,8 @@ async fn handle_rpc(
             return (StatusCode::OK, Json(resp)).into_response();
         }
     };
-    let resp = dispatch_with_capture(req, state, sessions, &user, credential_capture).await;
-    (StatusCode::OK, Json(resp)).into_response()
+    let resp = dispatch_with_capture(req, Arc::clone(&state), sessions, &user, credential_capture).await;
+    checked_json(resp, state, user).await
 }
 
 /// SSE streaming endpoint — sends ACP run events as Server-Sent Events.
@@ -141,7 +142,7 @@ async fn handle_rpc_stream(
     // Start the run and subscribe to its event stream.
     let resp = dispatch_with_capture(req, Arc::clone(&state), Arc::clone(&sessions), &user, credential_capture).await;
     if resp.error.is_some() {
-        return (StatusCode::OK, Json(resp)).into_response();
+        return checked_json(resp, state, user).await;
     }
 
     // Caller-tool continuations are persisted and completed before public replay.
@@ -151,6 +152,9 @@ async fn handle_rpc_stream(
             serialized.push(Event::default().event("acp_result").data(result.to_string()));
         }
         let replay = stream::iter(serialized.into_iter().map(Ok::<Event, Infallible>));
+        let denial_id = resp.id;
+        let replay = crate::uar::api::sse::guard_knowledge_frames(replay, Arc::clone(&state.run_manager),
+            user, resp.knowledge_runs, move |reason| blocked_frames(denial_id, reason));
         return Sse::new(replay).into_response();
     }
 
@@ -175,6 +179,9 @@ async fn handle_rpc_stream(
                     Err(_) => None, // Channel closed — run is done
                 }
             });
+            let denial_id = resp.id;
+            let stream = crate::uar::api::sse::guard_public_frames(stream, Arc::clone(&state.run_manager),
+                user, run_id, move |reason| blocked_frames(denial_id, reason));
             Sse::new(stream).into_response()
         }
         None => (
@@ -184,4 +191,21 @@ async fn handle_rpc_stream(
             .into_response(),
     };
     sse_stream
+}
+
+async fn checked_json(mut packet: JsonRpcResponse, state: Arc<AppState>, user: UserContext) -> Response {
+    let runs = std::mem::take(&mut packet.knowledge_runs);
+    let lease = match checked_retained_knowledge(&state.run_manager, &user, &runs).await {
+        Ok(lease) => lease,
+        Err(reason) => return Json(super::handler::read_refusal(packet.id, reason)).into_response(),
+    };
+    let id = packet.id.clone();
+    guard_finite_json(Json(packet).into_response(), lease, async move {
+        checked_retained_knowledge(&state.run_manager, &user, &runs).await
+    }, move |reason| json!(super::handler::read_refusal(id, reason)))
+}
+
+fn blocked_frames(id: Option<Value>, reason: PublicReadRefusal) -> Vec<Event> {
+    vec![Event::default().event("acp_result")
+        .data(json!(super::handler::read_refusal(id, reason)).to_string())]
 }

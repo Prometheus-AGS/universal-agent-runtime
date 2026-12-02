@@ -247,19 +247,19 @@ async fn stream_task(
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.parse().ok())
     });
-    let mut replay = state
-        .authority
-        .manager
-        .history_since(&receipt.run_id, None)
-        .await
-        .ok_or_else(|| {
-            ApiError::gone(
-                "task_unresolved",
-                "native run stream is unavailable",
-                Some(id.clone()),
-                None,
-            )
-        })?;
+    // Capture a subscriber first so a terminal emitted during the replay read is retained.
+    let receiver = state.authority.manager.subscribe(&receipt.run_id).await;
+    let Some(mut replay) = state.authority.manager.history_since_for_context(&user, &receipt.run_id, None).await else {
+        if let Err(error) =
+            crate::uar::api::run_events::checked_public_run(&state.authority.manager, &user, &receipt.run_id).await
+            && error.refusal().is_some()
+        {
+            return Ok(error.into_response());
+        }
+        return Err(ApiError::gone(
+            "task_unresolved", "native run stream is unavailable", Some(id.clone()), None,
+        ));
+    };
     let run_terminal = replay.last().is_some_and(is_terminal_stream_event);
     replay.retain(|event| last_id.is_none_or(|cursor| event.id > cursor));
     if let Some(cursor) = last_id
@@ -271,10 +271,10 @@ async fn stream_task(
     }
     let replay_terminal = run_terminal || replay.last().is_some_and(is_terminal_stream_event);
     if replay_terminal {
-        return Ok(super::stream::build_response(tokio_stream::iter(replay), Arc::clone(&state.authority), id, receipt.run_id).into_response());
+        return Ok(super::stream::build_response(tokio_stream::iter(replay), Arc::clone(&state.authority), id, receipt.run_id, user).into_response());
     }
     let mut last_seen = replay.last().map_or(last_id.unwrap_or(0), |event| event.id);
-    let Some(mut receiver) = state.authority.manager.subscribe(&receipt.run_id).await else {
+    let Some(mut receiver) = receiver else {
         return Err(ApiError::gone(
             "task_unresolved",
             "native run stream is unavailable",
@@ -284,6 +284,7 @@ async fn stream_task(
     };
     let manager = Arc::clone(&state.authority.manager);
     let run_id = receipt.run_id.clone();
+    let live_user = user.clone();
     let live = async_stream::stream! {
         if !replay_terminal {
             loop {
@@ -297,7 +298,7 @@ async fn stream_task(
                     }
                     Ok(_) => { yield unrecoverable_stream_gap(&run_id, last_seen); break; }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let Some(recovered) = manager.history_since(&run_id, Some(last_seen)).await else { yield unrecoverable_stream_gap(&run_id, last_seen); break; };
+                        let Some(recovered) = manager.history_since_for_context(&live_user, &run_id, Some(last_seen)).await else { yield unrecoverable_stream_gap(&run_id, last_seen); break; };
                         let mut complete = true;
                         let mut terminal = false;
                         for event in recovered {
@@ -316,7 +317,7 @@ async fn stream_task(
             }
         }
     };
-    Ok(super::stream::build_response(tokio_stream::iter(replay).chain(live), Arc::clone(&state.authority), id, receipt.run_id).into_response())
+    Ok(super::stream::build_response(tokio_stream::iter(replay).chain(live), Arc::clone(&state.authority), id, receipt.run_id, user).into_response())
 }
 
 #[derive(Deserialize)]

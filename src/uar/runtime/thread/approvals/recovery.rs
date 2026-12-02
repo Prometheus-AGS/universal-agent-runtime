@@ -193,6 +193,7 @@ impl RootApprovalChannel {
         }
         let outcome = self
             .request_with_continuation(
+                Self::action_key(invocation),
                 Some(request.admission_id),
                 invocation.admission_owner,
                 decision_owner,
@@ -296,6 +297,19 @@ impl ApprovalBroker {
     }
 
     pub(crate) async fn deny_recovered(&self, record: &ApprovalRecord) -> anyhow::Result<bool> {
+        if record.state != ApprovalState::Pending || record.expires_at <= Utc::now() { return Ok(false); }
+        if record.issuer_id == self.ledger.issuer_id {
+            let lane = self.roots.lock().map_err(|_| anyhow::anyhow!("Approval index unavailable"))?
+                .get(&record.root_run_id).and_then(std::sync::Weak::upgrade);
+            if let Some(lane) = lane {
+                if lane.owner_key != record.owner_key { return Ok(false); }
+                return Ok(self.resolve_record(&record.root_run_id, Some(&record.challenge_id), false)
+                    .await?.is_some());
+            }
+        }
+        let Some(store) = &self.ledger.store else { return Ok(false); };
+        if !store.approval_issuer_excluded(record).await? { return Ok(false); }
+
         let next = record.finish(
             ApprovalState::Denied,
             Some(ApprovalDecision {
@@ -381,6 +395,7 @@ mod identity_tests {
         let record = ApprovalRecord {
             version: 1,
             issuer_id: "issuer".into(),
+            shutdown_preserved_at: None,
             challenge_id: marker.challenge_id,
             owner_key: "owner-key".into(),
             workspace_id: None,

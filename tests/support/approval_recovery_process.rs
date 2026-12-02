@@ -239,6 +239,7 @@ fn deadline_record(approved: bool) -> ApprovalRecord {
         decision: None,
         updated_at: now,
         continuation: None,
+        shutdown_preserved_at: None,
     }
 }
 

@@ -45,6 +45,46 @@ pub(crate) fn tenant_storage_key(owner_id: &str, resource_id: &str) -> String {
     format!("{}:{owner_id}:{resource_id}", owner_id.len())
 }
 
+/// Determine whether this issuer demonstrably cancelled the exact unclaimed
+/// invocation while preserving its pending approval during an orderly shutdown.
+pub(crate) fn pending_approval_cancelled_on_shutdown<'a>(
+    record: &approval_decisions::ApprovalRecord, subject: &str, epoch: &str, orderly: bool,
+    evidence: impl Iterator<Item = &'a ToolAdmissionEvidence>,
+) -> Result<bool> {
+    use checkpoint_resume::CheckpointResumeError;
+    use tool_admission::ToolAdmissionEvidenceState as State;
+
+    let admission = record.admission_id.as_deref().ok_or(CheckpointResumeError::Invalid)?;
+    let preserved = orderly && record.shutdown_preserved_at.is_some_and(|at|
+        at == record.updated_at && at >= record.created_at && at < record.expires_at);
+    if record.issuer_id != epoch || record.state != approval_decisions::ApprovalState::Pending
+        || record.decision.is_some() || record.expires_at <= chrono::Utc::now()
+    {
+        return Err(CheckpointResumeError::AdmissionDenied.into());
+    }
+    let mut invocation = None;
+    let mut awaiting = false;
+    let mut cancelled = false;
+    for event in evidence.filter(|event| event.admission_id == admission) {
+        event.validate()?;
+        if event.owner_id != subject || event.runtime_epoch != epoch || event.root_run_id != record.root_run_id
+            || event.run_id != record.root_run_id || event.tool_name != record.tool_name
+            || event.admission_owner != record.admission_owner
+            || *invocation.get_or_insert(event.invocation_id.as_str()) != event.invocation_id
+        {
+            return Err(CheckpointResumeError::PredecessorUncertain.into());
+        }
+        match event.state {
+            State::AwaitingApproval => awaiting = true,
+            State::Interrupted => {}
+            State::Cancelled if preserved => cancelled = true,
+            _ => return Err(CheckpointResumeError::AdmissionDenied.into()),
+        }
+    }
+    if !awaiting { return Err(CheckpointResumeError::PredecessorUncertain.into()); }
+    Ok(cancelled)
+}
+
 /// Principal sessions occupy a disjoint namespace from legacy subject rows.
 /// A subject that resembles a credential key must never acquire old history.
 pub(crate) fn session_storage_key(owner_id: &str, session_id: &str) -> String {
@@ -255,6 +295,7 @@ pub trait PersistenceLayer: Send + Sync + std::fmt::Debug {
         &self,
         _owner: &str,
         _user: &str,
+        _history_owner: &str,
         _agent: &str,
         _task: &str,
     ) -> Result<Option<crate::uar::api::a2a::durable::A2aBinding>> {
@@ -274,6 +315,12 @@ pub trait PersistenceLayer: Send + Sync + std::fmt::Debug {
         _owner: &str,
         _agent: &str,
         _task: &str,
+    ) -> Result<Option<crate::uar::api::a2a::durable::A2aBinding>> {
+        anyhow::bail!("durable_a2a_bindings_unsupported")
+    }
+    /// Current public task occupying the exact owner, agent and conversation slot.
+    async fn load_a2a_context_binding(
+        &self, _owner: &str, _agent: &str, _context: &str,
     ) -> Result<Option<crate::uar::api::a2a::durable::A2aBinding>> {
         anyhow::bail!("durable_a2a_bindings_unsupported")
     }
@@ -412,6 +459,12 @@ pub trait PersistenceLayer: Send + Sync + std::fmt::Debug {
         &self,
         _limit: usize,
     ) -> Result<Vec<ingestion_records::IngestionJob>> {
+        Err(ingestion_records::IngestionStoreError::Unsupported.into())
+    }
+
+    /// Read a bounded ready page and its next wake from a single database-clock snapshot.
+    /// A full ready page can defer future work until admission capacity is released.
+    async fn ingestion_schedule(&self, _limit: usize) -> Result<ingestion_records::IngestionSchedule> {
         Err(ingestion_records::IngestionStoreError::Unsupported.into())
     }
 
@@ -840,6 +893,15 @@ pub trait PersistenceLayer: Send + Sync + std::fmt::Debug {
         Ok(false)
     }
 
+    /// Read the installed definition, including a tombstone. Custom stores
+    /// that expose only a catalog list retain exact-ID lookup semantics.
+    async fn load_skill(&self, id: &str) -> Result<Option<Skill>> {
+        let mut matches = self.list_skills().await?.into_iter().filter(|skill| skill.skill_id == id);
+        let found = matches.next();
+        anyhow::ensure!(matches.next().is_none(), "skill_storage_identity_conflict");
+        Ok(found)
+    }
+
     /// List all persisted skills.
     async fn list_skills(&self) -> Result<Vec<Skill>> {
         Ok(Vec::new())
@@ -881,6 +943,21 @@ pub trait PersistenceLayer: Send + Sync + std::fmt::Debug {
 
     /// Save a knowledge chunk.
     async fn save_chunk(&self, chunk: &KnowledgeChunk) -> Result<()>;
+
+    /// Look up an exact chunk in its owner's knowledge namespace, independently of ranking.
+    async fn get_knowledge_chunk(&self, _owner_id: &str, _id: uuid::Uuid) -> Result<Option<KnowledgeChunk>> {
+        anyhow::bail!("knowledge point read unavailable")
+    }
+
+    /// Score one physical neighbor against the same query used for the vector lane.
+    async fn score_knowledge_chunk(&self, owner_id: &str, id: uuid::Uuid, query: &[f32]) -> Result<Option<KnowledgeMatch>> {
+        Ok(self.get_knowledge_chunk(owner_id, id).await?
+            .filter(|chunk| !query.is_empty() && chunk.embedding.len() == query.len())
+            .map(|chunk| KnowledgeMatch {
+                score: crate::uar::runtime::matching::cosine_similarity(&chunk.embedding, query),
+                chunk,
+            }))
+    }
 
     /// Search knowledge across ALL knowledge bases (original behavior).
     async fn search_knowledge(
@@ -1063,6 +1140,12 @@ pub trait PersistenceLayer: Send + Sync + std::fmt::Debug {
         _after: &approval_decisions::ApprovalRecord,
     ) -> Result<bool> {
         anyhow::bail!("Approval persistence is unavailable")
+    }
+
+    /// Whether this exact pending record belongs to a durably excluded issuing runtime.
+    /// The subsequent approval transition still has to win the record's CAS.
+    async fn approval_issuer_excluded(&self, _record: &approval_decisions::ApprovalRecord) -> Result<bool> {
+        Ok(false)
     }
 
     async fn list_approval_records(

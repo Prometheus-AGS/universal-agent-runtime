@@ -13,10 +13,13 @@ pub(super) fn build_response<S>(
     authority: Arc<FullHarnessTaskAuthority>,
     task_id: String,
     run_id: String,
+    user: crate::uar::security::claims::UserContext,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>> + Send>
 where
     S: Stream<Item = StreamEvent> + Send + 'static,
 {
+    let manager = Arc::clone(&authority.manager);
+    let observed_run = run_id.clone();
     let frames = stream.then(move |event| {
         let authority = Arc::clone(&authority);
         let task_id = task_id.clone();
@@ -41,6 +44,8 @@ where
             })
         }
     }).filter_map(|frame| async move { frame });
-    Sse::new(frames)
+    let guarded = crate::uar::api::sse::guard_public_frames(frames, manager, user, observed_run,
+        |reason| vec![crate::uar::api::sse::refusal_frame(false, reason)]);
+    Sse::new(guarded)
         .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)))
 }

@@ -247,6 +247,11 @@ pub struct ContextStage {
     pub eligible_prose: Vec<crate::uar::runtime::context::summarizer::HostMarkedProseSpan>,
 }
 
+struct GovernedContextStage {
+    stage: ContextStage,
+    history: crate::uar::runtime::context::reduce::GovernedHistory,
+}
+
 impl std::fmt::Debug for ContextStage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContextStage")
@@ -266,6 +271,32 @@ impl ContextContributor for ContextStage {
         inputs: &AssemblyInputs,
         state: &AssemblyState,
     ) -> Result<Contribution, AssemblyError> {
+        self.prepare(inputs, state, None).await
+    }
+}
+
+#[async_trait::async_trait]
+impl ContextContributor for GovernedContextStage {
+    fn name(&self) -> &str {
+        self.stage.name()
+    }
+
+    async fn contribute(
+        &self,
+        inputs: &AssemblyInputs,
+        state: &AssemblyState,
+    ) -> Result<Contribution, AssemblyError> {
+        self.stage.prepare(inputs, state, Some(&self.history)).await
+    }
+}
+
+impl ContextStage {
+    async fn prepare(
+        &self,
+        inputs: &AssemblyInputs,
+        state: &AssemblyState,
+        governed: Option<&crate::uar::runtime::context::reduce::GovernedHistory>,
+    ) -> Result<Contribution, AssemblyError> {
         let system = Message {
             role: MessageRole::System,
             content: MessageContent::text(render_with_options(&state.fragments, self.options)),
@@ -282,6 +313,15 @@ impl ContextContributor for ContextStage {
             } else {
                 history.insert(0, system);
             }
+            if let Some(constraint) = governed {
+                constraint.verify_prepared(&history[1..]).map_err(|error|
+                    AssemblyError::ContributorFailed {
+                        name: self.name().to_string(),
+                        message: crate::uar::runtime::context::reduce::tag_assembly_failure(
+                            &error, self.reserved_tokens,
+                        ),
+                    })?;
+            }
             (history, None)
         } else {
             let mut history = vec![system];
@@ -290,7 +330,7 @@ impl ContextContributor for ContextStage {
                 .map(crate::uar::runtime::context::budget::AuxiliaryRequestAllowance::Exact);
             let summary_allowance = exact.as_ref().or(self.summary_auxiliary_allowance.as_ref());
             let (history, report) =
-                crate::uar::runtime::context::reduce::reduce_history_with_input_allowance_and_auxiliary(
+                crate::uar::runtime::context::reduce::reduce_history_with_governance(
                     history,
                     &self.strategy,
                     &self.model,
@@ -298,6 +338,7 @@ impl ContextContributor for ContextStage {
                     self.driver.as_deref(),
                     summary_allowance,
                     &self.eligible_prose,
+                    governed,
                 )
                 .await
                 .map_err(|error| AssemblyError::ContributorFailed {
@@ -355,7 +396,9 @@ impl ContextContributor for SkillBodiesStage {
             self.context_limit,
             self.budget,
             self.options,
-        );
+        ).map_err(|error| AssemblyError::ContributorFailed {
+            name: self.name().to_owned(), message: error.to_string(),
+        })?;
         let mut report = state.reduce_report.clone().unwrap_or_default();
         let structural = report.structural_receipt.get_or_insert_with(|| serde_json::json!({}));
         if let Some(structural) = structural.as_object_mut() {
@@ -396,11 +439,23 @@ pub fn registry(context: ContextStage) -> ContributorRegistry {
 /// As [`registry`], with the run's tool-definition tokens withheld from the
 /// skill-body window. World state is not subtracted: it is already in history.
 pub fn registry_with_tool_tokens(context: ContextStage, tool_tokens: usize) -> ContributorRegistry {
+    registry_with_governed_history(context, tool_tokens, None)
+}
+
+pub(crate) fn registry_with_governed_history(
+    context: ContextStage,
+    tool_tokens: usize,
+    governed: Option<crate::uar::runtime::context::reduce::GovernedHistory>,
+) -> ContributorRegistry {
     let bodies = SkillBodiesStage {
         model: context.model.clone(),
         context_limit: context.context_limit.saturating_sub(tool_tokens),
         budget: context.skill_budget,
         options: context.options,
+    };
+    let context: Arc<dyn ContextContributor> = match governed {
+        Some(history) => Arc::new(GovernedContextStage { stage: context, history }),
+        None => Arc::new(context),
     };
     ContributorRegistry {
         artifact_instructions: vec![Arc::new(ArtifactStage)],
@@ -408,7 +463,7 @@ pub fn registry_with_tool_tokens(context: ContextStage, tool_tokens: usize) -> C
         memory_retrieval: vec![Arc::new(MemoryStage)],
         skills: vec![Arc::new(SkillsStage)],
         mcp_tools: vec![Arc::new(ToolsStage)],
-        context: vec![Arc::new(context), Arc::new(bodies)],
+        context: vec![context, Arc::new(bodies)],
         lifecycle: vec![Arc::new(LifecycleStage)],
     }
 }

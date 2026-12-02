@@ -111,7 +111,7 @@ impl Operation {
     }
 }
 
-struct AgentTool {
+pub(crate) struct AgentTool {
     operation: Operation,
     context: Arc<AgentToolContext>,
 }

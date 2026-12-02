@@ -48,6 +48,7 @@ fn request(
     tokio::spawn(async move {
         let invocation =
             crate::uar::runtime::tool_admission::PreparedToolInvocation {
+                skill_dispatch: Default::default(),
                 representation_effect: crate::uar::tools::descriptor::ToolEffect::Unknown,
                 admission_owner:
                     crate::uar::persistence::tool_admission::AdmissionOwner::PairedHost,

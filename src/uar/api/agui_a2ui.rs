@@ -5,7 +5,7 @@
 //! Inbound: a `forwardedProps.a2uiAction` click is checked against the
 //! conversation's live surfaces and becomes the run input. Everything here is
 //! pure except `thread_record`; the trusted host still owns admission.
-use std::{borrow::Cow, collections::{HashMap, HashSet}};
+use std::{borrow::Cow, collections::{BTreeSet, HashMap, HashSet}};
 
 use axum::http::StatusCode;
 use serde::Deserialize;
@@ -162,6 +162,8 @@ struct SurfaceEntry {
     surface_id: String,
     /// Native run that most recently published to this surface.
     source_run_id: String,
+    /// All native producers whose operations survive in this cumulative snapshot.
+    operation_runs: BTreeSet<String>,
     operations: Vec<Value>,
     deleted: bool,
     modern: bool,
@@ -213,6 +215,7 @@ impl SurfaceRecord {
                         generation: String::new(),
                         surface_id: op.surface_id.clone(),
                         source_run_id: source_run_id.to_owned(),
+                        operation_runs: BTreeSet::new(),
                         operations: Vec::new(),
                         deleted: false,
                         modern,
@@ -222,6 +225,7 @@ impl SurfaceRecord {
             let entry = &mut self.surfaces[index];
             if op.kind == OpKind::Create {
                 entry.operations.clear();
+                entry.operation_runs.clear();
                 entry.deleted = false;
                 entry.modern = modern;
             }
@@ -232,6 +236,7 @@ impl SurfaceRecord {
             entry.generation = generations.get(&op.surface_id).and_then(Value::as_str)
                 .unwrap_or_default().to_owned();
             entry.source_run_id = source_run_id.to_owned();
+            entry.operation_runs.insert(source_run_id.to_owned());
             entry.operations.push(op.message);
             if !touched.contains(&op.surface_id) {
                 touched.push(op.surface_id);
@@ -378,6 +383,11 @@ impl SurfaceRecord {
 
     pub(crate) fn mark_incomplete(&mut self, reason: &'static str) {
         self.incomplete = Some(reason);
+    }
+
+    /// A later native run can update a surface while retaining earlier operations.
+    pub(crate) fn operation_runs(&self) -> BTreeSet<String> {
+        self.surfaces.iter().flat_map(|entry| entry.operation_runs.iter().cloned()).collect()
     }
 
     pub(crate) fn touches_state_patch(

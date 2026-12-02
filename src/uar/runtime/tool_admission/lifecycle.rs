@@ -52,6 +52,7 @@ impl From<crate::mcp::outcome::ToolOutcome> for AdmissionTerminalOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LiveState {
     AwaitingApproval,
+    NativeClaimWithheld,
     Claimed,
     NativeClaimed,
     ClaimedUnknownUnrecorded,
@@ -233,8 +234,9 @@ impl AdmissionLifecycle {
     pub(super) async fn claim(
         &self,
         admitted: &AdmittedToolInvocation,
-        host: &dyn HostToolAdmissionPort,
+        runtime: &ToolAdmissionRuntime,
     ) -> anyhow::Result<()> {
+        let host = runtime.host.as_ref();
         let invocation = admitted.prepared.as_ref();
         invocation.validate_authority_envelope()?;
         let cell = self
@@ -253,7 +255,7 @@ impl AdmissionLifecycle {
         .await?;
         *state = LiveState::Claimed;
         if invocation.execution_kind == ToolExecutionKind::RuntimeNative {
-            let consumption = host.consume_native(admitted).await.and_then(|receipt| {
+            let consumption = runtime.release_arguments(|| host.consume_native(admitted)).await.and_then(|receipt| {
                 anyhow::ensure!(
                     receipt == admitted.host_receipt,
                     "Native claim acknowledgment changed the admission receipt"
@@ -261,16 +263,20 @@ impl AdmissionLifecycle {
                 Ok(())
             });
             if let Err(error) = consumption {
+                let withheld = error.is::<super::ArgumentsWithheld>() && error.is::<super::KnowledgeBlocked>();
+                if withheld {
+                    // The host's consume callback was never invoked. Its exact unused approval
+                    // can still be cancelled and the durable claim intent settled.
+                    *state = LiveState::NativeClaimWithheld;
+                }
                 drop(state);
-                self.cancel(
-                    host,
-                    invocation,
-                    &admitted.host_receipt.admission_id,
-                    AdmissionCancellationReason::Invalidated,
-                )
-                .await
-                .map_err(|_| anyhow::anyhow!("Native claim cancellation could not be confirmed"))?;
-                return Err(error);
+                let cancellation = self.cancel(host, invocation, &admitted.host_receipt.admission_id,
+                    AdmissionCancellationReason::Invalidated).await;
+                return match cancellation {
+                    Ok(AdmissionCancellationOutcome::Cancelled) if withheld => Err(super::KnowledgeBlocked.into()),
+                    Ok(AdmissionCancellationOutcome::Cancelled) => Err(error),
+                    _ => Err(runtime.unknown_outcome()),
+                };
             }
             *state = LiveState::NativeClaimed;
         }
@@ -323,6 +329,34 @@ impl AdmissionLifecycle {
         Ok(())
     }
 
+    /// An exact dispatch refusal can settle an unused claim. Serialize with
+    /// cancellation so an earlier terminal/uncertain receipt is preserved.
+    pub(super) async fn retire_undispatched(
+        &self, host: &dyn HostToolAdmissionPort, admitted: &AdmittedToolInvocation,
+    ) -> anyhow::Result<()> {
+        let invocation = admitted.prepared.as_ref();
+        let id = &admitted.host_receipt.admission_id;
+        let cell = self.cell(&invocation.invocation_id, LiveState::AwaitingApproval).await;
+        let mut state = cell.lock().await;
+        if *state == LiveState::Cancelled { return Ok(()); }
+        anyhow::ensure!(matches!(*state, LiveState::NativeClaimed | LiveState::Claimed),
+            "Existing invocation outcome cannot be replaced by a dispatch refusal");
+        *state = LiveState::ClaimedUnknownUnrecorded;
+        let confirmed = match invocation.execution_kind {
+            ToolExecutionKind::RuntimeNative =>
+                host.finish(invocation, id, AdmissionTerminalOutcome::TransportFailed).await.is_ok(),
+            ToolExecutionKind::HostMcp => matches!(host.cancel(invocation, id, AdmissionCancellationReason::Invalidated).await,
+                Ok(AdmissionCancellationOutcome::Cancelled)),
+        };
+        let evidence = if confirmed { ToolAdmissionEvidenceState::TransportFailed } else { ToolAdmissionEvidenceState::OutcomeUnknown };
+        self.save_evidence(&ToolAdmissionEvidence::new(invocation, id, evidence)).await?;
+        *state = if confirmed { LiveState::Terminal } else { LiveState::ClaimedUnknown };
+        drop(state);
+        self.stop_watching(&invocation.invocation_id);
+        anyhow::ensure!(confirmed, "Undispatched admission release is unconfirmed");
+        Ok(())
+    }
+
     pub(super) async fn cancel(
         &self,
         host: &dyn HostToolAdmissionPort,
@@ -345,7 +379,7 @@ impl AdmissionLifecycle {
                 self.stop_watching(&invocation.invocation_id);
                 return Ok(AdmissionCancellationOutcome::AlreadyTerminal);
             }
-            LiveState::AwaitingApproval | LiveState::Claimed | LiveState::NativeClaimed => {}
+            LiveState::AwaitingApproval | LiveState::NativeClaimWithheld | LiveState::Claimed | LiveState::NativeClaimed => {}
         }
         let acknowledged_native = *state == LiveState::NativeClaimed;
         let standalone_mcp_claim = invocation.execution_kind == ToolExecutionKind::HostMcp
@@ -460,6 +494,7 @@ impl ToolAdmissionEvidence {
             runtime_epoch: invocation.runtime_epoch.clone(),
             host_epoch: invocation.host_epoch.clone(),
             state,
+            skill_dispatch: state.settled_dispatch(invocation.skill_dispatch.get()),
             occurred_at: chrono::Utc::now(),
         }
     }
@@ -468,6 +503,7 @@ impl ToolAdmissionEvidence {
         Self {
             evidence_id: Uuid::new_v4().to_string(),
             state,
+            skill_dispatch: state.settled_dispatch(self.skill_dispatch.as_ref()),
             occurred_at: chrono::Utc::now(),
             ..self.clone()
         }
@@ -486,11 +522,22 @@ impl ToolAdmissionRuntime {
         for revalidator in &self.claim_revalidators {
             revalidator.revalidate_invocation(admitted).await?;
         }
-        let refreshed = self.host.revalidate_claim(admitted).await?;
-        anyhow::ensure!(
-            refreshed == admitted.host_receipt,
-            "Host claim revalidation changed the admission receipt"
-        );
+        let refresh = self.release_arguments(|| async {
+            let refreshed = self.host.revalidate_claim(admitted).await?;
+            anyhow::ensure!(refreshed == admitted.host_receipt, "Host claim revalidation changed the admission receipt");
+            Ok(())
+        }).await;
+        match refresh {
+            Err(error) if (error.is::<super::ArgumentsWithheld>() && error.is::<super::KnowledgeBlocked>())
+                || error.is::<super::ArgumentsHandoffUnconfirmed>() => {
+                return match self.cancel(invocation, &admitted.host_receipt.admission_id, AdmissionCancellationReason::Invalidated).await {
+                    Ok(AdmissionCancellationOutcome::Cancelled) if error.is::<super::ArgumentsWithheld>() => Err(super::KnowledgeBlocked.into()),
+                    Ok(AdmissionCancellationOutcome::Cancelled) => Err(error),
+                    _ => Err(self.unknown_outcome()),
+                };
+            }
+            result => result?,
+        }
         let governance_is_active = self
             .governance_gate
             .as_ref()
@@ -525,7 +572,7 @@ impl ToolAdmissionRuntime {
             !self.cancellation.is_cancelled(),
             "Tool invocation was cancelled during claim revalidation"
         );
-        self.lifecycle.claim(admitted, self.host.as_ref()).await
+        self.lifecycle.claim(admitted, self).await
     }
 
     /// Persist the terminal receipt after execution. A missing receipt leaves a
@@ -552,6 +599,9 @@ impl ToolAdmissionRuntime {
         admitted: &AdmittedToolInvocation,
         outcome: AdmissionTerminalOutcome,
     ) -> anyhow::Result<()> {
+        if outcome == AdmissionTerminalOutcome::OutcomeUnknown {
+            for guard in &self.claim_revalidators { guard.observe_unknown_outcome(); }
+        }
         self.lifecycle.finish(admitted, outcome).await?;
         self.host
             .finish(

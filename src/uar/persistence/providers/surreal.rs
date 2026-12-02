@@ -644,6 +644,26 @@ fn agent_thread_payload(record: &PersistedAgentThread) -> Result<serde_json::Val
     }))
 }
 
+/// Concurrent writes to one epoch may receive a confirmed rollback. Only a
+/// single typed conflict plus its NotExecuted placeholders permits resubmission.
+async fn epoch_write_errors<Q>(retry_conflict: bool, mut write: impl FnMut() -> Q)
+    -> Result<std::collections::HashMap<usize, surrealdb::Error>, surrealdb::Error>
+where
+    Q: std::future::IntoFuture<Output = Result<surrealdb::IndexedResults, surrealdb::Error>>,
+{
+    use surrealdb::types::QueryError;
+    let mut remaining = if retry_conflict { 2 } else { 0 };
+    loop {
+        let mut response = write().await?;
+        let errors = response.take_errors();
+        let mut causes = errors.values().filter(|error| error.query_details() != Some(&QueryError::NotExecuted));
+        let rolled_back = matches!((causes.next(), causes.next()), (Some(error), None)
+            if error.query_details() == Some(&QueryError::TransactionConflict));
+        if !rolled_back || remaining == 0 { return Ok(errors); }
+        remaining -= 1;
+    }
+}
+
 fn check_agent_thread_write(mut response: surrealdb::IndexedResults) -> Result<()> {
     let errors = response.take_errors();
     // A transaction can mark earlier statements as cancelled. Inspect every
@@ -820,6 +840,13 @@ fn check_presentation_write(mut response: surrealdb::IndexedResults) -> Result<(
     Ok(())
 }
 
+/// The global policy uses a historical physical key shared by several dotted spellings.
+fn settings_record_id(key: &str) -> Result<String> {
+    let id = key.replace('.', "_");
+    anyhow::ensure!(id != "run_policy_global" || key == "run_policy.global", "reserved global policy record");
+    Ok(id)
+}
+
 fn tenant_record_payload<T: Serialize>(value: &T, logical_id: &str) -> Result<serde_json::Value> {
     let mut payload = to_db_value(value)?;
     let fields = payload
@@ -847,26 +874,25 @@ fn restore_tenant_record_ids(values: Vec<serde_json::Value>) -> Vec<serde_json::
 }
 
 impl SurrealDbProvider {
-    async fn save_tenant_record<T: Serialize>(
-        &self,
-        table: &str,
-        owner_id: &str,
-        logical_id: &str,
-        value: &T,
+    /// On an explicit write, retire the anonymous predecessor in the same transaction.
+    /// Admission reads can then safely be canceled without scheduling a migration.
+    async fn write_conversation_policy_under_fence(
+        &self, owner: &str, conversation: &str, record: Option<&crate::uar::domain::policy::ConversationPolicyRecord>,
     ) -> Result<()> {
-        let storage_key = crate::uar::persistence::tenant_storage_key(owner_id, logical_id);
-        let payload = tenant_record_payload(value, logical_id)?;
-        let _: Option<surrealdb::types::Value> = self
-            .db
-            .upsert((table, storage_key))
-            .content(payload)
-            .await?;
-
-        if let Some(legacy) = self.fetch_one(table, logical_id).await?
-            && legacy.get("owner_id").and_then(serde_json::Value::as_str) == Some(owner_id)
-        {
-            let _: Option<surrealdb::types::Value> = self.db.delete((table, logical_id)).await?;
-        }
+        let payload = record.map(|value| tenant_record_payload(value, conversation)).transpose()?;
+        self.db.query("BEGIN TRANSACTION;
+            IF $saving {
+                UPSERT type::record('conversation_policies', $key) CONTENT $payload;
+            } ELSE {
+                DELETE type::record('conversation_policies', $key);
+            };
+            DELETE conversation_policies WHERE id = type::record('conversation_policies', $conversation)
+                AND conversation_id = $conversation AND (owner_id = $owner OR ($anonymous AND owner_id = NONE));
+            COMMIT TRANSACTION;")
+            .bind(("key", crate::uar::persistence::tenant_storage_key(owner, conversation)))
+            .bind(("saving", record.is_some())).bind(("payload", payload))
+            .bind(("owner", owner.to_owned())).bind(("conversation", conversation.to_owned()))
+            .bind(("anonymous", owner == crate::session::ANONYMOUS_SESSION_OWNER)).await?.check()?;
         Ok(())
     }
 
@@ -886,22 +912,6 @@ impl SurrealDbProvider {
                 record.get("owner_id").and_then(serde_json::Value::as_str) == Some(owner_id)
             })
             .map(restore_tenant_record_id))
-    }
-
-    async fn delete_tenant_record(
-        &self,
-        table: &str,
-        owner_id: &str,
-        logical_id: &str,
-    ) -> Result<()> {
-        let storage_key = crate::uar::persistence::tenant_storage_key(owner_id, logical_id);
-        let _: Option<surrealdb::types::Value> = self.db.delete((table, storage_key)).await?;
-        if let Some(legacy) = self.fetch_one(table, logical_id).await?
-            && legacy.get("owner_id").and_then(serde_json::Value::as_str) == Some(owner_id)
-        {
-            let _: Option<surrealdb::types::Value> = self.db.delete((table, logical_id)).await?;
-        }
-        Ok(())
     }
 
     async fn fetch_all(&self, table: &str) -> Result<Vec<serde_json::Value>> {
@@ -1120,10 +1130,11 @@ impl PersistenceLayer for SurrealDbProvider {
         &self,
         owner: &str,
         user: &str,
+        history_owner: &str,
         agent: &str,
         task: &str,
     ) -> Result<Option<crate::uar::api::a2a::durable::A2aBinding>> {
-        a2a_bindings::reconcile_cancellation(self, owner, user, agent, task).await
+        a2a_bindings::reconcile_cancellation(self, owner, user, history_owner, agent, task).await
     }
     fn supports_durable_a2a_bindings(&self) -> bool {
         self.durable_instances
@@ -1141,6 +1152,11 @@ impl PersistenceLayer for SurrealDbProvider {
         task: &str,
     ) -> Result<Option<crate::uar::api::a2a::durable::A2aBinding>> {
         a2a_bindings::load(self, owner, agent, task).await
+    }
+    async fn load_a2a_context_binding(
+        &self, owner: &str, agent: &str, context: &str,
+    ) -> Result<Option<crate::uar::api::a2a::durable::A2aBinding>> {
+        a2a_bindings::load_context(self, owner, agent, context).await
     }
     async fn compare_and_swap_a2a_binding(
         &self,
@@ -1219,10 +1235,14 @@ impl PersistenceLayer for SurrealDbProvider {
         document: &KnowledgeDocument,
         source: &[u8],
     ) -> Result<IngestionJob> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&document.owner_id).await;
         ingestion_records::accept(self, document, source).await
     }
     async fn discover_ingestion(&self, limit: usize) -> Result<Vec<IngestionJob>> {
         ingestion_records::discover(self, limit).await
+    }
+    async fn ingestion_schedule(&self, limit: usize) -> Result<crate::uar::persistence::ingestion_records::IngestionSchedule> {
+        ingestion_records::schedule(self, limit).await
     }
     async fn next_ingestion_due_at(&self) -> Result<Option<i64>> {
         ingestion_records::next_due_at(self).await
@@ -1238,6 +1258,7 @@ impl PersistenceLayer for SurrealDbProvider {
         before: &IngestionJob,
         after: &IngestionJob,
     ) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&before.owner_id).await;
         ingestion_records::transition(self, before, after).await
     }
     async fn publish_ingestion(
@@ -1245,6 +1266,7 @@ impl PersistenceLayer for SurrealDbProvider {
         job: &IngestionJob,
         publication: &IngestionPublication,
     ) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&job.owner_id).await;
         ingestion_records::publish(self, job, publication).await
     }
     async fn reconcile_ingestion(&self) -> Result<()> {
@@ -1256,6 +1278,7 @@ impl PersistenceLayer for SurrealDbProvider {
         kb: &str,
         target: &crate::uar::domain::knowledge::EmbeddingFingerprint,
     ) -> Result<crate::uar::domain::knowledge::KnowledgeRegeneration> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner).await;
         ingestion_records::begin_regeneration(self, owner, kb, target).await
     }
     async fn search_knowledge_scoped_in_space(
@@ -1291,6 +1314,9 @@ impl PersistenceLayer for SurrealDbProvider {
         after: &ApprovalRecord,
     ) -> Result<bool> {
         approval_records::transition(self, before, after).await
+    }
+    async fn approval_issuer_excluded(&self, record: &ApprovalRecord) -> Result<bool> {
+        approval_records::issuer_excluded(self, record).await
     }
     async fn list_approval_records(&self, owner: &str, run: &str) -> Result<Vec<ApprovalRecord>> {
         approval_records::list(self, owner, run).await
@@ -2483,31 +2509,40 @@ impl PersistenceLayer for SurrealDbProvider {
         evidence.validate()?;
         let identity = format!("{}:{:?}", evidence.invocation_id, evidence.state);
         let record_key = crate::uar::persistence::tenant_storage_key(&evidence.owner_id, &identity);
-        let response = self
-            .db
+        let new_admission = !evidence.state.is_terminal();
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let payload = serde_json::json!({
+            "owner_id": evidence.owner_id,
+            "invocation_id": evidence.invocation_id,
+            "state": format!("{:?}", evidence.state),
+            "occurred_at": evidence.occurred_at,
+            "data": serde_json::to_string(evidence)?,
+        });
+        let failures = epoch_write_errors(new_admission, || self.db
             .query(
                 "BEGIN TRANSACTION;
-                 LET $epoch = (SELECT * FROM type::record('checkpoint_runtime_epochs',$runtime_epoch))[0];
-                 IF $new_admission AND $epoch != NONE AND $epoch.state != 'active' { THROW 'supervisor_epoch_closed'; };
-                 CREATE type::record('tool_admission_evidence', $record_key) CONTENT $payload RETURN AFTER;
+                 IF $new_admission {
+                     LET $epoch = (SELECT * FROM type::record('checkpoint_runtime_epochs',$runtime_epoch))[0];
+                     IF $epoch = NONE {
+                         CREATE type::record('checkpoint_runtime_epochs',$runtime_epoch)
+                             SET epoch=$runtime_epoch, state='active', checkpoint_fence=0, claim_fence=0, admission_fence=$nonce;
+                     } ELSE {
+                         IF $epoch.state != 'active' { THROW 'supervisor_epoch_closed'; };
+                         UPDATE type::record('checkpoint_runtime_epochs',$runtime_epoch) SET admission_fence=$nonce;
+                     };
+                     LET $old = (SELECT * FROM type::record('tool_admission_evidence',$record_key))[0];
+                     IF $old = NONE { CREATE type::record('tool_admission_evidence',$record_key) CONTENT $payload; }
+                     ELSE IF $old.data != $payload.data { THROW 'uar_admission_evidence_conflict'; };
+                 } ELSE {
+                     CREATE type::record('tool_admission_evidence',$record_key) CONTENT $payload;
+                 };
                  COMMIT TRANSACTION;",
             )
             .bind(("record_key", record_key.clone()))
             .bind(("runtime_epoch", evidence.runtime_epoch.clone()))
-            .bind(("new_admission",matches!(evidence.state,crate::uar::persistence::tool_admission::ToolAdmissionEvidenceState::ClaimIntent | crate::uar::persistence::tool_admission::ToolAdmissionEvidenceState::AwaitingApproval)))
-            .bind((
-                "payload",
-                serde_json::json!({
-                    "owner_id": evidence.owner_id,
-                    "invocation_id": evidence.invocation_id,
-                    "state": format!("{:?}", evidence.state),
-                    "occurred_at": evidence.occurred_at,
-                    "data": serde_json::to_string(evidence)?,
-                }),
-            ))
-            .await?;
-        let mut response = response;
-        let failures = response.take_errors();
+            .bind(("new_admission", new_admission))
+            .bind(("nonce", nonce.clone()))
+            .bind(("payload", payload.clone()))).await?;
         // A cancelled transaction can place NotExecuted before the deliberate
         // refusal. Never let duplicate-evidence readback mask a closed epoch.
         if failures
@@ -2518,6 +2553,11 @@ impl PersistenceLayer for SurrealDbProvider {
                 crate::uar::persistence::checkpoint_resume::CheckpointResumeError::ExecutorClosed
                     .into(),
             );
+        }
+        // An idempotent admission is acknowledged inside the fenced transaction.
+        // A failed fence cannot borrow a previously committed invocation's authority.
+        if new_admission && !failures.is_empty() {
+            anyhow::bail!("Tool admission evidence transaction did not establish an active epoch");
         }
         match failures.is_empty() {
             true => Ok(evidence.clone()),
@@ -2590,9 +2630,32 @@ impl PersistenceLayer for SurrealDbProvider {
 
     async fn save_session(&self, session: &Session) -> Result<()> {
         let key = crate::uar::persistence::session_storage_key(session.owner_id(), session.id());
-        let payload = tenant_record_payload(session, session.id())?;
-        let _: Option<surrealdb::types::Value> =
-            self.db.upsert(("sessions", key)).content(payload).await?;
+        let next = session.to_state();
+        let payload = tenant_record_payload(&next, session.id())?;
+        let query = if next.is_history_protected() {
+            let mut response = self.db.query("SELECT * FROM type::record('sessions', $key)")
+                .bind(("key", key.clone()))
+                .await?
+                .check()?;
+            let rows: Vec<surrealdb::types::Value> = response.take(0)?;
+            let baseline = rows.into_iter().next()
+                .ok_or_else(|| anyhow::anyhow!("protected history base missing"))?;
+            let committed = from_db_value(restore_tenant_record_id(surreal_to_json(baseline.clone())?))?;
+            next.validate_save_over(Some(&committed))?;
+            self.db.query(
+                "UPDATE type::record('sessions', $key) CONTENT $payload
+                 WHERE $this = $baseline RETURN AFTER",
+            )
+            .bind(("baseline", baseline))
+        } else {
+            self.db.query(
+                "UPSERT type::record('sessions', $key) CONTENT $payload
+                 WHERE protected_history IS NONE OR protected_history IS NULL RETURN AFTER",
+            )
+        };
+        let mut response = query.bind(("key", key)).bind(("payload", payload)).await?.check()?;
+        let rows: Vec<surrealdb::types::Value> = response.take(0)?;
+        anyhow::ensure!(rows.len() == 1, "protected history save conflict");
         self.session_changes.send_modify(|generation| {
             *generation = generation.saturating_add(1);
         });
@@ -2642,6 +2705,7 @@ impl PersistenceLayer for SurrealDbProvider {
     }
 
     async fn delete_session(&self, owner_id: &str, id: &str) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         if self.load_session(owner_id, id).await?.is_none() {
             return Ok(false);
         }
@@ -2650,7 +2714,7 @@ impl PersistenceLayer for SurrealDbProvider {
         // Accounting and tool evidence have independent host lifecycles. A
         // session identifier alone cannot authorize their deletion.
         if owner_id == crate::session::ANONYMOUS_SESSION_OWNER {
-            self.delete_tenant_record("conversation_policies", owner_id, id)
+            self.write_conversation_policy_under_fence(owner_id, id, None)
                 .await?;
         } else {
             let key = crate::uar::persistence::tenant_storage_key(owner_id, id);
@@ -2715,13 +2779,8 @@ impl PersistenceLayer for SurrealDbProvider {
         &self,
         record: &crate::uar::domain::policy::ConversationPolicyRecord,
     ) -> Result<()> {
-        self.save_tenant_record(
-            "conversation_policies",
-            &record.owner_id,
-            &record.conversation_id,
-            record,
-        )
-        .await
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&record.owner_id).await;
+        self.write_conversation_policy_under_fence(&record.owner_id, &record.conversation_id, Some(record)).await
     }
 
     async fn load_conversation_policy(
@@ -2733,7 +2792,10 @@ impl PersistenceLayer for SurrealDbProvider {
             .fetch_tenant_record("conversation_policies", owner_id, conversation_id)
             .await?
         {
-            return from_db_opt(Some(record));
+            let record: crate::uar::domain::policy::ConversationPolicyRecord = from_db_value(record)?;
+            anyhow::ensure!(record.owner_id == owner_id && record.conversation_id == conversation_id,
+                "conversation policy partition mismatch");
+            return Ok(Some(record));
         }
         if owner_id != crate::session::ANONYMOUS_SESSION_OWNER {
             return Ok(None);
@@ -2750,11 +2812,6 @@ impl PersistenceLayer for SurrealDbProvider {
         {
             return Ok(None);
         }
-        self.save_conversation_policy(&record).await?;
-        let _: Option<surrealdb::types::Value> = self
-            .db
-            .delete(("conversation_policies", conversation_id))
-            .await?;
         Ok(Some(record))
     }
 
@@ -2763,8 +2820,8 @@ impl PersistenceLayer for SurrealDbProvider {
         owner_id: &str,
         conversation_id: &str,
     ) -> Result<()> {
-        self.delete_tenant_record("conversation_policies", owner_id, conversation_id)
-            .await
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
+        self.write_conversation_policy_under_fence(owner_id, conversation_id, None).await
     }
 
     async fn save_principal_conversation_policy(
@@ -2772,6 +2829,7 @@ impl PersistenceLayer for SurrealDbProvider {
         record: &crate::uar::domain::policy::ConversationPolicyRecord,
         expected: Option<&crate::uar::domain::policy::RunPolicy>,
     ) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&record.owner_id).await;
         let key =
             crate::uar::persistence::tenant_storage_key(&record.owner_id, &record.conversation_id);
         let payload = tenant_record_payload(record, &record.conversation_id)?;
@@ -2949,6 +3007,12 @@ impl PersistenceLayer for SurrealDbProvider {
         Ok(matches)
     }
 
+    async fn load_skill(&self, id: &str) -> Result<Option<Skill>> {
+        let skill: Option<Skill> = from_db_opt(self.fetch_one("skills", id).await?)?;
+        anyhow::ensure!(skill.as_ref().is_none_or(|row| row.skill_id == id), "skill_storage_identity_conflict");
+        Ok(skill)
+    }
+
     async fn list_skills(&self) -> Result<Vec<Skill>> {
         #[derive(Deserialize)]
         struct SkillRecord {
@@ -2970,10 +3034,20 @@ impl PersistenceLayer for SurrealDbProvider {
 
     // Knowledge Base Management
     async fn save_knowledge_base(&self, kb: &KnowledgeBase) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&kb.owner_id).await;
         ingestion_records::save_kb(self, kb).await
     }
 
+    async fn get_knowledge_chunk(&self, owner_id: &str, id: uuid::Uuid) -> Result<Option<KnowledgeChunk>> {
+        let namespace = KnowledgeNamespace::for_owner(owner_id)?;
+        let row: Option<KnowledgeChunk> = from_db_opt(self.fetch_tenant_record(
+            namespace.table("knowledge_chunks"), owner_id, &id.to_string(),
+        ).await?)?;
+        Ok(row.filter(|chunk| chunk.owner_id == owner_id && chunk.id == id))
+    }
+
     async fn save_chunk(&self, chunk: &KnowledgeChunk) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&chunk.owner_id).await;
         if self
             .get_knowledge_base(&chunk.owner_id, &chunk.kb_id)
             .await?
@@ -3013,6 +3087,7 @@ impl PersistenceLayer for SurrealDbProvider {
 
     // Agent Persistence
     async fn save_agent(&self, agent: &crate::uar::domain::artifact::AgentArtifact) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_catalog_mutation().await;
         let payload = to_db_value(agent)?;
         let _: Option<surrealdb::types::Value> = self
             .db
@@ -3035,6 +3110,7 @@ impl PersistenceLayer for SurrealDbProvider {
         expected: &crate::uar::domain::artifact::AgentArtifact,
         updated: &crate::uar::domain::artifact::AgentArtifact,
     ) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_catalog_mutation().await;
         anyhow::ensure!(expected.id == updated.id, "Agent update identity mismatch");
         let Some(mut baseline) = self.fetch_one("agents", &expected.id).await? else {
             return Ok(false);
@@ -3081,6 +3157,7 @@ impl PersistenceLayer for SurrealDbProvider {
     }
 
     async fn delete_agent(&self, id: &str) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_catalog_mutation().await;
         let _: Option<surrealdb::types::Value> = self.db.delete(("agents", id)).await?;
         Ok(())
     }
@@ -3158,6 +3235,7 @@ impl PersistenceLayer for SurrealDbProvider {
     }
 
     async fn delete_knowledge_base(&self, owner_id: &str, id: &str) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         ingestion_records::delete(self, owner_id, id, true).await
     }
 
@@ -3190,6 +3268,7 @@ impl PersistenceLayer for SurrealDbProvider {
     // =========================================================================
 
     async fn save_document(&self, doc: &KnowledgeDocument) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&doc.owner_id).await;
         if self
             .get_knowledge_base(&doc.owner_id, &doc.kb_id)
             .await?
@@ -3272,6 +3351,7 @@ impl PersistenceLayer for SurrealDbProvider {
         doc_id: &str,
         status: &DocumentStatus,
     ) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         let namespace = KnowledgeNamespace::for_owner(owner_id)?;
         let sql = "UPDATE knowledge_documents SET status = $status, updated_at = time::now() WHERE owner_id = $owner_id AND (logical_id = $id OR id = type::record('knowledge_documents', $id))";
         self.db
@@ -3285,6 +3365,7 @@ impl PersistenceLayer for SurrealDbProvider {
     }
 
     async fn delete_document(&self, owner_id: &str, doc_id: &str) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         ingestion_records::delete(self, owner_id, doc_id, false).await
     }
 
@@ -3363,6 +3444,7 @@ impl PersistenceLayer for SurrealDbProvider {
     }
 
     async fn upsert_setting(&self, setting: &crate::uar::settings::schema::Settings) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_setting_mutation(&setting.key).await;
         // The built-in skill-matching engine owns a dotted namespace.
         // Keep other dotted leaves on their original schemas, even when
         // a settings extension registers a longer prefix.
@@ -3386,7 +3468,7 @@ impl PersistenceLayer for SurrealDbProvider {
             }
         }
 
-        let record_id = setting.key.replace('.', "_");
+        let record_id = settings_record_id(&setting.key)?;
         let payload: serde_json::Value = serde_json::json!({
             "logical_id": setting.id,
             "settings_type_id": setting.settings_type_id,
@@ -3412,7 +3494,7 @@ impl PersistenceLayer for SurrealDbProvider {
         &self,
         key: &str,
     ) -> Result<Option<crate::uar::settings::schema::Settings>> {
-        let record_id = key.replace('.', "_");
+        let record_id = settings_record_id(key)?;
         let mut resp = self
             .db
             .query("SELECT * FROM type::record('settings', $rid)")
@@ -3429,10 +3511,11 @@ impl PersistenceLayer for SurrealDbProvider {
                 }
             })
             .with_context(|| format!("taking setting({key})"))?;
-        rows.into_iter()
-            .next()
-            .map(|v| surreal_value_to_setting(surreal_to_json(v)?))
-            .transpose()
+        let setting = rows.into_iter().next()
+            .map(|v| surreal_value_to_setting(surreal_to_json(v)?)).transpose()?;
+        anyhow::ensure!(key != "run_policy.global" || setting.as_ref().is_none_or(|row| row.key == key),
+            "global policy record identity mismatch");
+        Ok(setting)
     }
 
     async fn compare_and_swap_global_presentation_policy(
@@ -3440,6 +3523,7 @@ impl PersistenceLayer for SurrealDbProvider {
         expected: &serde_json::Value,
         selection: &crate::uar::domain::policy::ResourceSelection,
     ) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_catalog_mutation().await;
         let next = presentations::global_policy_with_presentations(expected, selection)?;
         let mut response = self.db.query("UPDATE type::record('settings', 'run_policy_global') SET data = $next, updated_at = $updated WHERE key = 'run_policy.global' AND data = $expected RETURN AFTER")
             .bind(("next", next)).bind(("expected", expected.clone()))
@@ -3488,12 +3572,14 @@ impl PersistenceLayer for SurrealDbProvider {
     }
 
     async fn delete_setting(&self, key: &str) -> Result<()> {
-        let record_id = key.replace('.', "_");
+        let _mutation = crate::uar::rag::authority::knowledge_setting_mutation(key).await;
+        let record_id = settings_record_id(key)?;
         self.db
             .query("DELETE type::record('settings', $rid)")
             .bind(("rid", record_id))
             .await
-            .with_context(|| format!("delete_setting({key})"))?;
+            .with_context(|| format!("delete_setting({key})"))?
+            .check()?;
         Ok(())
     }
 

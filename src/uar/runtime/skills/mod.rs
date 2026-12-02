@@ -9,6 +9,7 @@
 pub mod activation;
 pub mod builtin_loader;
 pub mod catalog;
+pub(crate) mod current_authority;
 pub mod pack_detection;
 pub mod provenance;
 pub mod registry;

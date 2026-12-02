@@ -16,6 +16,26 @@ use super::{EvalResult, EvalSuite, Score, Scorer};
 /// (`.json`, `.yaml`, `.yml`). Returns an error (never panics) on a missing
 /// file, an unparseable body, or an unknown extension.
 pub fn load_suite(path: &Path) -> anyhow::Result<EvalSuite> {
+    Ok(load_target(path)?.suite)
+}
+
+/// An absent target retains the completion runner. Reserved governed suite
+/// names must always reach the byte-checked production admission path.
+#[derive(serde::Deserialize)]
+pub(super) struct SuiteTarget {
+    #[serde(flatten)]
+    pub suite: EvalSuite,
+    #[serde(default)]
+    target: serde_json::Value,
+}
+
+impl SuiteTarget {
+    pub(super) fn governed(&self) -> bool {
+        self.target == "governed-host-v1" || super::governed::selected(&self.suite.name)
+    }
+}
+
+pub(super) fn load_target(path: &Path) -> anyhow::Result<SuiteTarget> {
     let body = std::fs::read_to_string(path)
         .map_err(|e| anyhow::anyhow!("failed to read eval suite '{}': {e}", path.display()))?;
     let ext = path
@@ -47,6 +67,16 @@ pub trait CompletionProvider: Send + Sync {
 pub struct Runner;
 
 impl Runner {
+    /// Execute the standalone target using the reviewed dataset and its exclusive
+    /// local fixture binding. Completion-based scorers never participate.
+    pub(super) async fn run_governed(
+        &self,
+        suite: &[u8],
+        binding: &[u8],
+    ) -> anyhow::Result<super::governed::Collection> {
+        super::governed::run(suite, binding).await
+    }
+
     /// Run every case: obtain the output from `provider`, apply `scorers`, and
     /// collect one [`EvalResult`] per case. A per-case completion error is
     /// contained (recorded as a failed result) so the suite continues.

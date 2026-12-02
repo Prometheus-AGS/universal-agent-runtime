@@ -3,12 +3,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value;
 use crate::uar::persistence::{PersistenceLayer, client_tools::{ClientToolContinuation, ClientToolContinuationState}};
 use crate::uar::runtime::turn::client_tools::ClientToolInput;
+use crate::uar::rag::authority::{KnowledgeBlocked, KnowledgeLease};
+use crate::uar::runtime::manager::RunManager;
+use crate::uar::security::claims::UserContext;
+use crate::uar::api::run_events::checked_retained_knowledge;
 
 #[derive(Debug, Clone)]
 pub enum ClientToolPreparation {
     Fresh(ClientToolInput),
     Continue { input: ClientToolInput, claim: ClientToolContinuation },
-    Replay { response: Value, events: Vec<Value> },
+    Replay { response: Value, events: Vec<Value>, knowledge_runs: BTreeSet<String> },
 }
 
 /// Field-free provenance for internal settlement diagnostics.
@@ -110,17 +114,22 @@ pub fn schema_binding(input: &ClientToolInput) -> anyhow::Result<Value> {
 /// Validate the full visible predecessor/result batch and claim it before any host effects.
 /// A Claimed row is never automatically reacquired after interruption or restart.
 pub async fn prepare(
-    manager: &crate::uar::runtime::manager::RunManager,
-    store: &dyn PersistenceLayer, owner: &str, tenant: Option<&str>, agent: &str,
+    manager: &RunManager,
+    store: &dyn PersistenceLayer, user: &UserContext, agent: &str,
     input: &ClientToolInput,
 ) -> anyhow::Result<ClientToolPreparation> {
     input.validate()?;
     anyhow::ensure!(input.output_token_cap.is_none_or(|cap| cap > 0), "invalid_client_tool_output_token_cap");
-    validate_visible_history(store, owner, tenant, agent, input).await?;
+    let owner_key = user.session_owner_key()?;
+    let owner = owner_key.as_str();
+    let tenant = user.tenant_id.as_ref().map(|tenant| tenant.as_str());
+    let mut knowledge_runs = history_knowledge_runs(store, owner, tenant, agent, input).await?;
     let suffix_start = input.history.iter().rposition(|message| message.get("role").and_then(Value::as_str) != Some("tool"))
         .map_or(0, |position| position + 1);
     let suffix = &input.history[suffix_start..];
     if suffix.is_empty() {
+        let _lease = checked_retained_knowledge(manager, user, &knowledge_runs).await
+            .map_err(|reason| anyhow::Error::new(KnowledgeBlocked).context(reason))?;
         return Ok(ClientToolPreparation::Fresh(input.clone()));
     }
     let mut results = BTreeMap::new();
@@ -140,6 +149,7 @@ pub async fn prepare(
     let row = store.load_client_tool_continuation(owner, tenant, agent, &batch_id).await?
         .ok_or_else(|| anyhow::anyhow!("client_tool_continuation_not_found"))?;
     row.validate()?;
+    add_knowledge_runs(&row, &mut knowledge_runs)?;
     // The fully authenticated durable row supplies the source identity. A caller
     // cannot resume while its predecessor still owns cleanup or failed cleanup.
     if row.state == ClientToolContinuationState::Pending {
@@ -159,20 +169,24 @@ pub async fn prepare(
     claimed.state = ClientToolContinuationState::Claimed;
     claimed.result_batch = Some(results.clone());
     claimed.completed_response = None;
+    claimed.completed_run_id = None;
     claimed.completed_events.clear();
     // This validates the exact full set before a duplicate/completion decision as well.
     claimed.validate()?;
     match row.state {
-        ClientToolContinuationState::Completed => return replay(&row, &results),
+        ClientToolContinuationState::Completed => return replay(manager, user, &row, &results, knowledge_runs).await,
         ClientToolContinuationState::Claimed => anyhow::bail!("client_tool_continuation_already_claimed"),
         ClientToolContinuationState::Pending => {}
     }
+    let lease = checked_retained_knowledge(manager, user, &knowledge_runs).await
+        .map_err(|reason| anyhow::Error::new(KnowledgeBlocked).context(reason))?;
     let canonical_history = claimed.canonical_transcript.as_array().cloned()
         .ok_or_else(|| anyhow::anyhow!("client_tool_canonical_history_invalid"))?;
-    if !store.compare_and_swap_client_tool_continuation(&row, &claimed).await? {
+    if !bounded_handoff(manager, &lease, store.compare_and_swap_client_tool_continuation(&row, &claimed)).await? {
+        drop(lease);
         let current = store.load_client_tool_continuation(owner, tenant, agent, &batch_id).await?
             .ok_or_else(|| anyhow::anyhow!("client_tool_continuation_not_found"))?;
-        return replay(&current, &results);
+        return replay(manager, user, &current, &results, knowledge_runs).await;
     }
     let mut resumed = input.clone();
     resumed.visible_history = Some(input.history.clone());
@@ -221,12 +235,13 @@ fn visible_transcript_matches(saved: &Value, supplied: &[Value], protocol: &str)
     Ok(normalized(saved)? == normalized(supplied)?)
 }
 
-/// Every caller-visible tool exchange needs durable evidence. In particular,
-/// appending a user message must not turn forged host results into fresh history.
-pub(crate) async fn validate_visible_history(
+/// Resolve the producing runs from authenticated durable rows, including earlier tool
+/// exchanges that appear before a fresh user message. Caller text cannot name a producer.
+pub(crate) async fn history_knowledge_runs(
     store: &dyn PersistenceLayer, owner: &str, tenant: Option<&str>, agent: &str,
     input: &ClientToolInput,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<BTreeSet<String>> {
+    let mut runs = BTreeSet::new();
     let history = input.visible_history.as_ref().unwrap_or(&input.history);
     let mut position = 0;
     while position < history.len() {
@@ -246,6 +261,7 @@ pub(crate) async fn validate_visible_history(
         let first_id = ids.first().ok_or_else(|| anyhow::anyhow!("client_tool_call_id_required"))?;
         let row = load_by_call_id(store, owner, tenant, agent, first_id).await?
             .ok_or_else(|| anyhow::anyhow!("client_tool_continuation_not_found"))?;
+        row.validate()?;
         anyhow::ensure!(row.protocol == input.protocol, "client_tool_protocol_conflict");
         anyhow::ensure!(row.pending_call_ids.iter().cloned().collect::<BTreeSet<_>>() == ids, "client_tool_call_batch_mismatch");
         anyhow::ensure!(visible_transcript_matches(&row.visible_transcript, &history[..=position], &input.protocol)?, "client_tool_visible_history_conflict");
@@ -263,26 +279,61 @@ pub(crate) async fn validate_visible_history(
         if end != history.len() {
             anyhow::ensure!(row.state == ClientToolContinuationState::Completed && row.result_batch.as_ref() == Some(&results), "client_tool_history_not_completed");
         }
+        add_knowledge_runs(&row, &mut runs)?;
         position = end;
+    }
+    Ok(runs)
+}
+
+fn add_knowledge_runs(row: &ClientToolContinuation, runs: &mut BTreeSet<String>) -> anyhow::Result<()> {
+    runs.insert(row.source_run_id.clone());
+    if let Some(source) = &row.execution_source {
+        runs.insert(source.run_id.clone());
+    }
+    if row.state == ClientToolContinuationState::Completed {
+        // Older adapters recorded these host-generated native identities in their
+        // immutable result. Anthropic generated an unrelated message UUID.
+        let result = row.completed_response.as_ref().ok_or(KnowledgeBlocked)?;
+        let producer = row.completed_run_id.as_deref().or_else(|| match row.protocol.as_str() {
+            "openai" => result["id"].as_str()?.strip_prefix("chatcmpl-"),
+            "acp" => result["run_id"].as_str(),
+            "agui" => result["native_run_id"].as_str(),
+            "a2a" => result.pointer("/metadata/run_id")?.as_str(),
+            _ => None,
+        }).filter(|id| !id.is_empty()).ok_or(KnowledgeBlocked)?;
+        runs.insert(producer.to_owned());
     }
     Ok(())
 }
 
-fn replay(row: &ClientToolContinuation, results: &BTreeMap<String, Value>) -> anyhow::Result<ClientToolPreparation> {
+async fn replay(manager: &RunManager, user: &UserContext, row: &ClientToolContinuation,
+    results: &BTreeMap<String, Value>, mut knowledge_runs: BTreeSet<String>) -> anyhow::Result<ClientToolPreparation> {
     row.validate()?;
     anyhow::ensure!(row.state == ClientToolContinuationState::Completed, "client_tool_continuation_already_claimed");
     anyhow::ensure!(row.result_batch.as_ref() == Some(results), "client_tool_result_batch_conflict");
+    add_knowledge_runs(row, &mut knowledge_runs)?;
+    let _lease = checked_retained_knowledge(manager, user, &knowledge_runs).await
+        .map_err(|reason| anyhow::Error::new(KnowledgeBlocked).context(reason))?;
     let response = row.completed_response.clone()
         .ok_or_else(|| anyhow::anyhow!("client_tool_completed_response_missing"))?;
-    Ok(ClientToolPreparation::Replay { response, events: row.completed_events.clone() })
+    Ok(ClientToolPreparation::Replay { response, events: row.completed_events.clone(), knowledge_runs })
+}
+
+/// Bound durable writes while their authority lease excludes owner and catalog mutations.
+pub(crate) async fn bounded_handoff<T>(manager: &RunManager, lease: &Option<KnowledgeLease>,
+    handoff: impl std::future::Future<Output = anyhow::Result<T>>) -> anyhow::Result<T> {
+    if lease.is_none() { return handoff.await; }
+    tokio::time::timeout(manager.knowledge_handoff_timeout(), handoff).await
+        .map_err(|_| anyhow::anyhow!("client_tool_storage_handoff_unconfirmed"))?
 }
 
 /// Commit exact adapter response/event projection before public delivery.
 pub async fn complete(
-    store: &dyn PersistenceLayer, claim: &ClientToolContinuation, response: Value, events: Vec<Value>,
+    store: &dyn PersistenceLayer, claim: &ClientToolContinuation, run_id: &str, response: Value, events: Vec<Value>,
 ) -> anyhow::Result<()> {
     let mut completed = claim.clone();
     completed.state = ClientToolContinuationState::Completed;
+    completed.completed_run_id = Some(run_id.to_owned());
     completed.completed_response = Some(response);
     completed.completed_events = events;
     if store.compare_and_swap_client_tool_continuation(claim, &completed).await? { return Ok(()); }

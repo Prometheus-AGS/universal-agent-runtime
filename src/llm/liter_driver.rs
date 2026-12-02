@@ -18,9 +18,9 @@ use sha2::{Digest, Sha256};
 use crate::normalized::NormalizedEvent;
 use crate::uar::runtime::context::budget::{
     BudgetInput, BudgetOutcome, OutputCeilingField, WireContract, endpoint_fingerprint,
-    plan_budget, validate_final_count,
+    plan_budget, synthetic_image_endpoint, validate_final_count,
 };
-use crate::uar::runtime::context::token_service::TokenService;
+use crate::uar::runtime::context::token_service::{SerializedCountingContract, TokenService};
 use crate::uar::telemetry::metrics as telemetry_metrics;
 
 use super::{
@@ -79,6 +79,27 @@ pub struct LiterLlmDriver {
     budget_endpoint_fingerprint: Option<String>,
     endpoint_profile: Option<EndpointRequestProfile>,
     generic_chat_adapter: bool,
+    receipt_path: ClientReceiptPath,
+    bounded_image_transport: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClientReceiptPath {
+    Opaque,
+    Default,
+    GenericStatic,
+}
+
+impl ClientReceiptPath {
+    fn captured(config: &ClientConfig, generic: bool) -> Self {
+        if generic && config.credential_provider.is_none() { Self::GenericStatic } else { Self::Default }
+    }
+}
+
+fn is_bounded_image_transport(config: &ClientConfig) -> bool {
+    config.base_url.as_deref().is_some_and(synthetic_image_endpoint)
+        && !config.load_env && config.credential_provider.is_none() && config.max_retries == 0
+        && config.transport.disable_proxies && config.transport.disable_redirects
 }
 
 enum SelectedRequestModel {
@@ -130,6 +151,8 @@ impl LiterLlmDriver {
         // The successful constructor branch is the adapter fact: its constant
         // hint selects Liter's generic endpoint handling independently of the
         // configured wire model's provider spelling.
+        let receipt_path = ClientReceiptPath::captured(&config, true);
+        let bounded_image_transport = is_bounded_image_transport(&config);
         let client = Arc::new(DefaultClient::new(config, Some(GENERIC_ENDPOINT_HINT))?);
         let mut driver = Self::from_client(
             client,
@@ -141,6 +164,8 @@ impl LiterLlmDriver {
         // successful generic-compatible branch, so it alone may record that
         // concrete adapter fact for the captured endpoint profile.
         driver.generic_chat_adapter = true;
+        driver.receipt_path = receipt_path;
+        driver.bounded_image_transport = bounded_image_transport;
         driver.with_endpoint_profile(profile)
     }
     /// Create a new driver from a `ClientConfig` and model identifier.
@@ -161,6 +186,7 @@ impl LiterLlmDriver {
         // Its generic adapter has a no-op request transform; the registry ID
         // and the wire model are not evidence of which adapter was constructed.
         let generic_chat_adapter = uses_generic_chat_adapter(&config, &model);
+        let receipt_path = ClientReceiptPath::captured(&config, generic_chat_adapter);
         let client = Arc::new(DefaultClient::new(config, Some(&model))?);
         Ok(Self {
             client,
@@ -170,6 +196,8 @@ impl LiterLlmDriver {
             budget_endpoint_fingerprint,
             endpoint_profile: None,
             generic_chat_adapter,
+            receipt_path,
+            bounded_image_transport: false,
         })
     }
 
@@ -195,9 +223,13 @@ impl LiterLlmDriver {
             adapter_model.as_str()
         };
         let fingerprint = config.base_url.as_deref().map(endpoint_fingerprint);
+        let receipt_path = ClientReceiptPath::captured(&config, generic);
+        let bounded_image_transport = generic && is_bounded_image_transport(&config);
         let client = Arc::new(DefaultClient::new(config, Some(hint))?);
         let mut driver = Self::from_client(client, destination, parallel_tool_calls, fingerprint);
         driver.generic_chat_adapter = generic;
+        driver.receipt_path = receipt_path;
+        driver.bounded_image_transport = bounded_image_transport;
         driver.selected_request_model = Some(if generic {
             SelectedRequestModel::Generic(wire_model)
         } else {
@@ -225,6 +257,8 @@ impl LiterLlmDriver {
             budget_endpoint_fingerprint,
             endpoint_profile: None,
             generic_chat_adapter: false,
+            receipt_path: ClientReceiptPath::Opaque,
+            bounded_image_transport: false,
         }
     }
 
@@ -289,6 +323,16 @@ impl LiterLlmDriver {
 
 impl LiterLlmDriver {
     fn build_chat_request(&self, request: &LlmRequest) -> anyhow::Result<PreparedChatRequest> {
+        if let Some(wire_model) = request.budget_contract.as_ref().and_then(|contract| contract.bounded_image_wire_model()) {
+            let captured_model = match &self.selected_request_model {
+                Some(SelectedRequestModel::Generic(model)) => Some(model.as_str()),
+                _ => self.endpoint_profile.as_ref().map(|profile| profile.wire_model.as_str()),
+            };
+            anyhow::ensure!(
+                self.bounded_image_transport && captured_model == Some(wire_model),
+                "bounded image counting requires the captured synthetic transport and wire model"
+            );
+        }
         build_chat_request_for_model(
             &self.model,
             self.parallel_tool_calls,
@@ -510,6 +554,36 @@ fn profiled_wire_body(
     Ok(body)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub(crate) struct FinalWireOverflow {
+    message: String,
+    required: usize,
+    limit: usize,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Bounded image wire does not match its durable pre-send reservation")]
+pub(crate) struct BoundedImageReservationMismatch;
+
+fn rejected_wire_budget(stage: &str, outcome: &BudgetOutcome) -> anyhow::Error {
+    let message = format!("{stage}: {outcome:?}");
+    if let BudgetOutcome::ProtectedOverflow { required_tokens, input_allowance } = outcome
+        && let (Ok(required), Ok(limit)) = (usize::try_from(*required_tokens), usize::try_from(*input_allowance)) {
+        return FinalWireOverflow { message, required, limit }.into();
+    }
+    anyhow::anyhow!(message)
+}
+
+pub(crate) fn skill_budget_failure(error: anyhow::Error, active: bool) -> anyhow::Error {
+    if active && let Some(overflow) = error.downcast_ref::<FinalWireOverflow>() {
+        return crate::uar::runtime::skills::retention::SkillBudgetOverflow {
+            scope: "final_wire", required: overflow.required, limit: overflow.limit,
+        }.into();
+    }
+    error
+}
+
 fn enforce_request_budget(
     model: &str,
     exact_wire_model: Option<&str>,
@@ -533,9 +607,12 @@ fn enforce_request_budget(
     if contract.destination_endpoint_fingerprint != endpoint_fingerprint {
         anyhow::bail!("request budget endpoint mismatch");
     }
-    if contract.wire != WireContract::SyntheticOpenAiCompatibleChatV1 {
-        anyhow::bail!("unsupported final request wire contract");
-    }
+    anyhow::ensure!(
+        (contract.wire == WireContract::SyntheticOpenAiCompatibleChatV1
+            && contract.counting != SerializedCountingContract::SyntheticImageEnvelopeV1)
+            || contract.bounded_image_wire_model().is_some(),
+        "unsupported final request wire contract"
+    );
     if let Some(cap) = source.output_token_cap {
         contract.limits.output_tokens = contract.limits.output_tokens.min(i64::from(cap));
     }
@@ -584,11 +661,11 @@ fn enforce_request_budget(
         eligible_prose: Vec::new(),
     });
     let BudgetOutcome::Fit(plan) = outcome else {
-        anyhow::bail!("request budget rejected final serialization: {outcome:?}");
+        return Err(rejected_wire_budget("request budget rejected final serialization", &outcome));
     };
     let final_outcome = validate_final_count(&plan, &count);
     if !matches!(final_outcome, BudgetOutcome::Fit(_)) {
-        anyhow::bail!("final request validation failed: {final_outcome:?}");
+        return Err(rejected_wire_budget("final request validation failed", &final_outcome));
     }
     Ok(Some(serialized))
 }
@@ -677,13 +754,12 @@ fn validate_dispatched_budget(
         eligible_prose: Vec::new(),
     });
     let BudgetOutcome::Fit(plan) = outcome else {
-        anyhow::bail!("request budget rejected final provider serialization: {outcome:?}");
+        return Err(rejected_wire_budget("request budget rejected final provider serialization", &outcome));
     };
     let final_outcome = validate_final_count(&plan, &count);
-    anyhow::ensure!(
-        matches!(final_outcome, BudgetOutcome::Fit(_)),
-        "final provider request validation failed: {final_outcome:?}"
-    );
+    if !matches!(final_outcome, BudgetOutcome::Fit(_)) {
+        return Err(rejected_wire_budget("final provider request validation failed", &final_outcome));
+    }
     Ok(Some(count))
 }
 
@@ -953,12 +1029,13 @@ impl LlmDriver for LiterLlmDriver {
             .budget_contract
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("prepared final-wire budget requires a request budget contract"))?;
+        let bounded_image = contract.bounded_image_wire_model().is_some();
         anyhow::ensure!(
-            !request_contains_image_parts(request),
+            bounded_image || !request_contains_image_parts(request),
             "final-wire JSON does not prove a finite image accounting bound"
         );
         let prepared = self.build_chat_request(request)?;
-        let (_, final_count) = self.prepared_final_wire(request, &prepared)?;
+        let (wire, final_count) = self.prepared_final_wire(request, &prepared)?;
         let input_tokens = final_count
             .ok_or_else(|| anyhow::anyhow!("prepared final-wire budget was not validated"))?
             .tokens;
@@ -972,6 +1049,7 @@ impl LlmDriver for LiterLlmDriver {
         Ok(PreparedFinalWireBudget {
             input_tokens,
             output_tokens,
+            bounded_image_wire_sha256: bounded_image.then(|| Sha256::digest(&wire).into()),
         })
     }
 
@@ -1001,6 +1079,8 @@ impl LlmDriver for LiterLlmDriver {
         );
         driver.endpoint_profile = self.endpoint_profile.clone();
         driver.generic_chat_adapter = self.generic_chat_adapter;
+        driver.receipt_path = self.receipt_path;
+        driver.bounded_image_transport = self.bounded_image_transport;
         driver.selected_request_model = match &self.selected_request_model {
             Some(SelectedRequestModel::Generic(_)) => {
                 Some(SelectedRequestModel::Generic(requested_model.to_owned()))
@@ -1028,17 +1108,38 @@ impl LlmDriver for LiterLlmDriver {
     {
         super::orchestrator::record_provider_preparation();
         let has_image_parts = request_contains_image_parts(&req);
+        let skill_slot = super::orchestrator::prepared_skill_wire_slot();
+        let rejection = |error| {
+            let error = skill_budget_failure(error, skill_slot.is_some());
+            if super::orchestrator::Orchestrator::skill_failure(&error).is_some() { error }
+            else { ProviderError::invalid_request(error.to_string()).into() }
+        };
         let prepared = self
             .build_chat_request(&req)
-            .map_err(|error| ProviderError::invalid_request(error.to_string()))?;
+            .map_err(&rejection)?;
         // Count the same preserving final wire representation used for dispatch.
         // Real model JSON tokenization is an estimate unless an installed exact
         // destination contract proves the framing; catalog metadata cannot do so.
-        let wire_receipt = if prepared.preflight_wire.is_some() || self.generic_chat_adapter
+        if skill_slot.is_some() && self.receipt_path == ClientReceiptPath::Opaque {
+            return Err(crate::uar::runtime::skills::retention::SkillWireProjectionInvalid.into());
+        }
+        let wire_receipt = if skill_slot.is_some() || prepared.preflight_wire.is_some() || self.generic_chat_adapter
             || matches!(super::detect_provider(&self.model), "openai" | "azure" | "azure_openai") {
             let (wire, final_count) = self
                 .prepared_final_wire(&req, &prepared)
-                .map_err(|error| ProviderError::invalid_request(error.to_string()))?;
+                .map_err(&rejection)?;
+            let bounded_image = req.budget_contract.as_ref()
+                .and_then(|contract| contract.bounded_image_wire_model()).is_some();
+            let wire_sha256: [u8; 32] = Sha256::digest(&wire).into();
+            let reservation = if bounded_image {
+                Some(crate::uar::runtime::cost_budget::bounded_image_reservation()
+                    .filter(|reservation| reservation.wire_sha256 == wire_sha256)
+                    .ok_or(BoundedImageReservationMismatch)?)
+            } else { None };
+            if let Some((slot, digest)) = &skill_slot {
+                crate::uar::runtime::skills::retention::verify_wire_projection(&req.messages, *slot, digest, &wire)?;
+                super::orchestrator::record_verified_skill_wire();
+            }
             let counting = req.budget_contract.as_ref().map(|contract| contract.counting)
                 .unwrap_or(crate::uar::runtime::context::token_service::SerializedCountingContract::ApproximateCl100kJsonV1);
             let count = match final_count {
@@ -1050,38 +1151,73 @@ impl LlmDriver for LiterLlmDriver {
                 crate::uar::runtime::context::token_service::CountQuality::ValidatedUpperBound => "validated_upper_bound",
                 crate::uar::runtime::context::token_service::CountQuality::Approximate => "approximate",
             };
-            Some(serde_json::json!({
+            let mut receipt = serde_json::json!({
                 "schema_version":"uar.request-budget.v1", "representation":"final_provider_request",
                 "destination_model":self.model,
                 "serialized_request":true, "count_quality":quality, "counting_revision":count.revision,
                 "counted_input_tokens":count.tokens, "serialized_bytes":wire.len(),
-                "serialized_sha256":Sha256::digest(&wire).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                "serialized_sha256":wire_sha256.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
                 "tools_included":true, "instructions_included":true,
-                // A final JSON count bounds the serialized wire body, not a
-                // real provider's image-token accounting. No inspected
-                // destination contract establishes that missing evidence.
-                "fit_guarantee":req.budget_contract.is_some() && !has_image_parts,
-                "reserved_output_tokens":req.budget_contract.as_ref().map(|contract| contract.limits.output_tokens),
+                // Only the isolated synthetic tariff can bound image liability.
+                "fit_guarantee":req.budget_contract.is_some() && (!has_image_parts || bounded_image),
+                "reserved_output_tokens":req.budget_contract.as_ref().map(|contract| {
+                    if bounded_image {
+                        req.output_token_cap.map_or(contract.limits.output_tokens,
+                            |cap| contract.limits.output_tokens.min(i64::from(cap)))
+                    } else { contract.limits.output_tokens }
+                }),
                 "output_ceiling_enforced":prepared.request.max_tokens.is_some() || prepared.request.max_completion_tokens.is_some(),
-            }))
+            });
+            if let Some(reservation) = reservation {
+                receipt["durable_reservation"] = serde_json::json!({
+                    "revision": reservation.revision,
+                    "reserved_tokens": reservation.reserved_tokens,
+                    "call_identity_sha256": reservation.call_identity_sha256.iter()
+                        .map(|byte| format!("{byte:02x}")).collect::<String>(),
+                });
+            }
+            Some(receipt)
         } else { None };
+        if let Some(receipt) = &wire_receipt { super::orchestrator::record_attempt_wire(receipt); }
         let chat_req = prepared.request;
 
         // liter-llm returns an owned `'static` chunk stream. Return the normalized
         // stream immediately so the orchestrator's stream-start timeout covers
         // only request establishment, not the full model completion.
         let metrics_model = self.model.clone();
+        let attempt = super::orchestrator::current_attempt();
 
         // Time the full LLM call (request → stream completion) and record it as
         // a per-call latency histogram when the returned stream finishes.
         let call_start = std::time::Instant::now();
         let call_span = tracing::Span::current();
-        super::orchestrator::record_provider_submission();
-        let mut chunk_stream = self
-            .client
-            .chat_stream(chat_req)
-            .await
-            .map_err(ProviderError::from_liter)?;
+        let requested_wire_model = chat_req.model.clone();
+        // Liter can fill an empty Gemini or Vertex model from the request or
+        // prior chunk. Until a distinct peer label appears that value is ambiguous.
+        let may_synthesize_model = !self.generic_chat_adapter && (self.receipt_path == ClientReceiptPath::Opaque
+            || ["gemini/", "google_ai/", "vertex_ai/"].iter().any(|prefix| requested_wire_model.starts_with(prefix)));
+        super::orchestrator::revalidate_provider_skills().await?;
+        let opened = super::orchestrator::submit_provider_open(async { self.client.chat_stream(chat_req).await }).await?;
+        let mut chunk_stream = match opened {
+            Ok(stream) => {
+                if self.receipt_path != ClientReceiptPath::Opaque {
+                    super::orchestrator::record_confirmed_provider_response();
+                }
+                stream
+            }
+            Err(error) => {
+                // On the captured generic static-credential path these variants
+                // arise from an actual HTTP response. Other adapters can raise
+                // similar errors during a credential lookup or transformation.
+                if self.receipt_path == ClientReceiptPath::GenericStatic && matches!(&error,
+                    liter_llm::LiterLlmError::RateLimited { .. }
+                    | liter_llm::LiterLlmError::ServerError { status: 500..=599, .. }
+                    | liter_llm::LiterLlmError::ServiceUnavailable { status: 500..=599, .. }) {
+                    super::orchestrator::record_confirmed_provider_response();
+                }
+                return Err(ProviderError::from_liter(error).into());
+            }
+        };
 
         let out = async_stream::stream! {
             if let Some(payload) = wire_receipt {
@@ -1119,6 +1255,7 @@ impl LlmDriver for LiterLlmDriver {
                 // Trailing metadata-only chunks report an empty model; keep the
                 // last non-empty report.
                 if !chunk.model.trim().is_empty()
+                    && (!may_synthesize_model || chunk.model != requested_wire_model)
                     && served_model.as_deref() != Some(chunk.model.as_str())
                 {
                     served_model = Some(chunk.model.clone());
@@ -1254,6 +1391,7 @@ impl LlmDriver for LiterLlmDriver {
             // interrupted call never produces a served-model claim.
             if let Some(model) = served_model.take() {
                 let provider = metrics_model.split_once('/').map(|(provider, _)| provider);
+                if let Some(attempt) = &attempt { attempt.reported_model(provider, &model); }
                 yield Ok(NormalizedEvent::Custom {
                     source: SERVED_MODEL_SOURCE.into(),
                     event_name: SERVED_MODEL_EVENT.into(),

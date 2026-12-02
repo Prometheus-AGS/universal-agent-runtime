@@ -305,8 +305,8 @@ pub fn record_skill_activation(skill_id: &str, backend: &str, accepted: bool) {
     counter!("uar_skill_activation_total", &labels).increment(1);
 }
 
-/// Record that an activated skill's execution succeeded or failed — pairs with
-/// `record_skill_activation` to distinguish "chosen" from "chosen and worked".
+/// Record terminal runtime status for a run with this activation. The independent
+/// task-result observer judges whether the run achieved its user's objective.
 pub fn record_skill_activation_outcome(skill_id: &str, success: bool) {
     let labels = [
         ("skill_id", skill_id.to_string()),
@@ -329,7 +329,8 @@ pub fn record_skill_invocation(skill_id: &str, invoke_type: &str) {
     .increment(1);
 }
 
-/// Attribution only. Never updates the ordinary token or cost totals.
+/// Whole-request association for each active skill. These series overlap when
+/// multiple skills share a call. Provider-attempt usage owns the additive total.
 pub fn record_skill_request_usage(skill_id: &str, tokens: u64, cost_usd: Option<f64>) {
     counter!("uar_skill_request_tokens_total", "skill" => skill_id.to_string()).increment(tokens);
     if let Some(cost) = cost_usd {

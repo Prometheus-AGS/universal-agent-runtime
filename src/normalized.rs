@@ -260,8 +260,20 @@ pub enum NormalizedEvent {
 pub enum RuntimeStepKind {
     /// The iteration is beginning.
     Started,
-    /// The iteration has ended.
+    /// The iteration has ended successfully.
     Finished,
+    /// The host observed a failed node or refused checkpoint.
+    Failed,
+}
+
+impl RuntimeStepKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Started => "started",
+            Self::Finished => "finished",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 fn default_memory_operation() -> String {
@@ -527,10 +539,7 @@ pub fn agui_sse_event(evt: &NormalizedEvent, request_id: &str) -> String {
             "agui.step",
             serde_json::json!({
                 "kind": "step",
-                "phase": match kind {
-                    RuntimeStepKind::Started => "started",
-                    RuntimeStepKind::Finished => "finished",
-                },
+                "phase": kind.as_str(),
                 "request_id": request_id,
                 "step": step
             }),

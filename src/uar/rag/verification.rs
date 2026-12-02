@@ -4,10 +4,10 @@
 //! it must share at least one non-trivial (stopword-filtered) term with the
 //! query it was retrieved for. This catches the case where vector search
 //! returns a chunk above the score threshold that isn't actually lexically
-//! related to the query (embedding drift / an off-topic false positive) —
-//! it is NOT the full LLM-based fact-cross-referencing layer docs/uar-next.md
-//! §5.4 envisions long-term; that needs a model call and is future work.
-//! This is the free first pass that needs no LLM.
+//! related to the query (embedding drift / an off-topic false positive).
+//! Answer claims are assessed separately against host-authorized source bytes.
+
+pub(crate) mod claims;
 
 use std::collections::HashSet;
 

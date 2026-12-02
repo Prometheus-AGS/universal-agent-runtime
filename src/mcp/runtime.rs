@@ -954,6 +954,11 @@ impl fmt::Debug for PreparedMcpServer {
 }
 
 impl PreparedMcpServer {
+    /// Check whether this prepared generation is still admitted for discovery.
+    pub(crate) fn is_current(&self) -> bool {
+        self.manager.cache.is_current(&self.ticket)
+    }
+
     /// Snapshot to feed into authority-checked step tool projection.
     pub fn catalog(&self) -> &ServerToolCatalog {
         &self.catalog

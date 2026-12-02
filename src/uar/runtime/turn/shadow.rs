@@ -239,7 +239,7 @@ pub fn compare_step(
         legacy.budgets().context_window_tokens.unwrap_or(8_192),
         budget,
         options,
-    );
+    )?;
     fragments.extend(attached);
     let mut typed_request = legacy.request().clone();
     typed_request.messages = messages.iter().map(|message| json!(message)).collect();

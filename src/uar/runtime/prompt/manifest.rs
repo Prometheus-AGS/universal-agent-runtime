@@ -7,6 +7,47 @@ use sha2::{Digest, Sha256};
 
 use super::{Authority, PromptFragment, PromptRole, PromptSection, Retention, render};
 
+/// Host-owned state for a selected attempt. Only closed status values, redacted
+/// profile metadata, and the adapter's measured final-wire receipt enter it.
+pub(crate) struct AttemptManifest {
+    pub(crate) id: String,
+    pub(crate) prepared: serde_json::Value,
+    pub(crate) outcome: &'static str,
+    pub(crate) wire: Option<serde_json::Value>,
+    pub(crate) cache: Option<serde_json::Value>,
+    pub(crate) published: bool,
+}
+
+impl AttemptManifest {
+    pub(crate) fn new(mut prepared: serde_json::Value, kind: &'static str) -> Self {
+        let id = uuid::Uuid::new_v4().to_string();
+        prepared["attempt_id"] = serde_json::json!(id);
+        prepared["attempt_kind"] = serde_json::json!(kind);
+        Self { id, prepared, outcome: "preparing", wire: None, cache: None, published: false }
+    }
+
+    pub(crate) fn is_auxiliary(&self) -> bool {
+        matches!(self.prepared["attempt_kind"].as_str(), Some("classifier" | "summary" | "knowledge_claims" | "graph_router"))
+    }
+
+    pub(crate) fn snapshot(&self, submission: u8, usage: Option<(u32, u32, Option<u32>, Option<u32>, Option<u32>)>) -> serde_json::Value {
+        let mut receipt = self.prepared.clone();
+        receipt["attempt_id"] = serde_json::json!(self.id);
+        receipt["outcome"] = serde_json::json!(self.outcome);
+        receipt["submission"] = serde_json::json!(match submission { 1 => "not_submitted", 2 => "submitted", _ => "unknown" });
+        receipt["predicted_usage"] = self.wire.as_ref().map(|wire| serde_json::json!({
+            "input_tokens":wire["counted_input_tokens"], "output_reserve":wire["reserved_output_tokens"],
+            "quality":wire["count_quality"], "counting_revision":wire["counting_revision"],
+        })).unwrap_or_else(|| serde_json::json!({"quality":"unknown"}));
+        receipt["final_wire"] = serde_json::json!(self.wire);
+        receipt["cache"] = serde_json::json!(self.cache);
+        receipt["actual_usage"] = usage.map_or_else(|| serde_json::json!({"status":"unknown"}), |(input, output, read, created, uncached)|
+            serde_json::json!({"status":"reported", "input_tokens":input, "output_tokens":output,
+                "cache_read_tokens":read, "cache_creation_tokens":created, "uncached_input_tokens":uncached}));
+        receipt
+    }
+}
+
 /// Model-visible fragment metadata. Prompt bodies cannot be represented here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestFragment {

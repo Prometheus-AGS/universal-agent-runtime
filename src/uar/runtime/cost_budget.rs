@@ -9,7 +9,8 @@
 //! The synchronous tracker measures live activity; the trusted driver wrapper
 //! reserves and settles durable aggregate liability before exposing provider events.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use crate::llm::task_classifier::{ModeledAttemptRole, ModeledLatencyProfile, RoutingDestination, TaskClass};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -163,6 +164,10 @@ pub(crate) enum BudgetFailureOrigin {
     RootCancellation,
     #[error("Root budget timeout exceeded")]
     RootDeadline,
+    #[error("modeled_latency_exceeded: {used_ms} + {estimate_ms} exceeds {ceiling_ms} ms")]
+    ModeledExceeded { used_ms: u64, estimate_ms: u64, ceiling_ms: u64 },
+    #[error("modeled_latency_accounting_unavailable")]
+    ModeledUnavailable,
     #[error("budget_usage_accounting_failed")]
     UsageAccounting,
 }
@@ -173,6 +178,8 @@ impl BudgetFailureOrigin {
             Self::Admission => "budget_admission_failed",
             Self::RootCancellation => "budget_root_cancelled",
             Self::RootDeadline => "budget_root_deadline_exceeded",
+            Self::ModeledExceeded { .. } => "modeled_latency_exceeded",
+            Self::ModeledUnavailable => "modeled_latency_accounting_unavailable",
             Self::UsageAccounting => "budget_usage_accounting_failed",
         }
     }
@@ -184,7 +191,11 @@ pub(crate) fn client_failure(error: &anyhow::Error) -> Option<(&'static str, Str
     if crate::llm::ProviderError::from_anyhow(error).is_some() {
         return None;
     }
-    let category = error.downcast_ref::<BudgetFailureOrigin>()?.category();
+    let origin = error.downcast_ref::<BudgetFailureOrigin>()?;
+    let category = origin.category();
+    if matches!(origin, BudgetFailureOrigin::ModeledExceeded { .. }) {
+        return Some((category, origin.to_string()));
+    }
     let message = match error
         .chain()
         .find_map(|cause| cause.downcast_ref::<AccountingError>())
@@ -193,6 +204,17 @@ pub(crate) fn client_failure(error: &anyhow::Error) -> Option<(&'static str, Str
         None => category.to_owned(),
     };
     Some((category, message))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("Prepared destination ceased to fit before submission")]
+pub(crate) struct UnsentDestinationRefusal;
+
+pub(crate) fn mark_unsent_refusal(error: anyhow::Error) -> anyhow::Error {
+    if matches!(error.downcast_ref::<BudgetFailureOrigin>(), Some(BudgetFailureOrigin::ModeledExceeded { .. }))
+        || matches!(error.downcast_ref::<AccountingError>(), Some(AccountingError::Exhausted))
+        || error.downcast_ref::<crate::llm::router::DestinationAdmissionError>().is_some()
+    { error.context(UnsentDestinationRefusal) } else { error }
 }
 
 /// The dimension a budget / spend record is keyed on.
@@ -257,6 +279,7 @@ impl BudgetStatus {
 
 #[derive(Debug, Default)]
 struct Inner {
+    modeled: HashMap<String, ModeledLedger>,
     /// (scope, scope_id) -> accumulated USD spend.
     spend: HashMap<(BudgetScope, String), f64>,
     /// (scope, scope_id) -> configured limit.
@@ -264,7 +287,17 @@ struct Inner {
     tokens: HashMap<(BudgetScope, String), u64>,
     runs: HashMap<String, RunUsage>,
     remote_reservations: HashMap<String, RemoteReservationState>,
+    // Host identities for non-additive breakdowns of the shared root ledger.
+    graph_dispatch: HashMap<String, GraphDispatch>,
+    contributors: BTreeMap<(String, String), &'static str>,
+    released_remote: BTreeMap<(String, String), serde_json::Value>,
     accounting_owners: HashMap<String, String>,
+}
+
+#[derive(Debug)]
+struct GraphDispatch {
+    limits: ThreadBudgets,
+    stopped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +306,10 @@ struct RemoteReservationState {
     usage_id: String,
     grant: UarUsageGrant,
     used: UarUsageReceipt,
+    child_thread_id: Option<String>,
+    received_usage: bool,
+    submitted_messages: u64,
+    deadline: Option<Instant>,
 }
 
 /// Source-owned lease for one governed remote child. Dropping this handle does
@@ -288,6 +325,63 @@ pub(crate) struct RemoteBudgetReservation {
     unresolved: Arc<std::sync::atomic::AtomicBool>,
 }
 
+/// One host-owned SendMessage payload. The complete JSON command is the only
+/// frame. Headers and opening a connection do not constitute a submission.
+#[derive(Clone, Debug)]
+pub(crate) struct RemoteSendGate {
+    reservation: RemoteBudgetReservation,
+    cancellation: tokio_util::sync::CancellationToken,
+    disposition: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl RemoteSendGate {
+    pub(crate) fn payload(&self, bytes: Vec<u8>) -> std::io::Result<Vec<u8>> {
+        let mut inner = self.reservation.tracker.inner.lock()
+            .map_err(|_| std::io::Error::other("remote admission unavailable"))?;
+        let lease = inner.remote_reservations.get(&self.reservation.id)
+            .ok_or_else(|| std::io::Error::other("remote reservation closed"))?;
+        let now = Instant::now();
+        if self.cancellation.is_cancelled() || lease.deadline.is_some_and(|deadline| now >= deadline) {
+            return Err(std::io::Error::other("remote send stopped"));
+        }
+        if let Some(graph) = inner.graph_dispatch.get(&lease.usage_id) {
+            // The peer already owns the offer. Test actual economic balances,
+            // including usage since reservation, without charging its grant.
+            let exhausted = CostBudgetTracker::check_scope_limits(&inner, &lease.scopes, &graph.limits, false).is_err()
+                || graph.limits.rate_limit.as_ref().is_some_and(|rate| {
+                    let window = |entries: &VecDeque<(Instant, u64)>| entries.iter()
+                        .filter(|(at, _)| now.duration_since(*at) < Duration::from_secs(60))
+                        .fold(0_u64, |total, (_, count)| total.saturating_add(*count));
+                    let activity = inner.runs.get(&lease.usage_id);
+                    let (requests, tokens) = inner.remote_reservations.values()
+                        .filter(|other| other.usage_id == lease.usage_id)
+                        .fold((activity.map_or(0, |u| window(&u.requests)), activity.map_or(0, |u| window(&u.token_window))),
+                            |(requests, tokens), other| (requests.saturating_add(other.used.model_requests),
+                                tokens.saturating_add(other.used.total_tokens)));
+                    rate.requests_per_minute.is_some_and(|limit| requests >= u64::from(limit))
+                        || rate.tokens_per_minute.is_some_and(|limit| tokens >= limit)
+                });
+            if graph.stopped || exhausted {
+                let id = lease.usage_id.clone();
+                if let Some(graph) = inner.graph_dispatch.get_mut(&id) { graph.stopped = true; }
+                return Err(std::io::Error::other("graph dispatch stopped"));
+            }
+        }
+        self.disposition.compare_exchange(0, 1, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+            .map_err(|_| std::io::Error::other("remote send already submitted or withdrawn"))?;
+        let lease = inner.remote_reservations.get_mut(&self.reservation.id)
+            .ok_or_else(|| std::io::Error::other("remote reservation closed"))?;
+        lease.submitted_messages = lease.submitted_messages.saturating_add(1);
+        Ok(bytes)
+    }
+
+    /// Winning this CAS proves neither this nor a later poll can submit bytes.
+    pub(crate) fn withdraw_unsent(&self) -> bool {
+        self.disposition.compare_exchange(0, 2, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire)
+            .map_or_else(|state| state == 2, |_| true)
+    }
+}
+
 #[derive(Debug, Default)]
 struct RunUsage {
     usage_reports: u64,
@@ -297,6 +391,7 @@ struct RunUsage {
     cost_usd: f64,
     tool_calls: u64,
     total_requests: u64,
+    opened_requests: u64,
     requests: VecDeque<(Instant, u64)>,
     token_window: VecDeque<(Instant, u64)>,
 }
@@ -327,6 +422,116 @@ pub struct ClientToolBudgetSnapshot {
     scopes: Vec<ClientToolScopeSnapshot>,
     activity: ClientToolActivitySnapshot,
     remote: Option<ClientToolRemoteSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modeled: Option<ModeledLedger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    classification: Option<RoutingClassification>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct RoutingClassification {
+    revision: String,
+    connection_fingerprint: String,
+    class: TaskClass,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModeledLedger {
+    version: u32,
+    scope: String,
+    #[serde(default)]
+    writer_run: String,
+    #[serde(default)]
+    sealed: bool,
+    profile_sha256: String,
+    ceiling_ms: u64,
+    attempts: BTreeMap<String, ModeledCharge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ModeledCharge {
+    model: String,
+    connection_fingerprint: String,
+    role: ModeledAttemptRole,
+    original_role: ModeledAttemptRole,
+    milliseconds: u64,
+    disposition: ModeledDisposition,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ModeledDisposition { Reserved, Unresolved, Submitted, SubmittedUnresolved, Settled }
+
+impl ModeledLedger {
+    fn check(&self, estimate_ms: u64) -> anyhow::Result<()> {
+        let used_ms = self.attempts.values().try_fold(0_u64, |total, row| total.checked_add(row.milliseconds))
+            .ok_or(BudgetFailureOrigin::ModeledUnavailable)?;
+        if used_ms.checked_add(estimate_ms).is_none_or(|total| total > self.ceiling_ms) {
+            return Err(BudgetFailureOrigin::ModeledExceeded { used_ms, estimate_ms, ceiling_ms: self.ceiling_ms }.into());
+        }
+        Ok(())
+    }
+}
+
+// Until the driver's send future is polled, cancellation or a failed durable
+// reservation proves that there was no submission. After polling, retain the
+// liability even if the transport cannot report how far it got.
+struct ModeledReservation {
+    tracker: CostBudgetTracker,
+    scope: String,
+    id: String,
+    opening_polled: bool,
+    submission: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl ModeledReservation {
+    fn record(&self, disposition: ModeledDisposition) {
+        if let Ok(mut inner) = self.tracker.inner.lock()
+            && let Some(charge) = inner.modeled.get_mut(&self.scope).and_then(|row| row.attempts.get_mut(&self.id)) {
+            charge.disposition = charge.disposition.max(disposition);
+        }
+    }
+}
+
+impl Drop for ModeledReservation {
+    fn drop(&mut self) {
+        let submission = self.submission.load(std::sync::atomic::Ordering::Acquire);
+        if !self.opening_polled || submission == 1 {
+            if let Ok(mut inner) = self.tracker.inner.lock() && let Some(ledger) = inner.modeled.get_mut(&self.scope) {
+                ledger.attempts.remove(&self.id);
+            }
+        } else {
+            self.record(if submission == 2 { ModeledDisposition::SubmittedUnresolved } else { ModeledDisposition::Unresolved });
+        }
+    }
+}
+
+tokio::task_local! { static MODELED_SUBMISSION: Arc<std::sync::atomic::AtomicU8>; }
+
+pub(crate) fn observe_modeled_submission(submitted: bool) {
+    let _ = MODELED_SUBMISSION.try_with(|state| {
+        state.fetch_max(if submitted { 2 } else { 1 }, std::sync::atomic::Ordering::AcqRel);
+    });
+}
+
+tokio::task_local! { static MODEL_RETRY: bool; }
+tokio::task_local! { static BOUNDED_IMAGE_RESERVATION: BoundedImageReservation; }
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct BoundedImageReservation {
+    pub(crate) wire_sha256: [u8; 32],
+    pub(crate) call_identity_sha256: [u8; 32],
+    pub(crate) reserved_tokens: u64,
+    pub(crate) revision: u64,
+}
+
+pub(crate) fn bounded_image_reservation() -> Option<BoundedImageReservation> {
+    BOUNDED_IMAGE_RESERVATION.try_with(|reservation| *reservation).ok()
+}
+
+pub(crate) async fn with_model_retry<T>(retry: bool, future: impl std::future::Future<Output = T>) -> T {
+    MODEL_RETRY.scope(retry, future).await
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -339,6 +544,8 @@ struct ClientToolScopeSnapshot {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 struct ClientToolActivitySnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    opened_requests: Option<u64>,
     cumulative: RunUsageSnapshot,
     requests: Vec<(i64, u64)>,
     tokens: Vec<(i64, u64)>,
@@ -373,6 +580,7 @@ fn handoff_activity(
             .collect()
     };
     Ok(ClientToolActivitySnapshot {
+        opened_requests: Some(usage.map_or(0, |usage| usage.opened_requests)),
         cumulative: RunUsageSnapshot {
             usage_reports: usage.map_or(0, |v| v.usage_reports),
             completed_usage_reports: usage.map_or(0, |v| v.completed_usage_reports),
@@ -406,6 +614,9 @@ fn restore_handoff_activity(
     usage.total_tokens = usage.total_tokens.max(total.total_tokens);
     usage.cost_usd = usage.cost_usd.max(total.cost_usd);
     usage.total_requests = usage.total_requests.max(total.model_requests);
+    let opened = saved.opened_requests.unwrap_or(total.usage_reports);
+    anyhow::ensure!(opened <= total.model_requests, "invalid_client_budget_usage");
+    usage.opened_requests = usage.opened_requests.max(opened);
     usage.tool_calls = usage.tool_calls.max(total.tool_calls);
     // Per-wall-second maxima make repeated restoration idempotent and preserve
     // already observed activity without charging a usage delta a second time.
@@ -505,6 +716,67 @@ impl CostBudgetTracker {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::usage_snapshot(&inner, run_id)
+    }
+
+    pub(crate) fn acknowledge_cancel(&self, run_id: &str, token: &tokio_util::sync::CancellationToken) {
+        let mut inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(graph) = inner.graph_dispatch.get_mut(run_id) {
+            graph.stopped = true;
+        }
+        token.cancel();
+    }
+
+    pub(crate) fn graph_usage(&self, run_id: &str) -> (serde_json::Value, bool) {
+        let inner = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut peer_requests = 0_u64;
+        let contributors = inner.contributors.iter()
+            .filter(|((root, _), _)| root == run_id)
+            .map(|((_, id), kind)| {
+                let observed = Self::usage_snapshot(&inner, id);
+                if *kind == "remote_thread" {
+                    peer_requests = peer_requests.saturating_add(observed.model_requests);
+                }
+                serde_json::json!({ "scope": kind, "id": id, "observed": Self::graph_observation(observed) })
+            }).collect::<Vec<_>>();
+        let mut held = BTreeMap::new();
+        for (id, lease) in &inner.remote_reservations {
+            if lease.usage_id == run_id {
+                held.insert(id, serde_json::json!({
+                    "child_thread_id": lease.child_thread_id, "grant": lease.grant,
+                    "submitted_messages": lease.submitted_messages,
+                    "observed": lease.received_usage.then_some(&lease.used), "disposition": "unresolved",
+                }));
+            }
+        }
+        let released: BTreeMap<_, _> = inner.released_remote.iter()
+            .filter(|((root, _), _)| root == run_id)
+            .map(|((_, reservation), evidence)| (reservation, evidence))
+            .collect();
+        let inclusive = Self::usage_snapshot(&inner, run_id);
+        let unconfirmed = inclusive.model_requests.saturating_sub(peer_requests)
+            .saturating_sub(inclusive.completed_usage_reports);
+        let unresolved = !held.is_empty();
+        let receipt = serde_json::json!({
+            "local_model_attempts_without_settled_usage": unconfirmed,
+            "released_remote_reservations": released,
+            "run_id": run_id, "inclusive": Self::graph_observation(inclusive),
+            "included_children": contributors, "held_remote_reservations": held,
+        });
+        (receipt, unresolved)
+    }
+
+    fn graph_observation(usage: RunUsageSnapshot) -> serde_json::Value {
+        serde_json::json!({
+            "provider_openings_or_peer_requests": usage.model_requests,
+            "admitted_tool_attempts": usage.tool_calls,
+            "total_tokens": usage.total_tokens, "cost_usd": usage.cost_usd,
+            "usage_reports": usage.usage_reports, "completed_usage_reports": usage.completed_usage_reports,
+            "unpriced_usage": usage.unpriced_usage,
+        })
+    }
+
+    fn usage_snapshot(inner: &Inner, run_id: &str) -> RunUsageSnapshot {
         let activity = inner.runs.get(run_id);
         RunUsageSnapshot {
             usage_reports: activity.map_or(0, |usage| usage.usage_reports),
@@ -512,7 +784,7 @@ impl CostBudgetTracker {
             unpriced_usage: activity.is_some_and(|usage| usage.unpriced_usage),
             total_tokens: activity.map_or(0, |usage| usage.total_tokens),
             cost_usd: activity.map_or(0.0, |usage| usage.cost_usd),
-            model_requests: activity.map_or(0, |usage| usage.total_requests),
+            model_requests: activity.map_or(0, |usage| usage.opened_requests),
             tool_calls: activity.map_or(0, |usage| usage.tool_calls),
         }
     }
@@ -606,8 +878,24 @@ impl CostBudgetTracker {
         scopes: &[(BudgetScope, String)],
         limits: &ThreadBudgets,
     ) -> anyhow::Result<()> {
+        Self::check_scope_limits(inner, scopes, limits, true)
+    }
+
+    fn check_graph_limits(inner: &mut Inner, scopes: &[(BudgetScope, String)], id: &str, limits: &ThreadBudgets) -> anyhow::Result<()> {
+        if inner.graph_dispatch.get(id).is_some_and(|graph| graph.stopped) {
+            return Err(BudgetFailureOrigin::Admission.into());
+        }
+        let admission = Self::check_limits(inner, scopes, limits);
+        if admission.is_err() && inner.graph_dispatch.get(id).is_some_and(|graph|
+            Self::check_scope_limits(inner, scopes, &graph.limits, false).is_err()) {
+            if let Some(graph) = inner.graph_dispatch.get_mut(id) { graph.stopped = true; }
+        }
+        admission
+    }
+
+    fn check_scope_limits(inner: &Inner, scopes: &[(BudgetScope, String)], limits: &ThreadBudgets, include_reserved: bool) -> anyhow::Result<()> {
         for key in scopes {
-            let (reserved_tokens, reserved_cost) = reserved_scope(inner, key);
+            let (reserved_tokens, reserved_cost) = if include_reserved { reserved_scope(inner, key) } else { (0, 0.0) };
             let spent = inner.spend.get(key).copied().unwrap_or(0.0) + reserved_cost;
             let limit = inner.limits.get(key).copied().unwrap_or_default();
             if budget_status(spent, limit).is_exceeded() {
@@ -644,6 +932,7 @@ impl CostBudgetTracker {
         &self,
         scopes: &[(BudgetScope, String)],
         usage_id: &str,
+        executing_child: Option<&str>,
         limits: &ThreadBudgets,
         model: Option<&str>,
         remote: Option<&RemoteUsageGrantBinding>,
@@ -654,7 +943,7 @@ impl CostBudgetTracker {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("Cost budget ledger is unavailable"))?;
-        Self::check_limits(&inner, scopes, limits)?;
+        Self::check_graph_limits(&mut inner, scopes, usage_id, limits)?;
         check_remote_grant(&inner, remote, model.is_some(), false, 0, 0.0)?;
         if let Some(model) = model {
             let finite_cost_limit = limits.max_cost_per_session_usd.is_some()
@@ -674,26 +963,24 @@ impl CostBudgetTracker {
             let rate_usage = inner.runs.entry(rate_usage_id.to_owned()).or_default();
             rate_usage.prune(now);
             if let Some(rate) = &limits.rate_limit {
-                if rate.requests_per_minute.is_some_and(|limit| {
-                    rate_usage
-                        .requests
-                        .iter()
-                        .fold(0_u64, |total, (_, count)| total.saturating_add(*count))
-                        .saturating_add(reserved_requests)
-                        >= u64::from(limit)
-                }) {
-                    anyhow::bail!("Root model request rate exceeded");
+                let requests = rate_usage.requests.iter()
+                    .fold(0_u64, |sum, (_, count)| sum.saturating_add(*count)).saturating_add(reserved_requests);
+                let tokens = rate_usage.token_window.iter()
+                    .fold(0_u64, |sum, (_, count)| sum.saturating_add(*count)).saturating_add(reserved_rate_tokens);
+                let denied_requests = rate.requests_per_minute.is_some_and(|limit| requests >= u64::from(limit));
+                let denied_tokens = rate.tokens_per_minute.is_some_and(|limit| tokens >= limit);
+                if denied_requests || denied_tokens {
+                    if let Some(graph) = inner.graph_dispatch.get_mut(usage_id)
+                        && let Some(root) = &graph.limits.rate_limit {
+                        graph.stopped |= root.requests_per_minute.is_some_and(|limit| requests.saturating_sub(reserved_requests) >= u64::from(limit))
+                            || root.tokens_per_minute.is_some_and(|limit| tokens.saturating_sub(reserved_rate_tokens) >= limit);
+                    }
+                    anyhow::bail!(if denied_requests { "Root model request rate exceeded" } else { "Root model token rate exceeded" });
                 }
-                let tokens = rate_usage
-                    .token_window
-                    .iter()
-                    .fold(0_u64, |total, (_, tokens)| total.saturating_add(*tokens));
-                if rate
-                    .tokens_per_minute
-                    .is_some_and(|limit| tokens.saturating_add(reserved_rate_tokens) >= limit)
-                {
-                    anyhow::bail!("Root model token rate exceeded");
-                }
+            }
+            if let Some(child) = executing_child {
+                let usage = inner.runs.entry(child.to_owned()).or_default();
+                usage.total_requests = usage.total_requests.saturating_add(1);
             }
             if let Some(remote) = remote {
                 let usage = inner.runs.entry(usage_id.to_owned()).or_default();
@@ -714,6 +1001,7 @@ impl CostBudgetTracker {
         &self,
         scopes: &[(BudgetScope, String)],
         usage_id: &str,
+        executing_child: Option<&str>,
         limits: &ThreadBudgets,
         remote: Option<&RemoteUsageGrantBinding>,
     ) -> anyhow::Result<()> {
@@ -721,18 +1009,27 @@ impl CostBudgetTracker {
             .inner
             .lock()
             .map_err(|_| anyhow::anyhow!("Cost budget ledger is unavailable"))?;
-        Self::check_limits(&inner, scopes, limits)?;
+        Self::check_graph_limits(&mut inner, scopes, usage_id, limits)?;
         check_remote_grant(&inner, remote, false, true, 0, 0.0)?;
         let (_, _, reserved_tools) = reserved_activity(&inner, usage_id);
         let usage = inner.runs.entry(usage_id.to_owned()).or_default();
         if limits.max_tool_calls_per_turn.is_some_and(|limit| {
             usage.tool_calls.saturating_add(reserved_tools) >= u64::from(limit)
         }) {
+            let committed = usage.tool_calls;
+            if let Some(graph) = inner.graph_dispatch.get_mut(usage_id)
+                && graph.limits.max_tool_calls_per_turn.is_some_and(|limit| committed >= u64::from(limit)) {
+                graph.stopped = true;
+            }
             anyhow::bail!("Root tool-call budget exceeded");
         }
         // Count authorized attempts even if execution subsequently fails. A
         // failed tool must not open an unlimited retry allowance.
         usage.tool_calls = usage.tool_calls.saturating_add(1);
+        if let Some(child) = executing_child {
+            let usage = inner.runs.entry(child.to_owned()).or_default();
+            usage.tool_calls = usage.tool_calls.saturating_add(1);
+        }
         if let Some(remote) = remote {
             let usage = inner.runs.entry(remote.accounting_id.clone()).or_default();
             usage.tool_calls = usage.tool_calls.saturating_add(1);
@@ -743,6 +1040,7 @@ impl CostBudgetTracker {
     fn record_usage_report(
         &self,
         usage_id: &str,
+        executing_child: Option<&str>,
         remote: Option<&RemoteUsageGrantBinding>,
         priced: bool,
         completed: bool,
@@ -752,7 +1050,7 @@ impl CostBudgetTracker {
             .lock()
             .map_err(|_| anyhow::anyhow!("Cost budget ledger is unavailable"))?;
         for id in
-            std::iter::once(usage_id).chain(remote.map(|remote| remote.accounting_id.as_str()))
+            std::iter::once(usage_id).chain(executing_child).chain(remote.map(|remote| remote.accounting_id.as_str()))
         {
             let usage = inner.runs.entry(id.to_owned()).or_default();
             if completed {
@@ -769,6 +1067,7 @@ impl CostBudgetTracker {
         &self,
         scopes: &[(BudgetScope, String)],
         usage_id: &str,
+        executing_child: Option<&str>,
         remote: Option<&RemoteUsageGrantBinding>,
         cost: f64,
         tokens: u64,
@@ -813,6 +1112,11 @@ impl CostBudgetTracker {
             let activity = inner.runs.entry(usage_id.to_owned()).or_default();
             activity.total_tokens = activity.total_tokens.saturating_add(tokens);
             activity.cost_usd = (activity.cost_usd + cost).max(0.0);
+            if let Some(child) = executing_child {
+                let usage = inner.runs.entry(child.to_owned()).or_default();
+                usage.total_tokens = usage.total_tokens.saturating_add(tokens);
+                usage.cost_usd = (usage.cost_usd + cost).max(0.0);
+            }
             if tokens > 0 && remote.is_none() {
                 let now = Instant::now();
                 let usage = inner.runs.entry(usage_id.to_owned()).or_default();
@@ -1003,13 +1307,35 @@ pub(crate) struct ModelCallBudget {
     cancellation: tokio_util::sync::CancellationToken,
     limits: ThreadBudgets,
     usage_id: String,
+    executing_child: Option<String>,
     remote: Option<RemoteUsageGrantBinding>,
     started_at: Instant,
     deadline: Option<Instant>,
     durable: Option<DurableBudget>,
+    modeled_profile: Option<Arc<ModeledLatencyProfile>>,
+    modeled_scope: String,
+    classification: Arc<Mutex<Option<RoutingClassification>>>,
 }
 
 impl ModelCallBudget {
+    pub(crate) fn bind_graph(&self) -> anyhow::Result<()> {
+        let mut inner = self.tracker.inner.lock().map_err(|_| BudgetFailureOrigin::UsageAccounting)?;
+        inner.graph_dispatch.entry(self.usage_id.clone()).or_insert_with(|| GraphDispatch {
+            limits: self.limits.clone(), stopped: self.cancellation.is_cancelled(),
+        });
+        Ok(())
+    }
+
+    pub(crate) fn bind_child(&mut self, run_id: &str, cancellation: tokio_util::sync::CancellationToken) -> anyhow::Result<()> {
+        anyhow::ensure!(run_id != self.usage_id, "Child and root run identities coincide");
+        let mut inner = self.tracker.inner.lock().map_err(|_| anyhow::anyhow!("Cost budget ledger is unavailable"))?;
+        inner.contributors.insert((self.usage_id.clone(), run_id.to_owned()), "local_run");
+        self.executing_child = Some(run_id.to_owned());
+        self.cancellation = cancellation;
+        Ok(())
+    }
+
+
     /// Capture counters without recording another accounting charge.
     pub(crate) fn snapshot_client_handoff(&self) -> anyhow::Result<ClientToolBudgetSnapshot> {
         let durable = self
@@ -1018,7 +1344,7 @@ impl ModelCallBudget {
             .ok_or_else(|| anyhow::anyhow!("client_budget_durable_accounting_required"))?;
         let now = Instant::now();
         let wall_ms = chrono::Utc::now().timestamp_millis();
-        let inner = self
+        let mut inner = self
             .tracker
             .inner
             .lock()
@@ -1073,7 +1399,7 @@ impl ModelCallBudget {
                 })
             })
             .transpose()?;
-        Ok(ClientToolBudgetSnapshot {
+        let mut snapshot = ClientToolBudgetSnapshot {
             version: 1,
             owner: durable.owner.clone(),
             source_usage_id: self.usage_id.clone(),
@@ -1086,7 +1412,21 @@ impl ModelCallBudget {
             scopes,
             activity: handoff_activity(inner.runs.get(&self.usage_id), now, wall_ms)?,
             remote,
-        })
+            modeled: None,
+            classification: self.classification.lock().map_err(|_| BudgetFailureOrigin::UsageAccounting)?.clone(),
+        };
+        if self.has_modeled_limit() {
+            let ledger = inner.modeled.get_mut(&self.modeled_scope).ok_or(BudgetFailureOrigin::ModeledUnavailable)?;
+            // Reject an in-flight sibling while its submission or settlement
+            // can still change. Sealing prevents future sends by this writer.
+            anyhow::ensure!(!ledger.sealed && ledger.writer_run == self.usage_id
+                && ledger.attempts.values().all(|charge| matches!(charge.disposition,
+                    ModeledDisposition::Settled | ModeledDisposition::Unresolved | ModeledDisposition::SubmittedUnresolved)),
+                BudgetFailureOrigin::ModeledUnavailable);
+            ledger.sealed = true;
+            snapshot.modeled = Some(ledger.clone());
+        }
+        Ok(snapshot)
     }
 
     /// Restore a host-owned snapshot under freshly resolved policy and authority.
@@ -1096,6 +1436,12 @@ impl ModelCallBudget {
         snapshot: &ClientToolBudgetSnapshot,
         owner: &crate::uar::runtime::actor::messages::ActorOwner,
     ) -> anyhow::Result<Self> {
+        match (&snapshot.modeled, &self.modeled_profile) {
+            (None, None) => {}
+            (Some(saved), Some(profile)) if saved.version == 2 && saved.sealed && saved.writer_run == snapshot.source_usage_id
+                && saved.profile_sha256 == profile.profile_sha256 => {}
+            _ => return Err(BudgetFailureOrigin::ModeledUnavailable.into()),
+        }
         let durable = self
             .durable
             .as_ref()
@@ -1183,6 +1529,29 @@ impl ModelCallBudget {
                 .checked_sub(Duration::from_millis(elapsed))
                 .ok_or_else(|| anyhow::anyhow!("client_budget_clock_range"))?;
         }
+        let source_scope = snapshot.scopes.iter().find(|row| row.scope == BudgetScope::Run)
+            .map(|row| row.id.as_str()).ok_or(BudgetFailureOrigin::ModeledUnavailable)?;
+        match (&snapshot.modeled, &self.modeled_profile) {
+            (Some(saved), Some(profile)) if saved.scope == source_scope
+                && saved.profile_sha256 == profile.profile_sha256 => {
+                let mut ledger = saved.clone();
+                ledger.ceiling_ms = ledger.ceiling_ms.min(profile.ceiling_ms);
+                let mut inner = self.tracker.inner.lock().map_err(|_| BudgetFailureOrigin::ModeledUnavailable)?;
+                if let Some(live) = inner.modeled.get(source_scope) {
+                    anyhow::ensure!(live == saved, BudgetFailureOrigin::ModeledUnavailable);
+                }
+                ledger.writer_run.clone_from(&self.usage_id);
+                ledger.sealed = false;
+                if self.modeled_scope != source_scope {
+                    inner.modeled.remove(&self.modeled_scope);
+                }
+                self.modeled_scope = source_scope.to_owned();
+                inner.modeled.insert(self.modeled_scope.clone(), ledger);
+            }
+            (None, None) => {}
+            _ => return Err(BudgetFailureOrigin::ModeledUnavailable.into()),
+        }
+        *self.classification.lock().map_err(|_| BudgetFailureOrigin::UsageAccounting)? = snapshot.classification.clone();
         {
             let mut inner = self
                 .tracker
@@ -1253,10 +1622,14 @@ impl ModelCallBudget {
             cancellation,
             limits,
             usage_id,
+            executing_child: None,
             remote,
             started_at,
             deadline,
             durable: None,
+            modeled_scope: run_id.clone(),
+            modeled_profile: None,
+            classification: Arc::default(),
             scopes: vec![
                 (BudgetScope::Run, run_id),
                 (BudgetScope::Session, session_id),
@@ -1301,6 +1674,11 @@ impl ModelCallBudget {
         &self,
         requested: &ThreadBudgets,
     ) -> anyhow::Result<RemoteBudgetReservation> {
+        // The remote grant protocol carries currency/tokens and wall time, but
+        // cannot return model-profile attempt identities to this local ledger.
+        if self.has_modeled_limit() {
+            return Err(BudgetFailureOrigin::ModeledUnavailable.into());
+        }
         self.admit()?;
         let requested = self.limits.intersect(requested);
         let mut inner = self
@@ -1407,6 +1785,10 @@ impl ModelCallBudget {
                 usage_id: self.usage_id.clone(),
                 grant: grant.clone(),
                 used: Default::default(),
+                child_thread_id: None,
+                received_usage: false,
+                submitted_messages: 0,
+                deadline: Self::deadline(now, &requested)?.into_iter().chain(self.deadline).min(),
             },
         );
         Ok(RemoteBudgetReservation {
@@ -1417,6 +1799,22 @@ impl ModelCallBudget {
             durable: None,
             unresolved: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
+    }
+
+    fn open_model_attempt(&self) -> anyhow::Result<()> {
+        let mut inner = self.tracker.inner.lock().map_err(|_| BudgetFailureOrigin::UsageAccounting)?;
+        if self.cancellation.is_cancelled() {
+            return Err(BudgetFailureOrigin::RootCancellation.into());
+        }
+        CostBudgetTracker::check_graph_limits(&mut inner, &self.scopes, &self.usage_id, &self.limits)
+            .map_err(|error| error.context(BudgetFailureOrigin::Admission))?;
+        for id in std::iter::once(self.usage_id.as_str())
+            .chain(self.executing_child.as_deref())
+            .chain(self.remote.as_ref().map(|remote| remote.accounting_id.as_str())) {
+            let usage = inner.runs.entry(id.to_owned()).or_default();
+            usage.opened_requests = usage.opened_requests.saturating_add(1);
+        }
+        Ok(())
     }
 
     pub(crate) fn execution_deadline(&self) -> Option<Instant> {
@@ -1437,6 +1835,7 @@ impl ModelCallBudget {
             .admit(
                 &self.scopes,
                 &self.usage_id,
+                self.executing_child.as_deref(),
                 &self.limits,
                 None,
                 self.remote.as_ref(),
@@ -1450,6 +1849,7 @@ impl ModelCallBudget {
             .admit_tool(
                 &self.scopes,
                 &self.usage_id,
+                self.executing_child.as_deref(),
                 &self.limits,
                 self.remote.as_ref(),
             )
@@ -1490,6 +1890,73 @@ impl ModelCallBudget {
         }
     }
 
+    pub(crate) fn with_modeled_profile(mut self, profile: Option<&ModeledLatencyProfile>) -> anyhow::Result<Self> {
+        if let Some(profile) = profile {
+            let mut inner = self.tracker.inner.lock().map_err(|_| BudgetFailureOrigin::ModeledUnavailable)?;
+            let ledger = inner.modeled.entry(self.modeled_scope.clone()).or_insert_with(|| ModeledLedger {
+                version: 2, scope: self.modeled_scope.clone(), writer_run: self.usage_id.clone(), sealed: false,
+                profile_sha256: profile.profile_sha256.clone(),
+                ceiling_ms: profile.ceiling_ms, attempts: BTreeMap::new(),
+            });
+            anyhow::ensure!(ledger.profile_sha256 == profile.profile_sha256, BudgetFailureOrigin::ModeledUnavailable);
+            ledger.ceiling_ms = ledger.ceiling_ms.min(profile.ceiling_ms);
+            self.modeled_profile = Some(Arc::new(profile.clone()));
+        }
+        Ok(self)
+    }
+
+    fn modeled_attempt(&self, destination: Option<&RoutingDestination>, original_role: Option<ModeledAttemptRole>,
+        role: Option<ModeledAttemptRole>, reserve: bool) -> anyhow::Result<Option<ModeledReservation>> {
+        let Some(profile) = &self.modeled_profile else { return Ok(None) };
+        let destination = destination.ok_or(BudgetFailureOrigin::ModeledUnavailable)?;
+        let original_role = original_role.ok_or(BudgetFailureOrigin::ModeledUnavailable)?;
+        let role = role.unwrap_or(original_role);
+        let estimate_ms = profile.estimate_ms(destination, role).ok_or(BudgetFailureOrigin::ModeledUnavailable)?;
+        let mut inner = self.tracker.inner.lock().map_err(|_| BudgetFailureOrigin::ModeledUnavailable)?;
+        let ledger = inner.modeled.get_mut(&self.modeled_scope).ok_or(BudgetFailureOrigin::ModeledUnavailable)?;
+        anyhow::ensure!(!ledger.sealed && ledger.writer_run == self.usage_id, BudgetFailureOrigin::ModeledUnavailable);
+        ledger.check(estimate_ms)?;
+        if !reserve { return Ok(None); }
+        let id = uuid::Uuid::new_v4().to_string();
+        ledger.attempts.insert(id.clone(), ModeledCharge {
+            model: destination.model.clone(), connection_fingerprint: destination.connection_fingerprint.clone(),
+            role, original_role, milliseconds: estimate_ms, disposition: ModeledDisposition::Reserved,
+        });
+        tracing::info!(scope = %self.modeled_scope, attempt_id = %id, model = %destination.model, ?role,
+            ?original_role, estimate_ms, ceiling_ms = ledger.ceiling_ms, "Reserved modeled model attempt");
+        Ok(Some(ModeledReservation { tracker: self.tracker.clone(), scope: self.modeled_scope.clone(), id, opening_polled: false, submission: Arc::default() }))
+    }
+
+    pub(crate) fn restored_classification(&self, revision: &str, fingerprint: &str) -> Option<TaskClass> {
+        self.classification.lock().ok()?.as_ref().filter(|row| {
+            row.revision == revision && row.connection_fingerprint == fingerprint
+        }).map(|row| row.class)
+    }
+
+    pub(crate) fn remember_classification(&self, class: TaskClass, revision: &str, fingerprint: &str) {
+        if let Ok(mut saved) = self.classification.lock() {
+            *saved = Some(RoutingClassification { class, revision: revision.into(), connection_fingerprint: fingerprint.into() });
+        }
+    }
+
+    pub(crate) fn has_modeled_limit(&self) -> bool {
+        self.modeled_profile.is_some()
+    }
+
+    pub(crate) fn has_durable_accounting(&self) -> bool {
+        self.durable.is_some()
+    }
+
+    pub(crate) fn check_modeled(&self, destination: &RoutingDestination, role: ModeledAttemptRole) -> anyhow::Result<()> {
+        self.modeled_attempt(Some(destination), Some(role), None, false).map(|_| ())
+    }
+
+    pub(crate) fn bind_destination(&self, model: String, destination: RoutingDestination, role: Option<ModeledAttemptRole>,
+        inner: Arc<dyn crate::llm::LlmDriver>) -> Arc<dyn crate::llm::LlmDriver> {
+        Arc::new(BudgetedModelDriver { inner, model, destination: Some(destination), role, budget: self.clone() })
+    }
+
+    #[cfg(test)]
     pub(crate) fn bind(
         &self,
         model: String,
@@ -1498,6 +1965,8 @@ impl ModelCallBudget {
         Arc::new(BudgetedModelDriver {
             inner,
             model,
+            destination: None,
+            role: None,
             budget: self.clone(),
         })
     }
@@ -1532,45 +2001,12 @@ impl RemoteBudgetReservation {
     /// A peer without a usable receipt retains unknown durable liability.
     /// Conservatively occupy finite live-tracker capacity without claiming this
     /// is a confirmed provider charge or authorizing durable release.
-    pub(crate) async fn charge_reserved_capacity(&self) -> anyhow::Result<()> {
+    pub(crate) fn retain_unknown_usage(&self) -> anyhow::Result<()> {
         self.check_active()?;
-        let state = self
-            .tracker
-            .inner
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Cost budget ledger is unavailable"))?
-            .remote_reservations
-            .get(&self.id)
-            .ok_or_else(|| anyhow::anyhow!("Remote budget reservation is unavailable"))?
-            .clone();
-        self.unresolved
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.record_cumulative_local(UarUsageReceipt {
-            total_tokens: state.used.total_tokens.max(
-                state
-                    .grant
-                    .max_total_tokens
-                    .unwrap_or(state.used.total_tokens),
-            ),
-            cost_usd: state.used.cost_usd.max(
-                state
-                    .grant
-                    .max_total_cost_usd
-                    .unwrap_or(state.used.cost_usd),
-            ),
-            model_requests: state.used.model_requests.max(
-                state
-                    .grant
-                    .max_total_model_requests
-                    .unwrap_or(state.used.model_requests),
-            ),
-            tool_calls: state.used.tool_calls.max(
-                state
-                    .grant
-                    .max_total_tool_calls
-                    .unwrap_or(state.used.tool_calls),
-            ),
-        })
+        self.unresolved.store(true, std::sync::atomic::Ordering::Release);
+        // reserved_scope / reserved_activity already withhold the unused
+        // balance. The ceiling is never a peer usage receipt.
+        Ok(())
     }
 
     /// Charge a monotonic cumulative peer receipt while retaining all unused
@@ -1628,11 +2064,14 @@ impl RemoteBudgetReservation {
         let delta_cost = receipt.cost_usd - current.used.cost_usd;
         let delta_requests = receipt.model_requests - current.used.model_requests;
         let delta_tools = receipt.tool_calls - current.used.tool_calls;
-        let usage = inner.runs.entry(current.usage_id.clone()).or_default();
-        usage.total_tokens = usage.total_tokens.saturating_add(delta_tokens);
-        usage.cost_usd = (usage.cost_usd + delta_cost).max(0.0);
-        usage.total_requests = usage.total_requests.saturating_add(delta_requests);
-        usage.tool_calls = usage.tool_calls.saturating_add(delta_tools);
+        for id in std::iter::once(&current.usage_id).chain(current.child_thread_id.as_ref()) {
+            let usage = inner.runs.entry(id.clone()).or_default();
+            usage.total_tokens = usage.total_tokens.saturating_add(delta_tokens);
+            usage.cost_usd = (usage.cost_usd + delta_cost).max(0.0);
+            usage.total_requests = usage.total_requests.saturating_add(delta_requests);
+            usage.opened_requests = usage.opened_requests.saturating_add(delta_requests);
+            usage.tool_calls = usage.tool_calls.saturating_add(delta_tools);
+        }
         for key in &current.scopes {
             *inner.tokens.entry(key.clone()).or_default() = inner
                 .tokens
@@ -1643,17 +2082,16 @@ impl RemoteBudgetReservation {
             *inner.spend.entry(key.clone()).or_default() =
                 (inner.spend.get(key).copied().unwrap_or(0.0) + delta_cost).max(0.0);
         }
-        inner
-            .remote_reservations
-            .get_mut(&self.id)
-            .ok_or_else(|| anyhow::anyhow!("Remote budget reservation disappeared"))?
-            .used = receipt;
+        let stored = inner.remote_reservations.get_mut(&self.id)
+            .ok_or_else(|| anyhow::anyhow!("Remote budget reservation disappeared"))?;
+        stored.used = receipt;
+        stored.received_usage = true;
         grant_status
     }
 
     /// Release only when the host proves no dispatch occurred or the exact
     /// remote task confirms terminal cleanup.
-    fn release_confirmed_local(&self) -> anyhow::Result<()> {
+    fn release_confirmed_local(&self, disposition: &'static str) -> anyhow::Result<()> {
         if self.is_released() {
             return Ok(());
         }
@@ -1670,6 +2108,13 @@ impl RemoteBudgetReservation {
             .remove(&self.id)
             .ok_or_else(|| anyhow::anyhow!("Remote budget reservation is unavailable"))?;
         let now = Instant::now();
+        if let Some(child_id) = removed.child_thread_id {
+            inner.released_remote.insert((removed.usage_id.clone(), self.id.clone()), serde_json::json!({
+                "child_thread_id": child_id, "grant": removed.grant,
+                "submitted_messages": removed.submitted_messages,
+                "observed": removed.used, "disposition": disposition,
+            }));
+        }
         let usage = inner.runs.entry(removed.usage_id).or_default();
         usage.prune(now);
         // The source has no trustworthy peer-side timestamps. Keep the full
@@ -1690,6 +2135,8 @@ impl RemoteBudgetReservation {
 }
 
 struct BudgetedModelDriver {
+    destination: Option<RoutingDestination>,
+    role: Option<ModeledAttemptRole>,
     inner: Arc<dyn crate::llm::LlmDriver>,
     model: String,
     budget: ModelCallBudget,
@@ -1698,9 +2145,23 @@ struct BudgetedModelDriver {
 #[async_trait::async_trait]
 impl crate::llm::LlmDriver for BudgetedModelDriver {
     fn with_bound_model(&self, model: &str) -> anyhow::Result<Arc<dyn crate::llm::LlmDriver>> {
-        Ok(self
-            .budget
-            .bind(model.to_string(), self.inner.with_bound_model(model)?))
+        let same_destination = self.destination.as_ref().is_some_and(|binding| binding.model == model);
+        anyhow::ensure!(!self.budget.has_modeled_limit() || same_destination, BudgetFailureOrigin::ModeledUnavailable);
+        Ok(Arc::new(Self {
+            inner: self.inner.with_bound_model(model)?,
+            model: if same_destination { self.model.clone() } else { model.to_owned() },
+            destination: self.destination.clone().filter(|binding| binding.model == model),
+            role: self.role,
+            budget: self.budget.clone(),
+        }))
+    }
+
+    fn supports_admitted_inline_images(&self) -> bool {
+        self.inner.supports_admitted_inline_images()
+    }
+
+    fn prepared_final_wire_budget(&self, request: &crate::llm::LlmRequest) -> anyhow::Result<crate::llm::PreparedFinalWireBudget> {
+        self.inner.prepared_final_wire_budget(request)
     }
 
     async fn stream(
@@ -1713,11 +2174,15 @@ impl crate::llm::LlmDriver for BudgetedModelDriver {
             .await
             .map_err(|error| error.context(BudgetFailureOrigin::Admission))?;
         self.budget.admit()?;
+        let retry = MODEL_RETRY.try_with(|retry| *retry).unwrap_or(false);
+        let mut reservation = self.budget.modeled_attempt(self.destination.as_ref(), self.role,
+            retry.then_some(ModeledAttemptRole::Retry), true).map_err(mark_unsent_refusal)?;
         self.budget
             .tracker
             .admit(
                 &self.budget.scopes,
                 &self.budget.usage_id,
+                self.budget.executing_child.as_deref(),
                 &self.budget.limits,
                 Some(&self.model),
                 self.budget.remote.as_ref(),
@@ -1738,14 +2203,53 @@ impl crate::llm::LlmDriver for BudgetedModelDriver {
         };
         let durable_call = self
             .budget
-            .begin_call(&self.model, &request, prepared_final_wire_budget)
+            .begin_call(&self.model, &request, prepared_final_wire_budget, reservation.as_ref().map(|row| row.id.as_str()))
             .await
-            .map_err(|error| error.context(BudgetFailureOrigin::Admission))?;
-        let mut stream = tokio::select! {
+            .map_err(|error| mark_unsent_refusal(error.context(BudgetFailureOrigin::Admission)))?;
+        let bounded_image_reservation = durable_call.as_ref().and_then(|call| call.bounded_image_reservation);
+        let opening_polled = std::sync::atomic::AtomicBool::new(false);
+        let opened = tokio::select! {
             biased;
-            _ = self.budget.cancellation.cancelled() => return Err(BudgetFailureOrigin::RootCancellation.into()),
-            () = self.budget.expired() => return Err(BudgetFailureOrigin::RootDeadline.into()),
-            result = self.inner.stream(request) => result?,
+            _ = self.budget.cancellation.cancelled() => Err(BudgetFailureOrigin::RootCancellation),
+            () = self.budget.expired() => Err(BudgetFailureOrigin::RootDeadline),
+            result = async {
+                crate::llm::orchestrator::revalidate_provider_skills().await?;
+                self.budget.open_model_attempt()?;
+                opening_polled.store(true, std::sync::atomic::Ordering::Release);
+                let open = async {
+                    if let Some(reservation) = bounded_image_reservation {
+                        BOUNDED_IMAGE_RESERVATION.scope(reservation, self.inner.stream(request)).await
+                    } else {
+                        self.inner.stream(request).await
+                    }
+                };
+                if let Some(reservation) = &mut reservation {
+                    reservation.opening_polled = true;
+                    let result = MODELED_SUBMISSION.scope(Arc::clone(&reservation.submission), open).await;
+                    if result.is_ok() {
+                        reservation.submission.store(2, std::sync::atomic::Ordering::Release);
+                        reservation.record(ModeledDisposition::Submitted);
+                    }
+                    result
+                } else {
+                    open.await
+                }
+            } => Ok(result),
+        };
+        let mut stream = match opened.map_err(anyhow::Error::from).and_then(|result| result) {
+            Ok(stream) => stream,
+            Err(reason) => {
+                if (!opening_polled.load(std::sync::atomic::Ordering::Acquire)
+                    || crate::llm::orchestrator::skill_refused_before_submission(&reason)
+                    || reason.is::<crate::llm::liter_driver::BoundedImageReservationMismatch>())
+                    && let Some(call) = &durable_call {
+                    // An unpolled opening or a skill refusal proven by the leaf
+                    // before submission has no provider liability.
+                    call.usage(Some(0.0), 0, true).await
+                        .map_err(|error| error.context(BudgetFailureOrigin::UsageAccounting))?;
+                }
+                return Err(reason);
+            }
         };
         let budget = self.budget.clone();
         let model = self.model.clone();
@@ -1782,7 +2286,7 @@ impl crate::llm::LlmDriver for BudgetedModelDriver {
                         u64::from(cache_creation_tokens.unwrap_or(0)),
                     );
                     if !reported_usage {
-                        if let Err(error) = budget.tracker.record_usage_report(&budget.usage_id, budget.remote.as_ref(), price.is_some(), false) {
+                        if let Err(error) = budget.tracker.record_usage_report(&budget.usage_id, budget.executing_child.as_deref(), budget.remote.as_ref(), price.is_some(), false) {
                             yield Err(error.context(BudgetFailureOrigin::UsageAccounting));
                             break;
                         }
@@ -1797,6 +2301,16 @@ impl crate::llm::LlmDriver for BudgetedModelDriver {
                     // smaller report cannot refund already observed usage.
                     let tokens = u64::from(*prompt_tokens) + u64::from(*completion_tokens);
                     let new_tokens = tokens.saturating_sub(charged_tokens);
+                    // Record received evidence before a durable write or a
+                    // diagnostic yield can suspend this producer at a cut.
+                    let observed = if delta != 0.0 || new_tokens > 0 {
+                        budget.tracker.record_call(
+                            &budget.scopes, &budget.usage_id, budget.executing_child.as_deref(),
+                            budget.remote.as_ref(), delta, new_tokens,
+                        )
+                    } else {
+                        Ok(())
+                    };
                     if let Some(call) = &durable_call {
                         if let Err(error) = call.usage(price, charged_tokens.max(tokens), false).await {
                             tracing::warn!(%error, call_id = %call.identity.call_id, "Durable usage remains pending");
@@ -1804,13 +2318,9 @@ impl crate::llm::LlmDriver for BudgetedModelDriver {
                                 payload: serde_json::json!({"callId": call.identity.call_id, "state": "pending"}) });
                         }
                     }
-                    if delta != 0.0 || new_tokens > 0 {
-                        if let Err(error) = budget.tracker.record_call(
-                            &budget.scopes, &budget.usage_id, budget.remote.as_ref(), delta, new_tokens,
-                        ) {
-                            yield Err(error.context(BudgetFailureOrigin::UsageAccounting));
-                            break;
-                        }
+                    if let Err(error) = observed {
+                        yield Err(error.context(BudgetFailureOrigin::UsageAccounting));
+                        break;
                     }
                     last_price = price;
                     charged = cost;
@@ -1836,9 +2346,13 @@ impl crate::llm::LlmDriver for BudgetedModelDriver {
                         }
                     }
                     if settled {
-                        if let Err(error) = budget.tracker.record_usage_report(&budget.usage_id, budget.remote.as_ref(), true, true) { yield Err(error.context(BudgetFailureOrigin::UsageAccounting)); break; }
+                        if let Err(error) = budget.tracker.record_usage_report(&budget.usage_id, budget.executing_child.as_deref(), budget.remote.as_ref(), true, true) { yield Err(error.context(BudgetFailureOrigin::UsageAccounting)); break; }
                     }
                     confirmed_usage = true;
+                }
+                if !stream_failed && matches!(&event, Ok(crate::normalized::NormalizedEvent::Done))
+                    && let Some(reservation) = &reservation {
+                    reservation.record(ModeledDisposition::Settled);
                 }
                 yield event;
             }
@@ -2064,6 +2578,7 @@ struct DurableBudget {
 struct DurableCall {
     store: Arc<dyn PersistenceLayer>,
     identity: CallIdentity,
+    bounded_image_reservation: Option<BoundedImageReservation>,
 }
 impl DurableCall {
     fn terminal_evidence(&self) -> String {
@@ -2248,17 +2763,10 @@ impl ModelCallBudget {
         Ok(self)
     }
 
-    async fn begin_call(
-        &self,
-        model: &str,
-        request: &crate::llm::LlmRequest,
-        prepared_final_wire_budget: Option<crate::llm::PreparedFinalWireBudget>,
-    ) -> anyhow::Result<Option<DurableCall>> {
-        self.admit_remote_activity(crate::uar::persistence::accounting::RemoteGrantActivity::Model)
-            .await?;
-        let Some(durable) = &self.durable else {
-            return Ok(None);
-        };
+    fn projected_call(
+        &self, durable: &DurableBudget, model: &str, request: &crate::llm::LlmRequest,
+        prepared_final_wire_budget: Option<crate::llm::PreparedFinalWireBudget>, attempt_id: Option<&str>,
+    ) -> anyhow::Result<(CallAdmission, &'static str)> {
         let (input, output, reservation_source) = if let Some(contract) = &request.budget_contract {
             let prepared = prepared_final_wire_budget.ok_or(AccountingError::Unresolved)?;
             let uncertainty = u64::try_from(contract.limits.count_uncertainty_tokens)?;
@@ -2325,6 +2833,13 @@ impl ModelCallBudget {
         let tokens = input
             .zip(output)
             .and_then(|(input, output)| input.checked_add(output));
+        if request.budget_contract.as_ref().is_some_and(|contract| contract.bounded_image_wire_model().is_some()) {
+            anyhow::ensure!(
+                self.has_configured_limits() && tokens.is_some()
+                    && prepared_final_wire_budget.is_some_and(|proof| proof.bounded_image_wire_sha256.is_some()),
+                AccountingError::Unresolved
+            );
+        }
         let cost = input.zip(output).and_then(|(input, output)| {
             // Reserve the most expensive input category; cache writes can cost
             // more than uncached input and cannot be silently discounted.
@@ -2341,19 +2856,56 @@ impl ModelCallBudget {
         let identity = CallIdentity {
             owner: durable.owner.clone(),
             run_id: self.usage_id.clone(),
-            call_id: uuid::Uuid::new_v4().to_string(),
+            call_id: attempt_id.map(str::to_owned).unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
             attempt: 1,
         };
-        durable
+        Ok((CallAdmission {
+            identity, model: model.into(), scopes: durable.scopes.clone(), reserved_cost_usd: cost,
+            reserved_tokens: tokens, source_reservation: durable.source_reservation.clone(),
+        }, reservation_source))
+    }
+
+    pub(crate) async fn check_prepared_charge(&self, pricing_model: &str, driver: &dyn crate::llm::LlmDriver,
+        request: &crate::llm::LlmRequest) -> anyhow::Result<()> {
+        self.admit()?;
+        let Some(durable) = &self.durable else { return Ok(()) };
+        let check = async {
+            let mut request = request.clone();
+            self.narrow_team_output_cap(&mut request).await?;
+            let prepared = if request.budget_contract.is_some() {
+                Some(driver.prepared_final_wire_budget(&request)?)
+            } else { None };
+            let (projection, _) = self.projected_call(durable, pricing_model, &request, prepared, Some("preview"))?;
+            for binding in &durable.scopes {
+                let mut scope = durable.store.get_accounting_scope(&binding.identity).await?
+                    .ok_or(AccountingError::Missing)?;
+                crate::uar::persistence::accounting::reserve(&mut scope, &projection)?;
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        check.await.map_err(|error| error.context(BudgetFailureOrigin::Admission))
+    }
+
+    async fn begin_call(
+        &self,
+        model: &str,
+        request: &crate::llm::LlmRequest,
+        prepared_final_wire_budget: Option<crate::llm::PreparedFinalWireBudget>,
+        attempt_id: Option<&str>,
+    ) -> anyhow::Result<Option<DurableCall>> {
+        self.admit_remote_activity(crate::uar::persistence::accounting::RemoteGrantActivity::Model)
+            .await?;
+        let Some(durable) = &self.durable else {
+            return Ok(None);
+        };
+        let (admission, reservation_source) = self.projected_call(
+            durable, model, request, prepared_final_wire_budget, attempt_id,
+        )?;
+        let identity = admission.identity.clone();
+        let tokens = admission.reserved_tokens;
+        let admitted = durable
             .store
-            .admit_accounting_call(&CallAdmission {
-                identity: identity.clone(),
-                model: model.into(),
-                scopes: durable.scopes.clone(),
-                reserved_cost_usd: cost,
-                reserved_tokens: tokens,
-                source_reservation: durable.source_reservation.clone(),
-            })
+            .admit_accounting_call(&admission)
             .await
             .map_err(|error| {
                 // Only this closed, field-free error enum may supply a cause.
@@ -2380,9 +2932,25 @@ impl ModelCallBudget {
                 );
                 error
             })?;
+        let bounded_image_reservation = if let Some(wire_sha256) =
+            prepared_final_wire_budget.and_then(|proof| proof.bounded_image_wire_sha256)
+        {
+            use sha2::{Digest as _, Sha256};
+
+            anyhow::ensure!(admitted.admission == admission
+                && admitted.state == crate::uar::persistence::accounting::AccountingState::Pending,
+                AccountingError::IdentityConflict);
+            Some(BoundedImageReservation {
+                wire_sha256,
+                call_identity_sha256: Sha256::digest(admitted.admission.identity.key().as_bytes()).into(),
+                reserved_tokens: admitted.admission.reserved_tokens.ok_or(AccountingError::Unresolved)?,
+                revision: admitted.revision,
+            })
+        } else { None };
         Ok(Some(DurableCall {
             store: durable.store.clone(),
             identity,
+            bounded_image_reservation,
         }))
     }
 
@@ -2508,6 +3076,7 @@ impl ModelCallBudget {
                 Ok::<_, anyhow::Error>(DurableCall {
                     store: durable.store.clone(),
                     identity,
+                    bounded_image_reservation: None,
                 })
             }
             .await;
@@ -2526,7 +3095,7 @@ impl ModelCallBudget {
                     reservation.durable = Some(call);
                 }
                 Err(error) => {
-                    reservation.release_confirmed_local()?;
+                    reservation.release_confirmed_local("undispatched")?;
                     return Err(error);
                 }
             }
@@ -2535,6 +3104,20 @@ impl ModelCallBudget {
     }
 }
 impl RemoteBudgetReservation {
+    pub(crate) fn send_gate(&self, cancellation: tokio_util::sync::CancellationToken) -> RemoteSendGate {
+        RemoteSendGate { reservation: self.clone(), cancellation, disposition: Arc::default() }
+    }
+
+    pub(crate) fn bind_child(&self, thread_id: &str) -> anyhow::Result<()> {
+        let mut inner = self.tracker.inner.lock().map_err(|_| anyhow::anyhow!("Cost budget ledger is unavailable"))?;
+        let lease = inner.remote_reservations.get_mut(&self.id).ok_or(AccountingError::Missing)?;
+        anyhow::ensure!(lease.child_thread_id.is_none() && thread_id != lease.usage_id, "Remote reservation scope conflict");
+        lease.child_thread_id = Some(thread_id.to_owned());
+        let root = lease.usage_id.clone();
+        inner.contributors.insert((root, thread_id.to_owned()), "remote_thread");
+        Ok(())
+    }
+
     /// Bind before peer dispatch. The existing complete contract digest includes
     /// source, target and child identities and every granted restriction.
     pub(crate) async fn bind_contract(&self, digest: String) -> anyhow::Result<()> {
@@ -2553,12 +3136,11 @@ impl RemoteBudgetReservation {
 
     pub(crate) async fn record_cumulative(&self, receipt: UarUsageReceipt) -> anyhow::Result<()> {
         let result = async {
-            receipt.validate()?;
+            self.record_cumulative_local(receipt.clone())?;
             if let Some(call) = &self.durable {
-                call.usage(Some(receipt.cost_usd), receipt.total_tokens, false)
-                    .await?;
+                call.usage(Some(receipt.cost_usd), receipt.total_tokens, false).await?;
             }
-            self.record_cumulative_local(receipt)
+            Ok(())
         }
         .await;
         if result.is_err() {
@@ -2569,15 +3151,23 @@ impl RemoteBudgetReservation {
         }
         result
     }
+    pub(crate) async fn release_undispatched(&self) -> anyhow::Result<()> {
+        self.release("undispatched").await
+    }
+
     pub(crate) async fn release_confirmed(&self) -> anyhow::Result<()> {
+        self.release("confirmed_terminal").await
+    }
+
+    async fn release(&self, disposition: &'static str) -> anyhow::Result<()> {
         if self.is_released() {
             return Ok(());
         }
+        // A local grant has the same receipt requirement as a durable grant.
+        if self.unresolved.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(AccountingError::Unresolved.into());
+        }
         if let Some(call) = &self.durable {
-            // Cleanup alone cannot establish the billed usage of an uncertain peer.
-            if self.unresolved.load(std::sync::atomic::Ordering::Acquire) {
-                return Err(AccountingError::Unresolved.into());
-            }
             let used = self
                 .tracker
                 .inner
@@ -2591,6 +3181,6 @@ impl RemoteBudgetReservation {
             call.usage(Some(used.cost_usd), used.total_tokens, true)
                 .await?;
         }
-        self.release_confirmed_local()
+        self.release_confirmed_local(disposition)
     }
 }

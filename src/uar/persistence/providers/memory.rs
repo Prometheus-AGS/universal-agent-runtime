@@ -440,25 +440,38 @@ impl PersistenceLayer for InMemoryProvider {
 
     async fn save_session(&self, session: &Session) -> Result<()> {
         let key = crate::uar::persistence::session_storage_key(session.owner_id(), session.id());
-        write(&self.sessions)?.insert(key, session.clone());
+        let next = session.to_state();
+        let mut sessions = write(&self.sessions)?;
+        // Store and return independent snapshots so a live handle cannot bypass this save boundary.
+        let committed = sessions.get(&key);
+        if next.is_history_protected() {
+            next.validate_save_over(committed.map(Session::to_state).as_ref())?;
+        } else {
+            anyhow::ensure!(
+                !committed.is_some_and(|stored| stored.protected_history_provenance().is_some()),
+                "protected history save conflict"
+            );
+        }
+        sessions.insert(key, Session::from_state(next));
         Ok(())
     }
     async fn load_session(&self, owner_id: &str, id: &str) -> Result<Option<Session>> {
         let key = crate::uar::persistence::session_storage_key(owner_id, id);
-        Ok(read(&self.sessions)?.get(&key).cloned())
+        Ok(read(&self.sessions)?.get(&key).map(Session::detached_copy))
     }
 
     async fn list_sessions(&self, owner_id: &str) -> Result<Vec<Session>> {
         let mut sessions = read(&self.sessions)?
             .values()
             .filter(|session| session.owner_id() == owner_id)
-            .cloned()
+            .map(Session::detached_copy)
             .collect::<Vec<_>>();
         sessions.sort_by(|left, right| left.id().cmp(right.id()));
         Ok(sessions)
     }
 
     async fn delete_session(&self, owner_id: &str, id: &str) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         let key = crate::uar::persistence::session_storage_key(owner_id, id);
         let existed = write(&self.sessions)?.remove(&key).is_some();
         // Cascade: conversation policy (conversation_id often matches session_id).
@@ -493,6 +506,7 @@ impl PersistenceLayer for InMemoryProvider {
     }
 
     async fn save_conversation_policy(&self, record: &ConversationPolicyRecord) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&record.owner_id).await;
         let key =
             crate::uar::persistence::tenant_storage_key(&record.owner_id, &record.conversation_id);
         write(&self.conversation_policies)?.insert(key, record.clone());
@@ -511,6 +525,7 @@ impl PersistenceLayer for InMemoryProvider {
         owner_id: &str,
         conversation_id: &str,
     ) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         let key = crate::uar::persistence::tenant_storage_key(owner_id, conversation_id);
         write(&self.conversation_policies)?.remove(&key);
         Ok(())
@@ -520,6 +535,7 @@ impl PersistenceLayer for InMemoryProvider {
         record: &ConversationPolicyRecord,
         expected: Option<&crate::uar::domain::policy::RunPolicy>,
     ) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&record.owner_id).await;
         let key =
             crate::uar::persistence::tenant_storage_key(&record.owner_id, &record.conversation_id);
         let mut policies = write(&self.principal_conversation_policies)?;
@@ -585,6 +601,10 @@ impl PersistenceLayer for InMemoryProvider {
     async fn search_skills(&self, _query_vec: &[f32], _limit: usize) -> Result<Vec<SkillMatch>> {
         Ok(Vec::new())
     }
+    async fn load_skill(&self, id: &str) -> Result<Option<Skill>> {
+        Ok(read(&self.skills)?.get(id).cloned())
+    }
+
     async fn list_skills(&self) -> Result<Vec<Skill>> {
         Ok(read(&self.skills)?.values().cloned().collect())
     }
@@ -593,6 +613,7 @@ impl PersistenceLayer for InMemoryProvider {
         Ok(())
     }
     async fn save_knowledge_base(&self, kb: &KnowledgeBase) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&kb.owner_id).await;
         let namespace = KnowledgeNamespace::for_owner(&kb.owner_id)?;
         let knowledge_bases = if namespace == KnowledgeNamespace::PrincipalV1 {
             &self.principal_knowledge_bases
@@ -643,6 +664,7 @@ impl PersistenceLayer for InMemoryProvider {
             .collect())
     }
     async fn delete_knowledge_base(&self, owner_id: &str, id: &str) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         let namespace = KnowledgeNamespace::for_owner(owner_id)?;
         let documents = if namespace == KnowledgeNamespace::PrincipalV1 {
             &self.principal_documents
@@ -666,7 +688,18 @@ impl PersistenceLayer for InMemoryProvider {
             .retain(|_, document| document.owner_id != owner_id || document.kb_id != id);
         Ok(())
     }
+    async fn get_knowledge_chunk(&self, owner_id: &str, id: uuid::Uuid) -> Result<Option<KnowledgeChunk>> {
+        let chunks = if KnowledgeNamespace::for_owner(owner_id)? == KnowledgeNamespace::PrincipalV1 {
+            &self.principal_chunks
+        } else {
+            &self.chunks
+        };
+        let key = crate::uar::persistence::tenant_storage_key(owner_id, &id.to_string());
+        Ok(read(chunks)?.get(&key).filter(|chunk| chunk.owner_id == owner_id && chunk.id == id).cloned())
+    }
+
     async fn save_chunk(&self, chunk: &KnowledgeChunk) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&chunk.owner_id).await;
         let namespace = KnowledgeNamespace::for_owner(&chunk.owner_id)?;
         let chunks = if namespace == KnowledgeNamespace::PrincipalV1 {
             &self.principal_chunks
@@ -714,6 +747,7 @@ impl PersistenceLayer for InMemoryProvider {
             .collect())
     }
     async fn save_document(&self, doc: &KnowledgeDocument) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&doc.owner_id).await;
         let namespace = KnowledgeNamespace::for_owner(&doc.owner_id)?;
         let documents = if namespace == KnowledgeNamespace::PrincipalV1 {
             &self.principal_documents
@@ -753,6 +787,7 @@ impl PersistenceLayer for InMemoryProvider {
         doc_id: &str,
         status: &DocumentStatus,
     ) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         let namespace = KnowledgeNamespace::for_owner(owner_id)?;
         let documents = if namespace == KnowledgeNamespace::PrincipalV1 {
             &self.principal_documents
@@ -767,6 +802,7 @@ impl PersistenceLayer for InMemoryProvider {
         Ok(())
     }
     async fn delete_document(&self, owner_id: &str, doc_id: &str) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         let namespace = KnowledgeNamespace::for_owner(owner_id)?;
         let documents = if namespace == KnowledgeNamespace::PrincipalV1 {
             &self.principal_documents
@@ -786,6 +822,7 @@ impl PersistenceLayer for InMemoryProvider {
         Ok(())
     }
     async fn save_agent(&self, agent: &AgentArtifact) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_catalog_mutation().await;
         write(&self.agents)?.insert(agent.id.clone(), agent.clone());
         Ok(())
     }
@@ -797,6 +834,7 @@ impl PersistenceLayer for InMemoryProvider {
         expected: &AgentArtifact,
         updated: &AgentArtifact,
     ) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_catalog_mutation().await;
         anyhow::ensure!(expected.id == updated.id, "Agent update identity mismatch");
         let mut agents = write(&self.agents)?;
         let Some(current) = agents.get(&expected.id) else {
@@ -819,6 +857,7 @@ impl PersistenceLayer for InMemoryProvider {
         Ok(read(&self.agents)?.values().cloned().collect())
     }
     async fn delete_agent(&self, id: &str) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_catalog_mutation().await;
         write(&self.agents)?.remove(id);
         Ok(())
     }
@@ -852,6 +891,7 @@ impl PersistenceLayer for InMemoryProvider {
     }
 
     async fn upsert_setting(&self, setting: &Settings) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_setting_mutation(&setting.key).await;
         // Validate against the leaf property schema extracted from the parent
         // type, mirroring the durable providers. Keys are dotted: `run_policy.global`
         // → type key `run_policy`, leaf key `global`. Validate only when a matching
@@ -881,6 +921,7 @@ impl PersistenceLayer for InMemoryProvider {
         expected: &serde_json::Value,
         selection: &crate::uar::domain::policy::ResourceSelection,
     ) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_catalog_mutation().await;
         let next = presentations::global_policy_with_presentations(expected, selection)?;
         let mut settings = write(&self.settings)?;
         let Some(setting) = settings.get_mut("run_policy.global") else {
@@ -911,6 +952,7 @@ impl PersistenceLayer for InMemoryProvider {
     }
 
     async fn delete_setting(&self, key: &str) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_setting_mutation(key).await;
         write(&self.settings)?.remove(key);
         Ok(())
     }

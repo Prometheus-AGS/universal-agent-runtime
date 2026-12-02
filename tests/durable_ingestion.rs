@@ -7,17 +7,19 @@
 #[path = "support/api_key_process.rs"]
 mod process;
 
-use std::{process::Command, sync::Arc};
+use std::{process::Command, sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::Duration};
 use axum::{Extension, body::{Body, to_bytes}, http::{Request, StatusCode}};
 use tower::ServiceExt;
-use universal_agent_runtime::uar::{
+use universal_agent_runtime::{config::AppConfig, uar::{
     api::knowledge::{KnowledgeApiState, build_router},
     domain::knowledge::{DocumentStatus, EmbeddingFingerprint, KbConfig, KnowledgeBase, KnowledgeChunk, KnowledgeDocument},
     persistence::{PersistenceLayer, ingestion_records::{IngestionPublication, IngestionState}, providers::surreal::SurrealDbProvider},
-    rag::embeddings::{EmbeddingBackend, EmbeddingError, swappable::SwappableEmbeddingBackend},
-    runtime::matching::VectorMatcher,
+    rag::{chunking::ChunkingStrategy,
+        embeddings::{EmbeddingBackend, EmbeddingError, swappable::SwappableEmbeddingBackend},
+        ingest::IngestService, ingestion_worker::IngestionWorkerPool},
+    runtime::{lifecycle::RuntimeSupervisor, matching::VectorMatcher},
     security::{claims::UserContext, middleware::authenticate_bearer_context},
-};
+}};
 
 const SOURCE: &[u8] = b"durable upload survives loss of dispatch and process";
 const OWNER: &str = "v1:k:issuer:i:5:dot08:local:s:11:dot08-owner";
@@ -45,6 +47,65 @@ impl EmbeddingBackend for UnusedEmbedding {
     async fn embed(&self, _: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
         panic!("admission without a worker must not invoke embeddings")
     }
+}
+
+#[derive(Debug)]
+struct RecoveryEmbedding {
+    interrupt: bool,
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl EmbeddingBackend for RecoveryEmbedding {
+    fn backend_name(&self) -> &str { "openai" }
+    fn model_id(&self) -> &str { "dot08-fixture" }
+    fn vector_dimension(&self) -> usize { 384 }
+
+    async fn embed(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        assert_eq!(texts, &[std::str::from_utf8(SOURCE).unwrap()]);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.interrupt {
+            // The actual dispatcher has claimed the stored bytes and reached
+            // embedding. Exit before returning any chunks for publication.
+            std::process::exit(0);
+        }
+        Ok(vec![vec![1.0; 384]; texts.len()])
+    }
+}
+
+async fn run_recovery_worker(store: Arc<dyn PersistenceLayer>, id: &str, interrupt: bool) {
+    let config: AppConfig = serde_json::from_value(serde_json::json!({
+        "server": {"host":"127.0.0.1", "port":0},
+        "security": {"jwt_required":false, "jwt_secret":"", "settings_mutation_auth_required":false},
+        "resilience": {"rate_limit_enabled":false, "requests_per_second":10.0, "burst_size":20.0},
+        "persistence": {"provider":"surreal", "database_url":std::env::var("UAR_DOT08_URL").unwrap(),
+            "vector_dimension":384, "external_cache_enabled":false}
+    })).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let embeddings = Arc::new(SwappableEmbeddingBackend::new(Arc::new(RecoveryEmbedding {
+        interrupt, calls: Arc::clone(&calls),
+    })));
+    let ingest = Arc::new(IngestService::new(Arc::clone(&store), embeddings, ChunkingStrategy::Document));
+    let supervisor = RuntimeSupervisor::new("dot08-restart");
+    let scope = supervisor.register("ingestion", "dot08-restart").await.unwrap();
+    scope.mark_ready().unwrap();
+    let pool = Arc::new(IngestionWorkerPool::new(1, 1, ingest,
+        Arc::clone(&store), Arc::new(config), scope).unwrap());
+    pool.start_durable_dispatch();
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let job = store.get_ingestion_job(OWNER, id).await.unwrap().unwrap();
+            if job.state == IngestionState::Indexed {
+                assert!(!interrupt, "interrupted worker must exit before publishing");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.expect("restarted production dispatcher must index without a new upload");
+    tokio::time::timeout(Duration::from_secs(30), pool.shutdown()).await
+        .expect("ingestion shutdown deadline").expect("joined ingestion releases its scope");
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "the restarted worker embedded the stored input once");
 }
 
 async fn provider() -> Arc<dyn PersistenceLayer> {
@@ -96,13 +157,14 @@ async fn child(stage: &str) {
             .header("content-type", "multipart/form-data; boundary=dot08").body(Body::from(body)).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(store.list_documents(OWNER, KB).await.unwrap().is_empty());
-        assert!(store.get_ingestion_job(OWNER, "unattested").await.unwrap().is_none());
         return;
     }
     if stage == "accept" {
         let now = chrono::Utc::now().to_rfc3339();
         store.save_knowledge_base(&KnowledgeBase { id: KB.into(), owner_id: OWNER.into(), name: KB.into(),
-            description: None, config: KbConfig::default(), created_at: now.clone(), updated_at: now }).await.unwrap();
+            description: None, config: KbConfig { file_processor: "local".into(),
+                chunk_strategy: ChunkingStrategy::Document, ..KbConfig::default() },
+            created_at: now.clone(), updated_at: now }).await.unwrap();
         let body = format!("--dot08\r\nContent-Disposition: form-data; name=\"file\"; filename=\"source.txt\"\r\nContent-Type: text/plain\r\n\r\n{}\r\n--dot08--\r\n", String::from_utf8_lossy(SOURCE));
         let response = app(Arc::clone(&store)).await.oneshot(Request::post(format!("/{KB}/documents"))
             .header("content-type", "multipart/form-data; boundary=dot08").body(Body::from(body)).unwrap()).await.unwrap();
@@ -120,18 +182,22 @@ async fn child(stage: &str) {
     if stage == "claim" {
         assert!(store.discover_ingestion(100).await.unwrap().iter().any(|record| record.document_id == id));
         assert_eq!(job.state, IngestionState::Pending);
-        let processing = job.processing();
-        assert!(store.transition_ingestion(&job, &processing).await.unwrap());
-        assert!(store.search_knowledge_scoped(OWNER, &[KB], &vec![1.0;384], 10, 0.0).await.unwrap().is_empty());
-        // Crash during an attempt, before any generation is published.
-        std::process::exit(0);
+        run_recovery_worker(store, &id, true).await;
+        unreachable!("the first worker must exit during embedding");
     }
     assert_eq!(job.state, IngestionState::Processing);
+    assert!(store.search_knowledge_scoped(OWNER, &[KB], &vec![1.0;384], 10, 0.0).await.unwrap().is_empty());
+    run_recovery_worker(Arc::clone(&store), &id, false).await;
+    let recovered = store.get_ingestion_job(OWNER, &id).await.unwrap().unwrap();
+    assert_eq!(recovered.state, IngestionState::Indexed);
+    assert_eq!(recovered.generation, job.generation);
+    assert_eq!(recovered.attempts, 1);
     let output = publication(&id);
-    store.publish_ingestion(&job, &output).await.unwrap();
     assert!(store.publish_ingestion(&job, &output).await.is_err(), "duplicate worker overwrote terminal generation");
     let matches = store.search_knowledge_scoped(OWNER, &[KB], &vec![1.0;384], 10, 0.0).await.unwrap();
     assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].chunk.document_id.as_deref(), Some(id.as_str()));
+    assert_eq!(matches[0].chunk.content.as_bytes(), SOURCE);
     let indexed = store.get_document(OWNER, &id).await.unwrap().unwrap();
     assert_eq!(indexed.status, DocumentStatus::Indexed);
     assert_eq!(indexed.chunk_count, 1);
@@ -191,6 +257,21 @@ async fn durable_ingestion_contract() {
             if let Some(user) = &database.user { command.env("UAR_DOT08_USER", user); }
             if let Some(password) = &database.password { command.env("UAR_DOT08_PASS", password); }
             assert!(command.status().unwrap().success(), "unattested remote ingestion child failed");
+            // The unattested provider refuses job reads as well as writes.
+            // Observe the underlying fixture database after the 503 and empty document check.
+            let db = database.connect().await;
+            db.use_db("ingestion").await.expect("select the isolated ingestion database");
+            let mut response = db.query(
+                "SELECT VALUE id FROM principal_knowledge_ingestion LIMIT 1;
+                 SELECT VALUE id FROM knowledge_ingestion LIMIT 1;",
+            ).await.expect("read both job tables for the rejected upload")
+                .check().expect("both job table queries must succeed");
+            let principal_jobs: Vec<surrealdb::types::Value> =
+                response.take(0).expect("read verified-owner job entries");
+            let legacy_jobs: Vec<surrealdb::types::Value> =
+                response.take(1).expect("read legacy job entries");
+            assert!(principal_jobs.is_empty(), "a refused upload created a verified-owner job");
+            assert!(legacy_jobs.is_empty(), "a refused upload created a legacy job");
         }
         for stage in ["accept", "claim", "publish"] {
             let mut command = Command::new(std::env::current_exe().unwrap());

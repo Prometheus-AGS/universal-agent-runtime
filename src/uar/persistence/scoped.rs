@@ -123,6 +123,7 @@ fn read_only_operation(method: &str) -> bool {
             | "load_agui_run"
             | "list_agui_runs"
             | "load_a2a_binding"
+            | "load_a2a_context_binding"
             | "list_a2a_bindings"
             | "load_run_history_record"
             | "load_run_history_events"
@@ -130,6 +131,7 @@ fn read_only_operation(method: &str) -> bool {
             | "get_accounting_scope"
             | "list_accounting_calls"
             | "discover_ingestion"
+            | "ingestion_schedule"
             | "next_ingestion_due_at"
             | "get_ingestion_job"
             | "get_ingestion_source"
@@ -156,8 +158,11 @@ fn read_only_operation(method: &str) -> bool {
             | "search_skills"
             | "search_skills_in_space"
             | "skill_ids_outside_space"
+            | "load_skill"
             | "list_skills"
             | "get_knowledge_base"
+            | "get_knowledge_chunk"
+            | "score_knowledge_chunk"
             | "get_knowledge_base_by_name"
             | "list_knowledge_bases"
             | "search_knowledge"
@@ -170,6 +175,7 @@ fn read_only_operation(method: &str) -> bool {
             | "list_agent_threads"
             | "list_agent_edges"
             | "list_canonical_tool_receipts"
+            | "approval_issuer_excluded"
             | "list_approval_records"
             | "list_tool_admission_evidence"
             | "load_agent"
@@ -460,16 +466,18 @@ impl PersistenceLayer for ScopedPersistence {
         &self,
         _owner: &str,
         _user: &str,
+        _history_owner: &str,
         _agent: &str,
         _task: &str,
     ) -> Result<Option<crate::uar::api::a2a::durable::A2aBinding>> {
         let _owner = _owner.to_owned();
         let _user = _user.to_owned();
+        let _history_owner = _history_owner.to_owned();
         let _agent = _agent.to_owned();
         let _task = _task.to_owned();
         self.dispatch("reconcile_a2a_cancellation", move |inner| async move {
             inner
-                .reconcile_a2a_cancellation(&_owner, &_user, &_agent, &_task)
+                .reconcile_a2a_cancellation(&_owner, &_user, &_history_owner, &_agent, &_task)
                 .await
         })
         .await
@@ -503,6 +511,15 @@ impl PersistenceLayer for ScopedPersistence {
             inner.load_a2a_binding(&_owner, &_agent, &_task).await
         })
         .await
+    }
+
+    async fn load_a2a_context_binding(
+        &self, owner: &str, agent: &str, context: &str,
+    ) -> Result<Option<crate::uar::api::a2a::durable::A2aBinding>> {
+        let (owner, agent, context) = (owner.to_owned(), agent.to_owned(), context.to_owned());
+        self.dispatch("load_a2a_context_binding", move |inner| async move {
+            inner.load_a2a_context_binding(&owner, &agent, &context).await
+        }).await
     }
 
     async fn compare_and_swap_a2a_binding(
@@ -719,6 +736,12 @@ impl PersistenceLayer for ScopedPersistence {
             inner.discover_ingestion(_limit).await
         })
         .await
+    }
+
+    async fn ingestion_schedule(&self, limit: usize) -> Result<ingestion_records::IngestionSchedule> {
+        self.dispatch("ingestion_schedule", move |inner| async move {
+            inner.ingestion_schedule(limit).await
+        }).await
     }
 
     async fn next_ingestion_due_at(&self) -> Result<Option<i64>> {
@@ -1445,6 +1468,11 @@ impl PersistenceLayer for ScopedPersistence {
         .await
     }
 
+    async fn load_skill(&self, id: &str) -> Result<Option<Skill>> {
+        let id = id.to_owned();
+        self.dispatch("load_skill", move |inner| async move { inner.load_skill(&id).await }).await
+    }
+
     async fn list_skills(&self) -> Result<Vec<Skill>> {
         self.dispatch("list_skills", move |inner| async move {
             inner.list_skills().await
@@ -1549,6 +1577,21 @@ impl PersistenceLayer for ScopedPersistence {
             inner.delete_knowledge_base(&owner_id, &id).await
         })
         .await
+    }
+
+    async fn get_knowledge_chunk(&self, owner_id: &str, id: uuid::Uuid) -> Result<Option<KnowledgeChunk>> {
+        let owner_id = owner_id.to_owned();
+        self.dispatch("get_knowledge_chunk", move |inner| async move {
+            inner.get_knowledge_chunk(&owner_id, id).await
+        }).await
+    }
+
+    async fn score_knowledge_chunk(&self, owner_id: &str, id: uuid::Uuid, query: &[f32]) -> Result<Option<KnowledgeMatch>> {
+        let owner_id = owner_id.to_owned();
+        let query = query.to_vec();
+        self.dispatch("score_knowledge_chunk", move |inner| async move {
+            inner.score_knowledge_chunk(&owner_id, id, &query).await
+        }).await
     }
 
     async fn save_chunk(&self, chunk: &KnowledgeChunk) -> Result<()> {
@@ -1789,6 +1832,13 @@ impl PersistenceLayer for ScopedPersistence {
             inner.transition_approval_record(&_before, &_after).await
         })
         .await
+    }
+
+    async fn approval_issuer_excluded(&self, record: &approval_decisions::ApprovalRecord) -> Result<bool> {
+        let record = record.clone();
+        self.dispatch("approval_issuer_excluded", move |inner| async move {
+            inner.approval_issuer_excluded(&record).await
+        }).await
     }
 
     async fn list_approval_records(

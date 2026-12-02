@@ -3,6 +3,7 @@ use super::{SurrealDbProvider, tenant_record_payload};
 use crate::uar::domain::knowledge::{DocumentStatus, KnowledgeDocument};
 use crate::uar::persistence::ingestion_records::{IngestionJob, IngestionPublication, IngestionState, IngestionStoreError};
 use anyhow::Result;
+use surrealdb::types::SurrealValue;
 
 pub(super) async fn initialize(db: &surrealdb::Surreal<surrealdb::engine::any::Any>) -> Result<()> {
     db.query(include_str!("../../../../../migrations/surrealdb/durable_ingestion.surql")).await?.check()?;
@@ -129,6 +130,58 @@ pub(super) async fn discover(store: &SurrealDbProvider, limit: usize) -> Result<
     Ok(jobs)
 }
 
+pub(super) async fn schedule(store: &SurrealDbProvider, limit: usize) -> Result<crate::uar::persistence::ingestion_records::IngestionSchedule> {
+    require_durable(store)?;
+    #[derive(SurrealValue)]
+    #[surreal(crate = "surrealdb::types")]
+    struct Row {
+        next_attempt_at: i64,
+        data: String,
+    }
+    #[derive(SurrealValue)]
+    #[surreal(crate = "surrealdb::types")]
+    struct Snapshot {
+        cutoff: i64,
+        legacy: Vec<Row>,
+        principal: Vec<Row>,
+    }
+
+    // The clock has no data dependency. Both bounded table scans run inside
+    // one read statement and classify rows against that same cutoff.
+    const PAGE: &str = "SELECT data,next_attempt_at,owner_id,document_id FROM knowledge_ingestion
+        WHERE ($principal OR owner_id='anonymous')
+        AND [owner_id,kb_id] IN (SELECT VALUE [owner_id,logical_id] FROM knowledge_bases
+            WHERE config.regeneration.state=NONE OR config.regeneration.state=NULL
+            OR config.regeneration.state IN ['running','complete'])
+        AND state IN ['pending','processing','retryable']
+        ORDER BY next_attempt_at,owner_id,document_id LIMIT $limit";
+    let legacy = PAGE.replace("$principal", "false");
+    let principal = KnowledgeNamespace::PrincipalV1.query(PAGE).replace("$principal", "true");
+    let query = format!("LET $cutoff = time::unix();
+        RETURN {{ cutoff: $cutoff, legacy: ({legacy}), principal: ({principal}) }};");
+    let mut response = store.db.query(query).bind(("limit", u64::try_from(limit)?)).await?.check()?;
+    let snapshot: Option<Snapshot> = response.take(1)?;
+    let snapshot = snapshot.ok_or_else(|| anyhow::anyhow!("ingestion schedule snapshot missing"))?;
+    let mut schedule = crate::uar::persistence::ingestion_records::IngestionSchedule::default();
+    for (namespace, rows) in [(KnowledgeNamespace::Legacy, snapshot.legacy),
+        (KnowledgeNamespace::PrincipalV1, snapshot.principal)] {
+        for row in rows {
+            if row.next_attempt_at > snapshot.cutoff {
+                schedule.observe_future(row.next_attempt_at, snapshot.cutoff);
+                break;
+            }
+            let job: IngestionJob = serde_json::from_str(&row.data)?;
+            job.validate_namespace()?;
+            anyhow::ensure!(job.namespace == namespace, "ingestion record namespace differs from its table");
+            schedule.jobs.push(job);
+        }
+    }
+    schedule.jobs.sort_by(|a, b| (a.next_attempt_at, &a.owner_id, &a.document_id)
+        .cmp(&(b.next_attempt_at, &b.owner_id, &b.document_id)));
+    schedule.jobs.truncate(limit);
+    Ok(schedule)
+}
+
 pub(super) async fn next_due_at(store: &SurrealDbProvider) -> Result<Option<i64>> {
     require_durable(store)?;
     let mut due_at = None;
@@ -173,6 +226,15 @@ pub(super) async fn transition(store: &SurrealDbProvider, before: &IngestionJob,
     let namespace = before.namespace;
     require_durable(store)?;
     before.validate_transition(after)?;
+    if before.source_freshness != after.source_freshness {
+        let mut result = store.db.query(namespace.query("UPDATE type::record('knowledge_ingestion',$key) SET data=$after WHERE owner_id=$owner AND kb_id=$kb AND document_id=$doc AND state='indexed' AND data=$before RETURN VALUE data"))
+            .bind(("key", before.storage_key())).bind(("owner", before.owner_id.clone()))
+            .bind(("kb", before.kb_id.clone())).bind(("doc", before.document_id.clone()))
+            .bind(("before", serde_json::to_string(before)?)).bind(("after", serde_json::to_string(after)?))
+            .await?.check()?;
+        let rows: Vec<String> = result.take(0)?;
+        return Ok(rows.len() == 1);
+    }
     let status = match after.state {
         IngestionState::Processing => DocumentStatus::Processing,
         // A retryable attempt will run again; reporting it as failed is false.
@@ -434,7 +496,8 @@ pub(super) async fn search_in_space(store: &SurrealDbProvider, owner: &str, ids:
         let score=super::cosine_similarity(&chunk.embedding,query);
         if score>=min_score { result.push(KnowledgeMatch {chunk,score}); }
     }
-    result.sort_by(|a,b|b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+    result.sort_by(|a,b|b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal)
+        .then_with(|| a.chunk.id.cmp(&b.chunk.id)));
     result.truncate(limit);
     Ok(result)
 }

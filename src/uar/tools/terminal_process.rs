@@ -220,7 +220,7 @@ pub(crate) async fn execute_standalone(
         crate::uar::runtime::lifecycle::ResourceScope::standalone("standalone-terminal", "compatibility-caller")
     });
     let (send, receive) = tokio::sync::oneshot::channel();
-    owner.spawn("standalone-terminal-owner", async move {
+    owner.spawn("standalone-terminal-owner", crate::uar::runtime::tool_admission::HostDispatch::inherit(async move {
         let result = std::panic::AssertUnwindSafe(run.execute(command, budget))
             .catch_unwind().await.unwrap_or(Err(TerminalProcessError::WorkerFailed));
         let cleanup = supervisor.finish_run(&run).await;
@@ -228,7 +228,7 @@ pub(crate) async fn execute_standalone(
         let cleanup_failure = cleanup.as_ref().err().cloned();
         let _ = send.send(match cleanup { Ok(()) => result, Err(error) => Err(error) });
         cleanup_failure.map_or(Ok(()), |error| Err(anyhow::anyhow!(error)))
-    }).map_err(|_| TerminalProcessError::Unavailable)?;
+    })).map_err(|_| TerminalProcessError::Unavailable)?;
     receive.await.unwrap_or(Err(TerminalProcessError::WorkerFailed))
 }
 
@@ -266,9 +266,15 @@ impl TerminalRun {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .kill_on_drop(true);
+            let mut leases = crate::uar::runtime::tool_admission::HostDispatch::leases().await
+                .map_err(|_| TerminalProcessError::Cancelled)?;
+            if cancellation.is_cancelled() { return Err(TerminalProcessError::Cancelled); }
+            if Instant::now() >= deadline { return Err(TerminalProcessError::DeadlineExceeded); }
             let child = command
                 .spawn()
                 .map_err(|error| TerminalProcessError::Io(Arc::new(error)))?;
+            for lease in &mut leases { lease.commit(); }
+            drop(leases);
             let child = Arc::new(Mutex::new(Some(child)));
             let id = uuid::Uuid::new_v4().to_string();
             // No await between launching the worker and publishing its handle

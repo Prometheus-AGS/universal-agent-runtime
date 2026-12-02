@@ -39,6 +39,12 @@ struct ActorHandle {
     session: Arc<Mutex<crate::uar::runtime::thread::actor_host::ActorThreadSession>>,
 }
 
+/// Transcript loaded by the actor host from the protected context slot.
+pub(crate) struct A2aContextHistory {
+    session_id: String,
+    saved: Option<crate::session::Session>,
+}
+
 struct ActorJoin {
     handle: Option<JoinHandle<()>>,
     failure: Option<String>,
@@ -155,13 +161,14 @@ impl ActorSession {
         content: String,
         credential_capture: AuthenticatedCredentialCapture,
     ) -> anyhow::Result<ActorTurn> {
-        self.submit_authorized_prompt_with_client_tools(owner, run_id, content, credential_capture, None)
+        self.submit_authorized_prompt_with_client_tools(owner, run_id, content, credential_capture, None, None)
     }
 
     pub(crate) fn submit_authorized_prompt_with_client_tools(
         &self, owner: &ActorOwner, run_id: String, content: String,
         credential_capture: AuthenticatedCredentialCapture,
         client_tools: Option<crate::uar::runtime::turn::client_tools::ClientToolInput>,
+        dispatch: Option<crate::uar::api::a2a::durable::A2aDispatchAttempt>,
     ) -> anyhow::Result<ActorTurn> {
         anyhow::ensure!(owner == &self.key.0, "Actor authority belongs to another owner");
         let handle = &self.handle;
@@ -182,6 +189,7 @@ impl ActorSession {
                 content,
                 credential_capture,
                 client_tools,
+                dispatch,
                 artifacts: artifacts.clone(),
                 reply,
             })
@@ -354,32 +362,47 @@ impl ActorCollaboration {
         .await
     }
 
-    /// Restore only the durable session bound to this full-principal context.
-    /// The A2A store reserves context exclusivity before entering this method.
-    pub(crate) async fn spawn_a2a_session(
+    /// Read history before a legacy successor claims the predecessor revision.
+    /// A missing or empty saved transcript cannot start that task over.
+    pub(crate) async fn load_a2a_history(
         &self, owner: &ActorOwner, task_id: &str, agent_id: &str, context_id: &str,
-        contract: Option<&crate::uar::api::a2a::contract::UarDelegationContract>,
-    ) -> anyhow::Result<ActorSession> {
-        let principal = owner.credential_principal().ok_or_else(|| anyhow::anyhow!("A2A principal unavailable"))?;
-        let owner_key = principal.storage_key();
+        require_saved_history: bool,
+    ) -> anyhow::Result<A2aContextHistory> {
+        let owner_key = owner.session_owner_key()?;
         let persistence = self.persistence()?;
         let session_id = format!("a2a-context-{}", crate::uar::api::a2a::durable::A2aBinding::storage_key_for(&owner_key, agent_id, context_id));
         let predecessors = persistence.list_a2a_bindings(&owner_key, agent_id).await?;
-        let has_previous = predecessors.iter().any(|record| record.context_id == context_id && record.task_id != task_id);
+        let has_previous = predecessors.iter().any(|record| record.context_id == context_id && record.task_id != task_id
+            && !(record.unclaimed() && record.cancellation_requested && record.context_closed()));
         let saved = persistence.load_session(&owner_key, &session_id).await?;
-        anyhow::ensure!(!has_previous || saved.is_some(), "A2A context history persistence is unconfirmed");
-        let history = match saved {
-            Some(session) => {
-                anyhow::ensure!(session.owner_id() == owner_key && session.id() == session_id, "A2A context identity mismatch");
-                session.messages()
+        anyhow::ensure!(!(require_saved_history || has_previous) || saved.is_some(), "A2A context history persistence is unconfirmed");
+        if let Some(session) = &saved {
+            anyhow::ensure!(session.owner_id() == owner_key && session.id() == session_id, "A2A context identity mismatch");
+            anyhow::ensure!(!require_saved_history || session.message_count() > 0, "A2A predecessor transcript is empty");
+        }
+        Ok(A2aContextHistory { session_id, saved })
+    }
+
+    /// Restore only the protected context bound to this admitted owner and task.
+    pub(crate) async fn spawn_a2a_session(
+        &self, owner: &ActorOwner, task_id: &str, agent_id: &str, context_id: &str,
+        contract: Option<&crate::uar::api::a2a::contract::UarDelegationContract>,
+        prior_history: Option<A2aContextHistory>,
+    ) -> anyhow::Result<ActorSession> {
+        let A2aContextHistory { session_id, saved } = match prior_history {
+            Some(saved) => {
+                let expected = crate::uar::api::a2a::durable::A2aBinding::storage_key_for(
+                    &owner.session_owner_key()?, agent_id, context_id);
+                anyhow::ensure!(saved.session_id == format!("a2a-context-{expected}"), "A2A context identity mismatch");
+                saved
             }
-            None => Vec::new(),
+            None => self.load_a2a_history(owner, task_id, agent_id, context_id, false).await?,
         };
         let constraints = contract.map(|contract| Ok::<_, anyhow::Error>((contract.execution_policy(),
             contract.presentation_negotiation.clone(), contract.budgets.clone(), contract.usage_grant.clone(),
             contract.sandbox.clone(), format!("a2a:{}", contract.digest()?)))).transpose()?;
         self.spawn_session_inner(owner, format!("a2a-{task_id}"), agent_id.to_owned(), None,
-            constraints, None, Some((session_id, history, contract.cloned()))).await
+            constraints, None, Some((session_id, saved, contract.cloned()))).await
     }
 
     async fn spawn_session_inner(
@@ -400,7 +423,7 @@ impl ActorCollaboration {
             String,
             crate::uar::runtime::thread::actor_host::InstanceRootConstraints,
         )>,
-        a2a_context: Option<(String, Vec<crate::llm::Message>, Option<crate::uar::api::a2a::contract::UarDelegationContract>)>,
+        a2a_context: Option<(String, Option<crate::session::Session>, Option<crate::uar::api::a2a::contract::UarDelegationContract>)>,
     ) -> anyhow::Result<ActorSession> {
         let persistence = self.persistence.as_ref().ok_or_else(|| {
             anyhow::anyhow!("Actor threads require a configured persistence provider")
@@ -477,7 +500,7 @@ impl ActorCollaboration {
                 Arc::clone(&owned_root),
                 constraints,
                 instance.map(|(_, activation)| activation),
-            ).with_a2a_context(a2a_context.map(|(_, history, _)| history)),
+            ).with_a2a_context(a2a_context.map(|(_, saved, _)| saved)),
         ));
         let args = AgentActorArgs {
             agent_id: agent_id.clone(),

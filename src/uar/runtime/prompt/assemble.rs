@@ -177,35 +177,47 @@ pub fn render_with_template(
     fragments: &[PromptFragment],
     profile: &PromptTemplateProfile,
 ) -> Result<String, PromptTemplateError> {
-    for slot in &profile.required_slots {
-        if !fragments
-            .iter()
-            .any(|fragment| fragment.section == *slot && !fragment.content.is_empty())
-        {
-            return Err(PromptTemplateError::MissingRequiredSlot {
-                profile_id: profile.id.clone(),
-                slot: *slot,
-            });
+    let options = profile.validate_fragments(fragments)?;
+    Ok(render_with_options(fragments, options))
+}
+
+impl PromptTemplateProfile {
+    /// Validate the complete slot set before rendering host instructions and
+    /// post-history skill bodies at their respective positions.
+    pub(crate) fn validate_fragments(&self, fragments: &[PromptFragment]) -> Result<RenderOptions, PromptTemplateError> {
+        for slot in &self.required_slots {
+            if !fragments
+                .iter()
+                .any(|fragment| fragment.section == *slot && !fragment.content.is_empty())
+            {
+                return Err(PromptTemplateError::MissingRequiredSlot {
+                    profile_id: self.id.clone(),
+                    slot: *slot,
+                });
+            }
         }
-    }
-    for fragment in fragments {
-        if !profile.supported_roles.contains(&fragment.role) {
-            return Err(PromptTemplateError::UnsupportedRole {
-                profile_id: profile.id.clone(),
-                fragment_id: fragment.id.clone(),
-                role: fragment.role,
-            });
+        for fragment in fragments {
+            if !self.supported_roles.contains(&fragment.role) {
+                return Err(PromptTemplateError::UnsupportedRole {
+                    profile_id: self.id.clone(),
+                    fragment_id: fragment.id.clone(),
+                    role: fragment.role,
+                });
+            }
         }
+
+        Ok(self.render_options())
     }
 
-    let options = match profile.layout {
-        PromptTemplateLayout::Plain => RenderOptions::default(),
-        PromptTemplateLayout::StructuredXml => RenderOptions {
-            prefers_xml_envelope: true,
-            markdown_averse: false,
-        },
-    };
-    Ok(render_with_options(fragments, options))
+    pub(crate) fn render_options(&self) -> RenderOptions {
+        match self.layout {
+            PromptTemplateLayout::Plain => RenderOptions::default(),
+            PromptTemplateLayout::StructuredXml => RenderOptions {
+                prefers_xml_envelope: true,
+                markdown_averse: false,
+            },
+        }
+    }
 }
 
 fn ordered_fragments(fragments: &[PromptFragment]) -> Vec<&PromptFragment> {

@@ -22,6 +22,7 @@ use prometheus_parking_lot_core::{
     MailboxKey, Priority, ResourceCost, ResourceKind,
 };
 use std::{collections::HashMap, path::Path, sync::Arc};
+use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use prometheus_parking_lot_core::{dispatch::{Dispatched, Grant}, semaphore::Permit};
 use super::ingestion_admission::IngestionAdmission;
@@ -377,6 +378,8 @@ pub struct IngestionAdmissionSnapshot {
 type Descriptor = ScheduledTask<IngestionJob>;
 type WorkerResult = std::result::Result<IngestionResult, TaskError>;
 
+const DISPATCH_RETRY_DELAY: Duration = Duration::from_secs(1);
+
 struct Completion {
     key: String,
     mailbox: MailboxKey,
@@ -491,6 +494,8 @@ impl IngestionWorkerPool {
             let mut admitted = std::collections::HashSet::new();
             let mut reconciled = false;
             let mut closing = false;
+            let mut scheduled_at = None;
+            let capacity = shared.dispatch_capacity + shared.max_queue_depth;
             loop {
                 if shared.cancellation.is_cancelled() && !closing {
                     closing = true;
@@ -500,18 +505,10 @@ impl IngestionWorkerPool {
                     shared.publish_admission(&active);
                 }
                 if closing && active.is_empty() { break; }
-                let has_room = !closing && admitted.len() < shared.dispatch_capacity + shared.max_queue_depth;
-                // The durable schedule reports future due dates, excluding active rows.
-                let next_due = if has_room {
-                    match shared.persistence.next_ingestion_due_at().await {
-                        Ok(due) => due,
-                        Err(error) => { warn!(%error, "Ingestion due-date source unavailable"); None }
-                    }
-                } else { None };
+                let next_wake = scheduled_at.filter(|_| !closing && admitted.len() < capacity);
                 let scheduled = async {
-                    if let Some(due) = next_due {
-                        let remaining = due.saturating_sub(chrono::Utc::now().timestamp());
-                        tokio::time::sleep(std::time::Duration::from_secs(remaining.max(0) as u64)).await;
+                    if let Some(deadline) = next_wake {
+                        tokio::time::sleep_until(deadline).await;
                     } else { std::future::pending::<()>().await; }
                 };
                 let mut dispatched = tokio::select! {
@@ -529,39 +526,46 @@ impl IngestionWorkerPool {
                     () = scheduled, if !closing => shared.admission.poke(now_ms()),
                 };
                 shared.start_grants(&mut dispatched, &mut active, &mut admitted).await;
-                if !closing && !shared.cancellation.is_cancelled() {
+                if !closing && !shared.cancellation.is_cancelled() && admitted.len() < capacity {
                     if !reconciled {
                         match shared.persistence.reconcile_ingestion().await {
                             Ok(()) => reconciled = true,
-                            Err(error) => { error!(%error, "Could not reconcile legacy uploads"); continue; }
+                            Err(error) => {
+                                error!(%error, "Could not reconcile legacy uploads");
+                                scheduled_at = Some(Instant::now() + DISPATCH_RETRY_DELAY);
+                                continue;
+                            }
                         }
                     }
-                    let capacity = shared.dispatch_capacity + shared.max_queue_depth;
-                    if admitted.len() < capacity {
-                        let jobs = match shared.persistence.discover_ingestion(capacity).await {
-                            Ok(jobs) => jobs,
-                            Err(error) => { error!(%error, "Durable ingestion discovery failed"); shared.publish_admission(&active); continue; }
+                    let schedule = match shared.persistence.ingestion_schedule(capacity).await {
+                        Ok(schedule) => schedule,
+                        Err(error) => {
+                            error!(%error, "Durable ingestion schedule read failed");
+                            scheduled_at = Some(Instant::now() + DISPATCH_RETRY_DELAY);
+                            shared.publish_admission(&active);
+                            continue;
+                        }
+                    };
+                    scheduled_at = schedule.retry_after.map(|delay| Instant::now() + delay);
+                    for job in schedule.jobs {
+                        if shared.cancellation.is_cancelled() || admitted.len() >= capacity { break; }
+                        let key = job.storage_key();
+                        if admitted.contains(&key) { continue; }
+                        let meta = TaskMetadata {
+                            id: uuid::Uuid::new_v4().as_u128() as u64, priority: Priority::Normal,
+                            cost: ResourceCost::new(ResourceKind::Cpu, 1), created_at_ms: now_ms(),
+                            deadline_ms: shared.task_deadline_ms.map(|duration| now_ms().saturating_add(duration)),
+                            mailbox: None, idempotency_key: None, sequence: 0,
                         };
-                        for job in jobs {
-                            if shared.cancellation.is_cancelled() || admitted.len() >= capacity { break; }
-                            let key = job.storage_key();
-                            if admitted.contains(&key) { continue; }
-                            let meta = TaskMetadata {
-                                id: uuid::Uuid::new_v4().as_u128() as u64, priority: Priority::Normal,
-                                cost: ResourceCost::new(ResourceKind::Cpu, 1), created_at_ms: now_ms(),
-                                deadline_ms: shared.task_deadline_ms.map(|duration| now_ms().saturating_add(duration)),
-                                mailbox: None, idempotency_key: None, sequence: 0,
-                            };
-                            match shared.admission.submit(ScheduledTask { meta, payload: job.clone() }, now_ms()) {
-                                Ok(admission) => {
-                                    admitted.insert(key);
-                                    let mut dispatched = admission.dispatched;
-                                    shared.start_grants(&mut dispatched, &mut active, &mut admitted).await;
-                                }
-                                Err(SchedulerError::QueueFull { .. }) => break,
-                                Err(error) => {
-                                    shared.executor.persist_failure(&job, &TaskError::executor(error)).await;
-                                }
+                        match shared.admission.submit(ScheduledTask { meta, payload: job.clone() }, now_ms()) {
+                            Ok(admission) => {
+                                admitted.insert(key);
+                                let mut dispatched = admission.dispatched;
+                                shared.start_grants(&mut dispatched, &mut active, &mut admitted).await;
+                            }
+                            Err(SchedulerError::QueueFull { .. }) => break,
+                            Err(error) => {
+                                shared.executor.persist_failure(&job, &TaskError::executor(error)).await;
                             }
                         }
                     }
@@ -602,7 +606,6 @@ impl IngestionWorkerPool {
             let task_mailbox = mailbox.clone();
             let spawned = self.scope.spawn("ingestion-prepare", async move {
                 // Permit remains in this parent through actual join and failure CAS.
-                let initial = item.payload.clone();
                 let mut claimed_attempt = None;
                 let result = match std::panic::AssertUnwindSafe(shared.run_descriptor(item, &mut claimed_attempt)).catch_unwind().await {
                     Ok(result) => result,
@@ -613,7 +616,6 @@ impl IngestionWorkerPool {
                         if let Some(claimed) = &claimed_attempt {
                             shared.executor.persist_failure(claimed, &error).await;
                         }
-                        shared.executor.persist_failure(&initial, &error).await;
                         Err(error)
                     }
                 };
@@ -657,8 +659,9 @@ impl IngestionWorkerPool {
                 Ok(false) => return Err(TaskError::executor(IngestionStoreError::Revoked)),
                 Err(error) => {
                     let error = TaskError::executor(error);
+                    // This CAS can settle only the generated attempt. If the
+                    // claim did not commit, the original row stays discoverable.
                     self.executor.persist_failure(&processing, &error).await;
-                    self.executor.persist_failure(&initial, &error).await;
                     return Err(error);
                 }
             }

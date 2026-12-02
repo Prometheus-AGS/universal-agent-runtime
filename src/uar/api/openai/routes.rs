@@ -4,6 +4,9 @@ use super::types::{
 };
 use crate::AppState;
 use crate::uar::domain::events::NormalizedEvent;
+use crate::uar::rag::authority::{KnowledgeBlocked, KnowledgeLease};
+use crate::uar::runtime::manager::RunManager;
+use crate::uar::api::{run_events::{PublicReadRefusal, checked_public_run, checked_retained_knowledge, guard_finite_json}, sse::{guard_knowledge_frames, guard_public_frames}};
 use crate::uar::security::claims::UserContext;
 use axum::{
     extract::{Extension, Json, State},
@@ -14,6 +17,7 @@ use axum::{
     },
 };
 use serde::Serialize;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -146,10 +150,27 @@ pub(crate) async fn execute_prepared_chat_completion(
             if needs_persistence && !store.supports_durable_client_tools() {
                 return openai_error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "durable_client_tools_unsupported", "Durable client tool continuations are unavailable");
             }
-            match crate::uar::api::client_tools::prepare(run_manager.as_ref(), store, &owner_key, user_context.tenant_id.as_ref().map(|tenant| tenant.as_str()), &agent_id, &input).await {
+            match crate::uar::api::client_tools::prepare(run_manager.as_ref(), store, &user_context, &agent_id, &input).await {
                 Ok(crate::uar::api::client_tools::ClientToolPreparation::Fresh(input)) => (input, None),
                 Ok(crate::uar::api::client_tools::ClientToolPreparation::Continue { input, claim }) => (input, Some(claim)),
-                Ok(crate::uar::api::client_tools::ClientToolPreparation::Replay { response, events }) => return completion_response(req.stream, response, events),
+                Ok(crate::uar::api::client_tools::ClientToolPreparation::Replay { response, events, knowledge_runs }) => {
+                    if req.stream {
+                        let frames = futures::stream::iter(events.into_iter().map(|event| Ok(json_event(event)))
+                            .chain(std::iter::once(Ok(Event::default().data("[DONE]")))));
+                        let frames = guard_knowledge_frames(frames, Arc::clone(run_manager), user_context, knowledge_runs, blocked_frames);
+                        return Sse::new(frames).keep_alive(axum::response::sse::KeepAlive::default()).into_response();
+                    }
+                    let lease = match checked_retained_knowledge(run_manager, &user_context, &knowledge_runs).await {
+                        Ok(lease) => lease,
+                        Err(reason) => return refusal_response(reason),
+                    };
+                    let manager = Arc::clone(run_manager);
+                    return guard_finite_json(Json(response).into_response(), lease, async move {
+                        checked_retained_knowledge(&manager, &user_context, &knowledge_runs).await
+                    }, refusal_value);
+                }
+                Err(error) if error.is::<KnowledgeBlocked>() => return refusal_response(
+                    error.downcast_ref::<PublicReadRefusal>().copied().unwrap_or(PublicReadRefusal::KnowledgeBlocked)),
                 Err(error) => return openai_error(StatusCode::CONFLICT, "invalid_request_error", "client_tool_continuation_rejected", error.to_string()),
             }
         }
@@ -162,6 +183,9 @@ pub(crate) async fn execute_prepared_chat_completion(
     run_request.presentation_negotiation = req.presentation_negotiation.clone();
     let (run_id, observed, mut rx) = match run_manager.execute_request_observed(run_request).await {
         Ok(observed) => observed,
+        Err(error) if error.is::<crate::uar::runtime::tool_admission::DispatchOutcomeUnknown>() =>
+            return refusal_response(PublicReadRefusal::ToolOutcomeUnknown),
+        Err(error) if error.is::<KnowledgeBlocked>() => return refusal_response(PublicReadRefusal::KnowledgeBlocked),
         Err(error) => return openai_error(StatusCode::BAD_GATEWAY, "server_error", "run_observation_lost", error.to_string()),
     };
     if let Some(finding) = input_finding {
@@ -175,6 +199,8 @@ pub(crate) async fn execute_prepared_chat_completion(
     let id = format!("chatcmpl-{run_id}");
     if req.stream {
         let settled_manager = std::sync::Arc::clone(run_manager);
+        let frame_run = run_id.clone();
+        let completion_user = user_context.clone();
         let stream = async_stream::stream! {
             let mut content = String::new();
             let mut pending_calls = Vec::new();
@@ -226,7 +252,12 @@ pub(crate) async fn execute_prepared_chat_completion(
                     }
                     NormalizedEvent::Error { code, message, .. } => {
                         let kind = if code.starts_with("budget_") { "budget_error" } else { "server_error" };
-                        yield Ok(json_event(error_value(kind, &code, message)));
+                        let error = if code == KnowledgeBlocked::CODE || code == PublicReadRefusal::ToolOutcomeUnknown.code() {
+                            refusal_value(PublicReadRefusal::for_run(&settled_manager, &completion_user, &run_id).await)
+                        } else {
+                            error_value(kind, &code, message)
+                        };
+                        yield Ok(json_event(error));
                         yield Ok(Event::default().data("[DONE]"));
                         break;
                     }
@@ -267,7 +298,21 @@ pub(crate) async fn execute_prepared_chat_completion(
                         yield Ok(Event::default().data("[DONE]"));
                         break;
                     };
-                    if let Err(error) = crate::uar::api::client_tools::complete(store, claim, response, events).await {
+                    let completed = {
+                        match checked_public_run(&settled_manager, &completion_user, &run_id).await {
+                            Ok((_, lease)) => crate::uar::api::client_tools::bounded_handoff(&settled_manager, &lease,
+                                crate::uar::api::client_tools::complete(store, claim, &run_id, response, events)).await,
+                            Err(error) => Err(anyhow::Error::new(KnowledgeBlocked)
+                                .context(error.refusal().unwrap_or(PublicReadRefusal::KnowledgeBlocked))),
+                        }
+                    };
+                    if let Err(error) = completed {
+                        if error.is::<KnowledgeBlocked>() {
+                            let reason = error.downcast_ref::<PublicReadRefusal>().copied().unwrap_or(PublicReadRefusal::KnowledgeBlocked);
+                            yield Ok(json_event(refusal_value(reason)));
+                            yield Ok(Event::default().data("[DONE]"));
+                            break;
+                        }
                         yield Ok(json_event(error_value("server_error", "client_tool_completion_failed", error.to_string())));
                         yield Ok(Event::default().data("[DONE]"));
                         break;
@@ -278,7 +323,8 @@ pub(crate) async fn execute_prepared_chat_completion(
                 break;
             }
         };
-        return Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default()).into_response();
+        let frames = guard_public_frames(stream, Arc::clone(run_manager), user_context, frame_run, blocked_frames);
+        return Sse::new(frames).keep_alive(axum::response::sse::KeepAlive::default()).into_response();
     }
     let response_deadline = response_timeout_ms.map(|millis| tokio::time::Instant::now() + Duration::from_millis(millis));
     // The deadline covers settlement and durable writes as well as observation.
@@ -294,7 +340,7 @@ pub(crate) async fn execute_prepared_chat_completion(
             };
             let event = match received {
                 Ok(event) => event.event,
-                Err(error) => return completion_failure(req.stream, events, "server_error", "run_observation_lost", format!("Run observation lost: {error}")),
+                Err(error) => return openai_error(StatusCode::BAD_GATEWAY, "server_error", "run_observation_lost", format!("Run observation lost: {error}")),
             };
             match event {
                 NormalizedEvent::ChatDelta { text_delta, .. } => {
@@ -316,9 +362,18 @@ pub(crate) async fn execute_prepared_chat_completion(
                 }
                 NormalizedEvent::Error { code, message, .. } => {
                     let kind = if code.starts_with("budget_") { "budget_error" } else { "server_error" };
-                    return completion_failure(req.stream, events, kind, &code, message);
+                    let lease = match checked_public_run(run_manager, &user_context, &run_id).await {
+                        Ok((_, lease)) => lease,
+                        Err(error) => return refusal_response(error.refusal().unwrap_or(PublicReadRefusal::KnowledgeBlocked)),
+                    };
+                    if code == KnowledgeBlocked::CODE || code == PublicReadRefusal::ToolOutcomeUnknown.code() {
+                        drop(lease);
+                        return refusal_response(PublicReadRefusal::for_run(run_manager, &user_context, &run_id).await);
+                    }
+                    let response = openai_error(StatusCode::BAD_GATEWAY, kind, &code, message);
+                    return guard_native_json(response, lease, Arc::clone(run_manager), user_context.clone(), run_id.clone());
                 }
-                NormalizedEvent::Cancelled { .. } => return completion_failure(req.stream, events, "server_error", "run_cancelled", "Run cancelled".to_owned()),
+                NormalizedEvent::Cancelled { .. } => return openai_error(StatusCode::BAD_GATEWAY, "server_error", "run_cancelled", "Run cancelled"),
                 _ => {}
             }
         };
@@ -340,15 +395,20 @@ pub(crate) async fn execute_prepared_chat_completion(
             }]}), None));
         }
         events.push(chunk(&id, created, &req.model, serde_json::json!({}), Some(finish_reason)));
+        let lease = match checked_public_run(run_manager, &user_context, &run_id).await {
+            Ok((_, lease)) => lease,
+            Err(error) => return refusal_response(error.refusal().unwrap_or(PublicReadRefusal::KnowledgeBlocked)),
+        };
         if let Some(claim) = &claim {
             let Some(store) = store.as_deref() else {
                 return openai_error(StatusCode::SERVICE_UNAVAILABLE, "server_error", "client_tool_completion_failed", "Continuation storage unavailable");
             };
-            if let Err(error) = crate::uar::api::client_tools::complete(store, claim, response.clone(), events.clone()).await {
+            if let Err(error) = crate::uar::api::client_tools::bounded_handoff(run_manager, &lease,
+                crate::uar::api::client_tools::complete(store, claim, &run_id, response.clone(), events)).await {
                 return openai_error(StatusCode::BAD_GATEWAY, "server_error", "client_tool_completion_failed", error.to_string());
             }
         }
-        completion_response(req.stream, response, events)
+        guard_native_json(Json(response).into_response(), lease, Arc::clone(run_manager), user_context.clone(), run_id.clone())
     };
     match response_deadline {
         Some(deadline) => match tokio::time::timeout_at(deadline, projection).await {
@@ -370,25 +430,32 @@ fn chunk(id: &str, created: u64, model: &str, delta: serde_json::Value, finish_r
     })
 }
 
-fn completion_response(stream: bool, response: serde_json::Value, events: Vec<serde_json::Value>) -> axum::response::Response {
-    if !stream { return Json(response).into_response(); }
-    sse_response(events)
+fn guard_native_json(response: axum::response::Response, lease: Option<KnowledgeLease>,
+    manager: Arc<RunManager>, user: UserContext, run: String) -> axum::response::Response {
+    guard_finite_json(response, lease, async move {
+        checked_public_run(&manager, &user, &run).await.map(|(_, lease)| lease)
+            .map_err(|error| error.refusal().unwrap_or(PublicReadRefusal::KnowledgeBlocked))
+    }, refusal_value)
 }
 
-fn sse_response(events: Vec<serde_json::Value>) -> axum::response::Response {
-    let stream = async_stream::stream! {
-        for event in events {
-            yield Ok::<_, std::convert::Infallible>(json_event(event));
-        }
-        yield Ok(Event::default().data("[DONE]"));
+fn refusal_response(reason: PublicReadRefusal) -> axum::response::Response {
+    let status = match reason {
+        PublicReadRefusal::KnowledgeBlocked => StatusCode::FORBIDDEN,
+        PublicReadRefusal::ToolOutcomeUnknown => StatusCode::CONFLICT,
     };
-    Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default()).into_response()
+    (status, Json(refusal_value(reason))).into_response()
 }
 
-fn completion_failure(stream: bool, mut events: Vec<serde_json::Value>, kind: &str, code: &str, message: String) -> axum::response::Response {
-    if !stream { return openai_error(StatusCode::BAD_GATEWAY, kind, code, message); }
-    events.push(serde_json::json!({"error":{"message":message,"type":kind,"param":null,"code":code}}));
-    sse_response(events)
+fn refusal_value(reason: PublicReadRefusal) -> serde_json::Value {
+    let kind = match reason {
+        PublicReadRefusal::KnowledgeBlocked => "permission_error",
+        PublicReadRefusal::ToolOutcomeUnknown => "server_error",
+    };
+    error_value(kind, reason.code(), reason.message().to_owned())
+}
+
+fn blocked_frames(reason: PublicReadRefusal) -> Vec<Event> {
+    vec![json_event(refusal_value(reason)), Event::default().data("[DONE]")]
 }
 
 fn error_value(kind: &str, code: &str, message: String) -> serde_json::Value {

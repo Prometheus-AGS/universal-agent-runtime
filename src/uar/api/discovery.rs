@@ -875,7 +875,7 @@ async fn resolve_effective_run_policy_with(
     user: &UserContext,
     conversation_id: &str,
     agent: &AgentArtifact,
-    turn: Option<RunPolicy>,
+    mut turn: Option<RunPolicy>,
     ignore_conversation_model: bool,
 ) -> EffectiveRunPolicy {
     let owner_id = &user.user_id;
@@ -905,6 +905,10 @@ async fn resolve_effective_run_policy_with(
         universe,
         default_context_strategy: state.config.context_strategy.clone(),
     };
+    if let Some(policy) = turn.as_mut() {
+        let partition = user.session_owner_key().ok();
+        state.run_manager.normalize_knowledge_denials(partition.as_deref(), policy).await;
+    }
     resolve_effective_run_policy_core(ctx, agent, conversation, turn).await
 }
 
@@ -1466,7 +1470,7 @@ pub async fn get_session(
     match persistence.load_session(&owner_key, &session_id).await {
         Ok(Some(session)) => {
             match super::chat_turns::session_projection(&state, &user, &session).await {
-                Ok(projection) => Json(projection).into_response(),
+                Ok(response) => response,
                 Err(_) => (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(json!({"error":"session history unavailable"})),

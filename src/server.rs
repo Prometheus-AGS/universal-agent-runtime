@@ -42,8 +42,13 @@ use crate::llm::Orchestrator;
 use crate::mcp::registry::McpRegistry;
 use crate::normalized::NormalizedEvent as DriverEvent;
 use crate::session::SessionStore;
+use crate::uar::api::run_events::{
+    PublicReadRefusal, PublicRunReadError, checked_public_run, checked_retained_knowledge,
+    guard_finite_json, observer_history,
+};
 use crate::uar::api::sse::{
-    enrich_agui_spec_payload, to_agui_event, to_agui_spec_event, to_runtime_entity_event,
+    enrich_agui_spec_payload, guard_knowledge_frames, guard_public_frames, to_agui_event, to_agui_spec_event,
+    to_runtime_entity_event,
 };
 use crate::uar::settings::resilience_policy::{PolicySource, ResiliencePolicy};
 use crate::uar::telemetry::metrics as telemetry_metrics;
@@ -60,11 +65,12 @@ use crate::uar::{
     persistence::PersistenceLayer,
     prompt_cache::{PromptCacheProvider, SurrealMemPromptCacheProvider},
     rag::{
-        chunking::ChunkingStrategy, ingest::IngestService, ingestion_worker::IngestionWorkerPool,
+        authority::{KnowledgeBlocked, KnowledgeLease}, chunking::ChunkingStrategy, ingest::IngestService,
+        ingestion_worker::IngestionWorkerPool,
     },
     runtime::{
         actor::system::ActorCollaboration,
-        manager::RunManager,
+        manager::{RunManager, StreamEvent},
         matching::vector::VectorMatcher,
         native_skill::NativeSkillRegistry,
         skills::{
@@ -489,6 +495,13 @@ async fn run_server_with_listener(
 
     let config = config_manager.current();
     config.security.validate_identity_policy().map_err(anyhow::Error::msg)?;
+    let routing_policy = if launch_token.is_none() && host_routes.is_none() {
+        crate::llm::task_classifier::HostRoutingPolicy::from_environment()
+            .await?
+            .map(Arc::new)
+    } else {
+        None
+    };
     startup_checkpoint!("configuration validation");
     let mut llm_config = config.llm.clone();
     normalize_legacy_openai_base_url(&mut llm_config);
@@ -519,6 +532,38 @@ async fn run_server_with_listener(
     startup_checkpoint!("primary listener acquisition");
     info!(name: "startup.step", step = 2, stage = "primary_listener_bound", "UAR startup progress");
     let primary_addr = listener.local_addr()?;
+    let agent_graph = match config.server.orchestrator_a2a_peer.as_deref() {
+        None => uar::defaults::orchestrator_graph(),
+        Some(endpoint) => {
+            anyhow::ensure!(
+                launch_token.is_none()
+                    && host_routes.is_none()
+                    && primary_addr.ip().is_loopback()
+                    && config.server.host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+                    && !config.server.mcp_shared_transports_enabled,
+                "server.orchestrator_a2a_peer requires an isolated loopback standalone host with shared MCP transports disabled"
+            );
+            let peer = config.a2a.trusted_peers.iter().find(|peer| peer.endpoint == endpoint)
+                .ok_or_else(|| anyhow::anyhow!("server.orchestrator_a2a_peer must match a configured trusted A2A endpoint"))?;
+            let url = url::Url::parse(endpoint)
+                .map_err(|_| anyhow::anyhow!("server.orchestrator_a2a_peer must be an absolute loopback HTTP(S) endpoint"))?;
+            let peer_is_loopback = match url.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                _ => false,
+            };
+            anyhow::ensure!(
+                peer_is_loopback && matches!(url.scheme(), "http" | "https"),
+                "server.orchestrator_a2a_peer must be an absolute loopback HTTP(S) endpoint"
+            );
+            uar::runtime::graph::AgentGraph::builder(peer.agent_id.as_str())
+                .add_node(uar::runtime::graph::AgentNode::for_configured_peer(
+                    peer.agent_id.clone(),
+                    peer.endpoint.clone(),
+                ))
+                .build()
+        }
+    };
     let mut ingress_proofs =
         vec![governance_mutation.register_bound_ingress("primary-http", primary_addr)?];
     // A token-authenticated sidecar exposes exactly this one listener, with
@@ -562,8 +607,12 @@ async fn run_server_with_listener(
                 tokio::net::TcpListener::bind(grpc_addr).await?
             }
         };
-        ingress_proofs
-            .push(governance_mutation.register_bound_ingress("a2a-grpc", listener.local_addr()?)?);
+        let bound_grpc = listener.local_addr()?;
+        anyhow::ensure!(
+            config.server.orchestrator_a2a_peer.is_none() || bound_grpc.ip().is_loopback(),
+            "server.orchestrator_a2a_peer requires loopback A2A gRPC ingress"
+        );
+        ingress_proofs.push(governance_mutation.register_bound_ingress("a2a-grpc", bound_grpc)?);
         Some(listener)
     };
     startup_checkpoint!("A2A gRPC listener acquisition");
@@ -741,6 +790,8 @@ async fn run_server_with_listener(
     // Initialize persistence based on config.
     // All three branches produce trait-object arcs so the types unify across arms.
     let mut persistence_reconnect_transport: Option<Arc<lifecycle_reconnect::ReconnectTransport>>;
+    #[cfg(feature = "postgres-backend")]
+    let mut live_config_pool = None;
     let (
         persistence_layer,
         compiler_storage,
@@ -917,6 +968,7 @@ async fn run_server_with_listener(
             persistence_reconnect_transport = None;
             let provider = PostgresProvider::new(&config.persistence.database_url).await?;
             let pool = provider.get_pool().clone();
+            live_config_pool = Some(pool.clone());
             let owned_pool = pool.clone();
             let store_scope = shutdown_coordinator.supervisor.register_with_finalizer(
                 "persistence", "uar-host", async move { owned_pool.close().await; Ok(()) },
@@ -1221,7 +1273,9 @@ async fn run_server_with_listener(
                         }
                     }
                 }
-                Err(error) => finalize_failed_governance_bootstrap(&governance_mutation, &error)?,
+                Err(error) => {
+                    finalize_failed_governance_bootstrap(&governance_mutation, &error)?;
+                }
             }
             Some(mgr)
         } else {
@@ -1918,6 +1972,17 @@ async fn run_server_with_listener(
     startup_checkpoint!("run history registration");
     let manager_scope = shutdown_coordinator.supervisor.register("run-manager", "uar-host").await?;
     startup_checkpoint!("run manager registration");
+    let prompt_cache_provider: Arc<dyn PromptCacheProvider> =
+        match SurrealMemPromptCacheProvider::new().await {
+            Ok(provider) => Arc::new(provider),
+            Err(e) => {
+                return Err(anyhow::anyhow!(
+                    "failed to initialize prompt cache provider: {e}"
+                ));
+            }
+        };
+    startup_checkpoint!("prompt cache provider initialization");
+
     let run_manager = Arc::new({
         let mut rm = RunManager::new(
             llm_config.clone(),
@@ -1929,7 +1994,8 @@ async fn run_server_with_listener(
         )
         .await
         .attach_lifecycle(manager_scope.clone())
-        .with_agent_graph(uar::defaults::orchestrator_graph())
+        .with_prompt_cache_provider(Arc::clone(&prompt_cache_provider))
+        .with_agent_graph(agent_graph)
         .with_skill_service(Arc::clone(&skill_service))
         .with_local_skill_matcher(local_skill_matcher.clone())
         .with_skill_required_roles(config.security.skill_required_roles.clone())
@@ -1952,6 +2018,12 @@ async fn run_server_with_listener(
         .with_admission_timeout(std::time::Duration::from_millis(config.resilience.admission_timeout_ms))
         .with_global_cost_budget(config.llm.budget.as_ref())
         .await;
+        if let Some(endpoint) = config.server.orchestrator_a2a_peer.as_deref() {
+            rm = rm.with_direct_a2a_graph_peer(endpoint)?;
+        }
+        if let Some(policy) = routing_policy {
+            rm = rm.with_routing_policy(policy);
+        }
         if let Some(ref manager) = settings_manager {
             rm = rm.with_settings_manager(Arc::clone(manager));
         }
@@ -1964,6 +2036,19 @@ async fn run_server_with_listener(
         rm
     });
     startup_checkpoint!("run manager construction");
+    #[cfg(feature = "postgres-backend")]
+    if !sidecar_mode
+        && primary_addr.ip().is_loopback()
+        && !config.security.is_remote()
+        && let (Some(pool), Some(settings)) = (live_config_pool, settings_manager.as_ref())
+    {
+        config_manager.attach_live_default(uar::settings::config_default::LiveConfigDefault {
+            pool,
+            registry: Arc::clone(&provider_registry),
+            settings: Arc::clone(settings),
+            run_manager: Arc::clone(&run_manager),
+        })?;
+    }
 
     let history_owner = Arc::clone(&run_manager);
     history_scope.set_finalizer(async move { history_owner.shutdown_run_history().await })?;
@@ -2163,17 +2248,6 @@ async fn run_server_with_listener(
     info!("A2A state initialized");
     let federated_agent_registry: Arc<dyn uar::api::a2a::AgentRegistry> = agent_registry
         .unwrap_or_else(|| Arc::new(crate::uar::api::a2a::registry::InMemoryAgentRegistry::new()));
-
-    let prompt_cache_provider: Arc<dyn PromptCacheProvider> =
-        match SurrealMemPromptCacheProvider::new().await {
-            Ok(provider) => Arc::new(provider),
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "failed to initialize prompt cache provider: {e}"
-                ));
-            }
-        };
-    startup_checkpoint!("prompt cache provider initialization");
 
     let user_settings_store = Arc::new(
         crate::uar::runtime::user_settings_store::UserSettingsStore::new(Arc::clone(
@@ -2808,6 +2882,7 @@ async fn run_server_with_listener(
         .nest("/api/memory", uar::api::memory::controls_router())
         // Persistence info + SSE sync stream
         .route("/api/config/persistence", get(persistence_info_handler))
+        .route("/api/config/reload-status", get(uar_config_reload_status_handler))
         .route("/api/uar/sync/stream", get(sync_stream_handler))
         .route("/api/{*path}", any(api_route_not_found))
         .route("/v1/chat/completions", post(api_chat_completion))
@@ -3740,13 +3815,17 @@ async fn uar_config_reload_handler(
         return Err(StatusCode::FORBIDDEN);
     }
 
-    match state.config_manager.reload().await {
+    match state.config_manager.reload_from_host().await {
         Ok(()) => Ok(Json(crate::config::AppConfig::json_schema())),
         Err(e) => {
-            tracing::error!(name: "config.reload.endpoint_failed", error = %e, "Config reload endpoint failed");
+            tracing::error!(name: "config.reload.endpoint_failed", reason = ?e.warning(), "Config reload endpoint failed");
             Err(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
+}
+
+async fn uar_config_reload_status_handler(State(state): State<AppState>) -> Json<Value> {
+    Json(serde_json::json!({ "warning": state.config_manager.reload_warning() }))
 }
 
 /// Durable persistence capabilities of the active store and where memory lives,
@@ -4776,8 +4855,12 @@ async fn owner_sessions_snapshot(
     let Some(store) = state.persistence.as_ref() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    match store.list_sessions(&owner).await {
-        Ok(sessions) => Json(sessions).into_response(),
+    let snapshot = async {
+        let sessions = store.list_sessions(&owner).await?;
+        uar::api::chat_turns::public_sessions_snapshot(&state, &user, &sessions).await
+    };
+    match snapshot.await {
+        Ok(response) => response,
         Err(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"error": "owner_session_snapshot_unavailable"})),
@@ -5414,6 +5497,63 @@ enum BoundAnthropicProjection {
     Complete(Value),
 }
 
+fn refusal_kind(reason: PublicReadRefusal) -> &'static str {
+    match reason {
+        PublicReadRefusal::KnowledgeBlocked => "permission_error",
+        PublicReadRefusal::ToolOutcomeUnknown => "api_error",
+    }
+}
+
+fn anthropic_refusal(reason: PublicReadRefusal) -> Value {
+    json!({"type":"error","error":{
+        "type":refusal_kind(reason), "code":reason.code(), "message":reason.message()
+    }})
+}
+
+fn refusal_response(reason: PublicReadRefusal, format: fn(PublicReadRefusal) -> Value) -> Response {
+    let status = match reason {
+        PublicReadRefusal::KnowledgeBlocked => StatusCode::FORBIDDEN,
+        PublicReadRefusal::ToolOutcomeUnknown => StatusCode::CONFLICT,
+    };
+    (status, Json(format(reason))).into_response()
+}
+
+fn chat_read_failure(error: PublicRunReadError, format: fn(PublicReadRefusal) -> Value) -> Response {
+    match error.refusal() {
+        Some(reason) => refusal_response(reason, format),
+        None => error.into_response(),
+    }
+}
+
+fn guard_chat_json(
+    response: Response,
+    manager: Arc<RunManager>,
+    user: UserContext,
+    source: uar::domain::runs::Run,
+    lease: Option<KnowledgeLease>,
+    fallback: Option<(crate::session::Session, String)>,
+    format: fn(PublicReadRefusal) -> Value,
+) -> Response {
+    guard_finite_json(response, lease, async move {
+        let mut fresh = match checked_public_run(&manager, &user, &source.run_id).await {
+            Ok((_, fresh)) => fresh,
+            Err(error) => return Err(error.refusal().unwrap_or(PublicReadRefusal::KnowledgeBlocked)),
+        };
+        // The staged bytes depend on the original producer even if its retained
+        // representation has moved on since the handler serialized the reply.
+        if manager.authorize_knowledge_batch_item(&user, &source, false, &mut fresh).await.is_err() {
+            return Err(PublicReadRefusal::for_run(&manager, &user, &source.run_id).await);
+        }
+        if let Some((session, message_id)) = fallback {
+            let blocked = manager.blocked_session_knowledge_under_lease(&user, &session, &mut fresh).await;
+            if blocked.contains(&message_id) {
+                return Err(PublicReadRefusal::for_run(&manager, &user, &source.run_id).await);
+            }
+        }
+        Ok(fresh)
+    }, format)
+}
+
 async fn api_bound_anthropic_messages(
     state: AppState,
     user: Option<UserContext>,
@@ -5499,8 +5639,7 @@ async fn api_bound_anthropic_messages(
     let (input, claim) = match crate::uar::api::client_tools::prepare(
         state.run_manager.as_ref(),
         store.as_ref(),
-        &owner,
-        user.tenant_id.as_ref().map(|tenant| tenant.as_str()),
+        &user,
         &artifact.id,
         &input,
     )
@@ -5510,20 +5649,33 @@ async fn api_bound_anthropic_messages(
         Ok(crate::uar::api::client_tools::ClientToolPreparation::Continue { input, claim }) => {
             (input, Some(claim))
         }
-        Ok(crate::uar::api::client_tools::ClientToolPreparation::Replay { response, events }) => {
+        Ok(crate::uar::api::client_tools::ClientToolPreparation::Replay {
+            response, events, knowledge_runs,
+        }) => {
             if !req.stream {
-                return Json(response).into_response();
+                let manager = Arc::clone(&state.run_manager);
+                let lease = match checked_retained_knowledge(&manager, &user, &knowledge_runs).await {
+                    Ok(lease) => lease,
+                    Err(reason) => return refusal_response(reason, anthropic_refusal),
+                };
+                return guard_finite_json(Json(response).into_response(), lease, async move {
+                    checked_retained_knowledge(&manager, &user, &knowledge_runs).await
+                }, anthropic_refusal);
             }
             let replay = futures::stream::iter(events.into_iter().map(|event| {
-                let name = event
-                    .get("event")
-                    .and_then(Value::as_str)
-                    .unwrap_or("error")
-                    .to_owned();
+                let name = event.get("event").and_then(Value::as_str).unwrap_or("error");
                 let payload = event.get("data").cloned().unwrap_or(Value::Null);
-                Ok::<Event, std::convert::Infallible>(anthropic_sse_event(&name, payload))
+                Ok(anthropic_sse_event(name, payload))
             }));
+            let replay = guard_knowledge_frames(
+                replay, Arc::clone(&state.run_manager), user, knowledge_runs,
+                |reason| vec![anthropic_sse_event("error", anthropic_refusal(reason))],
+            );
             return Sse::new(replay).into_response();
+        }
+        Err(error) if error.is::<KnowledgeBlocked>() => {
+            let reason = error.downcast_ref::<PublicReadRefusal>().copied().unwrap_or(PublicReadRefusal::KnowledgeBlocked);
+            return refusal_response(reason, anthropic_refusal);
         }
         Err(error) => return anthropic_error_response(StatusCode::BAD_REQUEST, &error.to_string()),
     };
@@ -5553,6 +5705,10 @@ async fn api_bound_anthropic_messages(
     let (run_id, startup, mut receiver) =
         match state.run_manager.execute_request_observed(request).await {
             Ok(observed) => observed,
+            Err(error) if error.is::<uar::runtime::tool_admission::DispatchOutcomeUnknown>() => {
+                return refusal_response(PublicReadRefusal::ToolOutcomeUnknown, anthropic_refusal);
+            }
+            Err(error) if error.is::<KnowledgeBlocked>() => return refusal_response(PublicReadRefusal::KnowledgeBlocked, anthropic_refusal),
             Err(error) => {
                 return anthropic_error_response(StatusCode::BAD_GATEWAY, &error.to_string());
             }
@@ -5562,6 +5718,9 @@ async fn api_bound_anthropic_messages(
     } else {
         req.model
     };
+    let release_manager = Arc::clone(&state.run_manager);
+    let release_user = user.clone();
+    let release_run = run_id.clone();
     let projection = async_stream::stream! {
         use crate::uar::domain::events::NormalizedEvent as RunEvent;
         let message_id = format!("msg_{}", Uuid::new_v4().simple());
@@ -5617,6 +5776,10 @@ async fn api_bound_anthropic_messages(
                         tool_blocks.push(block);
                         next_index += 1;
                     }
+                }
+                RunEvent::Error { code, .. } if code == KnowledgeBlocked::CODE || code == PublicReadRefusal::ToolOutcomeUnknown.code() => {
+                    yield Err(KnowledgeBlocked.into());
+                    break;
                 }
                 RunEvent::Error { code, message, .. } => failed = Some(format!("{code}: {message}")),
                 RunEvent::Cancelled { .. } => { failed = Some("Run cancelled".to_owned()); terminal = true; }
@@ -5679,7 +5842,15 @@ async fn api_bound_anthropic_messages(
             recorded.push(json!({"event":"message_delta","data":delta}));
             recorded.push(json!({"event":"message_stop","data":end}));
             if let Some(claim) = &claim {
-                if let Err(error) = crate::uar::api::client_tools::complete(store.as_ref(), claim, response.clone(), recorded).await {
+                let commit = async {
+                    let (_run, lease) = checked_public_run(&state.run_manager, &user, &run_id)
+                        .await.map_err(|_| KnowledgeBlocked)?;
+                    let write = crate::uar::api::client_tools::complete(
+                        store.as_ref(), claim, &run_id, response.clone(), recorded,
+                    );
+                    crate::uar::api::client_tools::bounded_handoff(&state.run_manager, &lease, write).await
+                };
+                if let Err(error) = commit.await {
                     yield Err(error);
                     break;
                 }
@@ -5691,30 +5862,49 @@ async fn api_bound_anthropic_messages(
         }
     };
     if req.stream {
+        let error_manager = Arc::clone(&release_manager);
+        let error_user = release_user.clone();
+        let error_run = release_run.clone();
         let stream = async_stream::stream! {
             futures::pin_mut!(projection);
             while let Some(item) = projection.next().await {
                 match item {
-                    Ok(BoundAnthropicProjection::Wire(name, payload)) => yield Ok::<Event, std::convert::Infallible>(anthropic_sse_event(name, payload)),
+                    Ok(BoundAnthropicProjection::Wire(name, payload)) => yield Ok::<_, std::convert::Infallible>(anthropic_sse_event(name, payload)),
                     Ok(BoundAnthropicProjection::Complete(_)) => {}
                     Err(error) => {
-                        yield Ok(anthropic_sse_event("error", json!({"type":"error","error":{"type":"api_error","message":error.to_string()}})));
+                        let payload = if error.is::<KnowledgeBlocked>() { anthropic_refusal(PublicReadRefusal::for_run(&error_manager, &error_user, &error_run).await) }
+                            else { json!({"type":"error","error":{"type":"api_error","message":error.to_string()}}) };
+                        yield Ok(anthropic_sse_event("error", payload));
                         break;
                     }
                 }
             }
         };
+        let stream = guard_public_frames(stream, release_manager, release_user, release_run, |reason| {
+            vec![anthropic_sse_event("error", anthropic_refusal(reason))]
+        });
         Sse::new(stream).into_response()
     } else {
         futures::pin_mut!(projection);
         while let Some(item) = projection.next().await {
+            if matches!(&item, Ok(BoundAnthropicProjection::Wire(..))) {
+                continue;
+            }
+            let (source, lease) = match checked_public_run(&release_manager, &release_user, &release_run).await {
+                Ok(allowed) => allowed,
+                Err(error) => return chat_read_failure(error, anthropic_refusal),
+            };
             match item {
                 Ok(BoundAnthropicProjection::Complete(response)) => {
-                    return Json(response).into_response();
+                    return guard_chat_json(Json(response).into_response(), release_manager, release_user, source, lease, None, anthropic_refusal);
                 }
                 Ok(_) => {}
+                Err(error) if error.is::<KnowledgeBlocked>() => {
+                    return refusal_response(PublicReadRefusal::for_run(&release_manager, &release_user, &release_run).await, anthropic_refusal);
+                }
                 Err(error) => {
-                    return anthropic_error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+                    let response = anthropic_error_response(StatusCode::BAD_GATEWAY, &error.to_string());
+                    return guard_chat_json(response, release_manager, release_user, source, lease, None, anthropic_refusal);
                 }
             }
         }
@@ -6763,6 +6953,86 @@ fn openai_error_response(status: StatusCode, message: &str, code: Option<&str>) 
         .into_response()
 }
 
+fn openai_refusal(reason: PublicReadRefusal) -> Value {
+    json!({"error":{"message":reason.message(), "type":refusal_kind(reason), "code":reason.code()}})
+}
+
+fn chat_refusal_frames(run_id: &str, mode: &StreamMode, reason: PublicReadRefusal) -> Vec<Event> {
+    let error = uar::domain::events::NormalizedEvent::Error {
+        run_id: run_id.to_owned(),
+        code: reason.code().to_owned(),
+        message: reason.message().to_owned(),
+    };
+    chat_error_frames(mode, &error, openai_refusal(reason))
+}
+
+fn chat_error_frames(mode: &StreamMode, error: &uar::domain::events::NormalizedEvent, openai: Value) -> Vec<Event> {
+    let mut frames = Vec::new();
+    for (name, payload) in [
+        mode.emits_agui_chunks().then(|| to_agui_event(error)).flatten(),
+        mode.emits_agui_spec_chunks().then(|| to_agui_spec_event(error)).flatten(),
+        to_runtime_entity_event(error),
+    ].into_iter().flatten() {
+        frames.push(Event::default().event(name).data(payload.to_string()));
+    }
+    if mode.emits_openai_chunks() {
+        frames.push(Event::default().data(openai.to_string()));
+        frames.push(Event::default().data("[DONE]"));
+    }
+    frames
+}
+
+/// Resume the exact native sequence after subscriber lag. A synthetic terminal
+/// carries no resumable cursor when the missing interval cannot be reconstructed.
+fn live_chat_events(
+    mut rx: tokio::sync::broadcast::Receiver<StreamEvent>,
+    manager: Arc<RunManager>,
+    user: UserContext,
+    run_id: String,
+    mut last_id: u64,
+) -> impl futures::Stream<Item = StreamEvent> {
+    use tokio::sync::broadcast::error::RecvError;
+    async_stream::stream! {
+        let mut recovered = Vec::new().into_iter();
+        loop {
+            let event = if let Some(event) = recovered.next() {
+                event
+            } else {
+                match rx.recv().await {
+                    Ok(event) => event,
+                    Err(RecvError::Closed) => break,
+                    Err(RecvError::Lagged(_)) => {
+                        match observer_history(&manager, &user, &run_id).await {
+                            Ok((events, _, true)) => {
+                                recovered = events.into_iter();
+                                continue;
+                            }
+                            Err(error) => {
+                                if let Some(reason) = error.refusal() {
+                                    yield StreamEvent { id: last_id, event: uar::domain::events::NormalizedEvent::Error {
+                                        run_id: run_id.clone(), code: reason.code().into(), message: reason.message().into(),
+                                    }};
+                                } else {
+                                    yield uar::api::routes::unrecoverable_stream_gap(&run_id, last_id);
+                                }
+                            }
+                            Ok(_) => yield uar::api::routes::unrecoverable_stream_gap(&run_id, last_id),
+                        }
+                        break;
+                    }
+                }
+            };
+            if event.id <= last_id { continue; }
+            if last_id.checked_add(1) != Some(event.id) {
+                yield uar::api::routes::unrecoverable_stream_gap(&run_id, last_id);
+                break;
+            }
+            last_id = event.id;
+            yield event;
+        }
+    }
+}
+
 /// Parse only typed current-turn parts. Strings, including JSON-looking strings,
 /// remain text; unknown keys/forms are not silently erased by deserialization.
 fn parse_current_chat_content(value: &Value) -> Result<crate::llm::MessageContent, Response> {
@@ -7421,7 +7691,7 @@ pub(crate) async fn api_chat_completion(
                     Some("run_not_found"),
                 );
             };
-            let Some(session_id) = run.conversation_id else {
+            let Some(session_id) = &run.conversation_id else {
                 return openai_error_response(
                     StatusCode::CONFLICT,
                     "Run has no chat session",
@@ -7432,7 +7702,7 @@ pub(crate) async fn api_chat_completion(
                 Ok(session) => session,
                 Err(response) => return response,
             };
-            if requested_session.is_some_and(|requested| requested != session_id) {
+            if requested_session.as_ref().is_some_and(|requested| requested != session_id) {
                 return openai_error_response(
                     StatusCode::BAD_REQUEST,
                     "Replay session does not match the original run",
@@ -7456,9 +7726,12 @@ pub(crate) async fn api_chat_completion(
                     Some("chat_replay_unavailable"),
                 );
             };
+            if state.run_manager.authorize_run_knowledge(&user_ctx, &run).await.is_err() {
+                return refusal_response(PublicReadRefusal::for_run(&state.run_manager, &user_ctx, &run_id).await, openai_refusal);
+            }
             (
                 run_id.clone(),
-                session_id,
+                session_id.clone(),
                 format!("{provider}/{model}"),
                 run.agent_id,
                 String::new(),
@@ -8135,7 +8408,7 @@ pub(crate) async fn api_chat_completion(
             )
         };
 
-    let Some(mut rx) = state.run_manager.subscribe(&run_id).await else {
+    let Some(rx) = state.run_manager.subscribe(&run_id).await else {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({
@@ -8168,6 +8441,17 @@ pub(crate) async fn api_chat_completion(
             })
             == Some(true);
     let stream_user_ctx = user_ctx.clone();
+    let history = match observer_history(&state.run_manager, &user_ctx, &run_id).await {
+        Ok((events, _, true)) => events,
+        Ok((_, _, false)) => return openai_error_response(
+            StatusCode::CONFLICT, "Chat run history is incomplete", Some("STREAM_GAP"),
+        ),
+        Err(error) => return chat_read_failure(error, openai_refusal),
+    };
+    let replay_max_id = history.last().map_or(0, |event| event.id);
+    let live = live_chat_events(
+        rx, Arc::clone(&state.run_manager), user_ctx.clone(), run_id.clone(), replay_max_id,
+    );
 
     if req.stream {
         let emit_openai_chunks = req.stream_mode.emits_openai_chunks();
@@ -8181,13 +8465,11 @@ pub(crate) async fn api_chat_completion(
         let response_run_id = run_id.clone();
         let stream_model_name = model_name.clone();
         let stream_completion_id = completion_id.clone();
-        let history = state
-            .run_manager
-            .history_since(&run_id, None)
-            .await
-            .unwrap_or_default();
-        let replay_max_id = history.last().map_or(0, |event| event.id);
         if let Some(cursor) = cursor {
+            let (_run, _lease) = match checked_public_run(&state.run_manager, &user_ctx, &run_id).await {
+                Ok(admission) => admission,
+                Err(error) => return chat_read_failure(error, openai_refusal),
+            };
             // Frame ordinals depend on prior text/reasoning/tool lifecycle
             // state. A retained cursor alone is insufficient after prefix
             // eviction; do not reconstruct a different projection silently.
@@ -8230,6 +8512,9 @@ pub(crate) async fn api_chat_completion(
             Arc::clone(&state.run_manager),
             run_id.clone(),
         );
+        let release_manager = Arc::clone(&state.run_manager);
+        let release_user = user_ctx.clone();
+        let release_mode = req.stream_mode.clone();
 
         let stream = async_stream::stream! {
             let _disconnect_guard = disconnect_guard;
@@ -8308,6 +8593,24 @@ pub(crate) async fn api_chat_completion(
                     let mut frame_ordinal = 0_usize..;
                     let event_id = stream_event.id.to_string();
                     let normalized_event = stream_event.event;
+                    if matches!(&normalized_event, uar::domain::events::NormalizedEvent::Error { code, .. }
+                        if code == KnowledgeBlocked::CODE || code == PublicReadRefusal::ToolOutcomeUnknown.code())
+                    {
+                        let reason = PublicReadRefusal::for_run(&state.run_manager, &stream_user_ctx, &run_id).await;
+                        for frame in chat_refusal_frames(&run_id, &req.stream_mode, reason) {
+                            yield Ok::<Event, std::convert::Infallible>(frame);
+                        }
+                        return;
+                    }
+                    if let uar::domain::events::NormalizedEvent::Error { code, message, .. } = &normalized_event
+                        && code == "STREAM_GAP"
+                    {
+                        let openai = json!({"error":{"type":"server_error","code":code,"message":message}});
+                        for frame in chat_error_frames(&req.stream_mode, &normalized_event, openai) {
+                            yield Ok::<Event, std::convert::Infallible>(frame);
+                        }
+                        return;
+                    }
 
                     if emit_agui_chunks
                         && let Some((event_name, payload)) = to_agui_event(&normalized_event)
@@ -8713,8 +9016,13 @@ pub(crate) async fn api_chat_completion(
                         }
                         done @ (uar::domain::events::NormalizedEvent::RunDone { .. }
                         | uar::domain::events::NormalizedEvent::RunDoneWithUsage { .. }) => {
+                            // Capture and response correction have no source-lineage storage.
+                            // Only independent text may leave the run for these background consumers.
+                            let independent_text = !resuming && !assistant_text_for_capture.is_empty()
+                                && state.run_manager.get_run_for_context(&stream_user_ctx, &run_id)
+                                    .await.is_some_and(|run| !RunManager::run_uses_knowledge(&run));
                             // --- Memory: lifecycle-owned post-stream capture ---
-                            if req_memory_enabled {
+                            if independent_text && req_memory_enabled {
                                 if let Some(ref svc) = stream_memory_service {
                                     if !assistant_text_for_capture.is_empty() {
                                         let msgs = vec![
@@ -8770,7 +9078,7 @@ pub(crate) async fn api_chat_completion(
                             // --- Response quality: sycophancy detection (fire-and-forget,
                             // post-stream; sync rule-based, no LLM call, no added latency) ---
                             #[cfg(feature = "response-quality")]
-                            if !resuming && !assistant_text_for_capture.is_empty() {
+                            if independent_text {
                                 let sycophancy_cfg = state.config.sycophancy.clone();
                                 let mgr = Arc::clone(&state.run_manager);
                                 let rid = run_id.clone();
@@ -8929,10 +9237,8 @@ pub(crate) async fn api_chat_completion(
             }
 
             if !stop_stream {
-                while let Ok(event) = rx.recv().await {
-                    if event.id <= replay_max_id {
-                        continue;
-                    }
+                futures::pin_mut!(live);
+                while let Some(event) = live.next().await {
                     if process_stream_event!(event) {
                         break;
                     }
@@ -8940,6 +9246,11 @@ pub(crate) async fn api_chat_completion(
             }
         };
 
+        let blocked_run_id = response_run_id.clone();
+        let stream = guard_public_frames(
+            stream, release_manager, release_user, response_run_id.clone(),
+            move |reason| chat_refusal_frames(&blocked_run_id, &release_mode, reason),
+        );
         let mut response = Sse::new(stream)
             .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
             .into_response();
@@ -8963,88 +9274,51 @@ pub(crate) async fn api_chat_completion(
 
     let mut assistant_text = String::new();
     let mut usage: Option<serde_json::Value> = None;
-    let mut replay_result: Option<Result<(), String>> = None;
-    if let Some(replay) = state.run_manager.history_since(&run_id, None).await {
-        for event in replay {
-            match event.event {
-                uar::domain::events::NormalizedEvent::ChatDelta { text_delta, .. } => {
-                    assistant_text.push_str(&text_delta);
-                }
-                done @ (uar::domain::events::NormalizedEvent::RunDone { .. }
-                | uar::domain::events::NormalizedEvent::RunDoneWithUsage { .. }) => {
-                    usage = uar::api::openai::usage::from_run_done(&done);
-                    replay_result = Some(Ok(()));
-                    break;
-                }
-                uar::domain::events::NormalizedEvent::Cancelled {
-                    usage: cancel_usage,
-                    ..
-                } => {
-                    // Capture usage from cancelled runs too (#329).
-                    if let Some(u) = cancel_usage {
-                        usage = uar::api::openai::usage::from_usage(&u);
+    let events = futures::stream::iter(history).chain(live);
+    let wait_result = timeout(
+        Duration::from_millis(response_timeout_ms.expect("non-streaming requests start a new run")),
+        async {
+            futures::pin_mut!(events);
+            while let Some(event) = events.next().await {
+                match event.event {
+                    uar::domain::events::NormalizedEvent::ChatDelta { text_delta, .. } => {
+                        assistant_text.push_str(&text_delta);
                     }
-                    replay_result = Some(Ok(()));
-                    break;
+                    done @ (uar::domain::events::NormalizedEvent::RunDone { .. }
+                    | uar::domain::events::NormalizedEvent::RunDoneWithUsage { .. }) => {
+                        usage = uar::api::openai::usage::from_run_done(&done);
+                        return Ok(());
+                    }
+                    uar::domain::events::NormalizedEvent::Cancelled { usage: cancel_usage, .. } => {
+                        if let Some(u) = cancel_usage {
+                            usage = uar::api::openai::usage::from_usage(&u);
+                        }
+                        return Ok(());
+                    }
+                    uar::domain::events::NormalizedEvent::Error { code, message, .. } => {
+                        return Err((code, message));
+                    }
+                    _ => {}
                 }
-                uar::domain::events::NormalizedEvent::Error { message, .. } => {
-                    replay_result = Some(Err(message));
-                    break;
-                }
-                _ => {}
             }
-        }
-    }
+            Err(("stream_closed".to_owned(), "Stream closed".to_owned()))
+        },
+    ).await;
 
-    let wait_result = if let Some(result) = replay_result {
-        Ok(result)
-    } else {
-        timeout(
-            Duration::from_millis(
-                response_timeout_ms.expect("non-streaming requests start a new run"),
-            ),
-            async {
-                loop {
-                    match rx.recv().await {
-                        Ok(event) => match event.event {
-                            uar::domain::events::NormalizedEvent::ChatDelta {
-                                text_delta, ..
-                            } => {
-                                assistant_text.push_str(&text_delta);
-                            }
-                            done @ (uar::domain::events::NormalizedEvent::RunDone { .. }
-                            | uar::domain::events::NormalizedEvent::RunDoneWithUsage {
-                                ..
-                            }) => {
-                                usage = uar::api::openai::usage::from_run_done(&done);
-                                break Ok::<(), String>(());
-                            }
-                            uar::domain::events::NormalizedEvent::Cancelled {
-                                usage: cancel_usage,
-                                ..
-                            } => {
-                                if let Some(u) = cancel_usage {
-                                    usage = uar::api::openai::usage::from_usage(&u);
-                                }
-                                break Ok::<(), String>(());
-                            }
-                            uar::domain::events::NormalizedEvent::Error { message, .. } => {
-                                break Err(message);
-                            }
-                            _ => {}
-                        },
-                        Err(e) => break Err(format!("Stream closed: {e}")),
-                    }
-                }
-            },
-        )
-        .await
+    let (release_source, mut release_lease) = match checked_public_run(&state.run_manager, &user_ctx, &run_id).await {
+        Ok(allowed) => allowed,
+        Err(error) => return chat_read_failure(error, openai_refusal),
     };
-
     match wait_result {
         Ok(Ok(())) => {}
-        Ok(Err(msg)) => {
-            return (
+        Ok(Err((code, _))) if code == KnowledgeBlocked::CODE || code == PublicReadRefusal::ToolOutcomeUnknown.code() => {
+            return refusal_response(PublicReadRefusal::for_run(&state.run_manager, &user_ctx, &run_id).await, openai_refusal);
+        }
+        Ok(Err((code, message))) if code == "STREAM_GAP" => {
+            return openai_error_response(StatusCode::CONFLICT, &message, Some(&code));
+        }
+        Ok(Err((_, msg))) => {
+            let response = (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(json!({
                     "error": {
@@ -9054,6 +9328,7 @@ pub(crate) async fn api_chat_completion(
                 })),
             )
                 .into_response();
+            return guard_chat_json(response, Arc::clone(&state.run_manager), user_ctx, release_source, release_lease, None, openai_refusal);
         }
         Err(_) => {
             return (
@@ -9069,17 +9344,25 @@ pub(crate) async fn api_chat_completion(
         }
     }
 
+    let mut fallback = None;
     if assistant_text.trim().is_empty()
         && let Ok(owner_key) = user_ctx.session_owner_key()
         && let Some(session) = state.sessions.get_for_user(&session_id, &owner_key)
     {
-        let messages = session.messages();
-        if let Some(last_assistant) = messages
-            .iter()
+        let session = session.detached_copy();
+        if let Some(last_assistant) = session.history()
+            .into_iter()
             .rev()
             .find(|m| matches!(m.role, crate::llm::MessageRole::Assistant))
         {
+            let blocked = state.run_manager
+                .blocked_session_knowledge_under_lease(&user_ctx, &session, &mut release_lease)
+                .await;
+            if blocked.contains(&last_assistant.message_id) {
+                return refusal_response(PublicReadRefusal::for_run(&state.run_manager, &user_ctx, &run_id).await, openai_refusal);
+            }
             assistant_text = last_assistant.content.to_string();
+            fallback = Some((session, last_assistant.message_id));
         }
     }
 
@@ -9110,7 +9393,9 @@ pub(crate) async fn api_chat_completion(
     )) {
         response.headers_mut().append(header::SET_COOKIE, cookie);
     }
-    response
+    guard_chat_json(
+        response, Arc::clone(&state.run_manager), user_ctx, release_source, release_lease, fallback, openai_refusal,
+    )
 }
 
 #[cfg(test)]

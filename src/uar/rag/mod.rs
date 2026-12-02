@@ -1,3 +1,4 @@
+pub(crate) mod authority;
 pub mod chunking;
 pub mod citation_stream;
 pub mod decomposition;

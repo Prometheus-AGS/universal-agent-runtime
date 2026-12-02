@@ -452,6 +452,15 @@ impl McpBindingCache {
             .subscribe())
     }
 
+    /// Check a pinned generation without reading its catalog or connecting.
+    pub(crate) fn is_current(&self, ticket: &McpBindingTicket) -> bool {
+        let state = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        check_ticket(&state, ticket).is_ok()
+    }
+
     /// Read complete discovery for exactly this owner and generation.
     ///
     /// # Errors

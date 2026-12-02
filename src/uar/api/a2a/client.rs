@@ -72,6 +72,16 @@ impl A2AClient {
         self
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn require_direct_transport(&mut self) -> Result<()> {
+        self.http = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("building direct A2A HTTP transport")?;
+        Ok(())
+    }
+
     // ── Core JSON-RPC helper ─────────────────────────────────────────────────
 
     async fn rpc_call(
@@ -79,6 +89,13 @@ impl A2AClient {
         url: &str,
         method: &str,
         params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.rpc_call_with_send_gate(url, method, params, None).await
+    }
+
+    async fn rpc_call_with_send_gate(
+        &self, url: &str, method: &str, params: serde_json::Value,
+        gate: Option<&crate::uar::runtime::cost_budget::RemoteSendGate>,
     ) -> Result<serde_json::Value> {
         let id = Uuid::new_v4().to_string();
         let body = json!({
@@ -88,7 +105,17 @@ impl A2AClient {
             "params": params,
         });
 
-        let mut req = self.http.post(url).header("A2A-Version", "1.0").json(&body);
+        let request = self.http.post(url).header("A2A-Version", "1.0");
+        let mut req = if let Some(gate) = gate {
+            let bytes = serde_json::to_vec(&body)?;
+            let length = bytes.len();
+            let gate = gate.clone();
+            request.header(reqwest::header::CONTENT_TYPE, "application/json")
+                .header(reqwest::header::CONTENT_LENGTH, length.to_string())
+                .body(reqwest::Body::wrap_stream(futures::stream::once(async move { gate.payload(bytes) })))
+        } else {
+            request.json(&body)
+        };
         if let Some(token) = &self.bearer_token {
             req = req.bearer_auth(token);
         }
@@ -294,21 +321,23 @@ impl A2AClient {
     /// Send one task turn using the negotiated v1 interface. A missing response
     /// is uncertain creation; callers must never automatically replay it.
     pub async fn send_message(&self, url: &str, message: &Message) -> Result<Task> {
-        self.send_streaming_capable_message(url, message, None, None, None).await
+        self.send_streaming_capable_message(url, message, None, None, None, None).await
     }
 
     pub(super) async fn send_governed_message(
         &self, url: &str, message: &Message, contract: &UarDelegationContract,
         task_id: Option<&str>, context_id: Option<&str>,
+        gate: Option<&crate::uar::runtime::cost_budget::RemoteSendGate>,
     ) -> Result<Task> {
         anyhow::ensure!(self.bearer_token.is_some(), "governed A2A delegation requires authentication");
         contract.validate()?;
-        self.send_streaming_capable_message(url, message, Some(contract), task_id, context_id).await
+        self.send_streaming_capable_message(url, message, Some(contract), task_id, context_id, gate).await
     }
 
     async fn send_streaming_capable_message(
         &self, url: &str, message: &Message, contract: Option<&UarDelegationContract>,
         task_id: Option<&str>, context_id: Option<&str>,
+        gate: Option<&crate::uar::runtime::cost_budget::RemoteSendGate>,
     ) -> Result<Task> {
         let peer = self.streaming_peer(url).await?;
         let mut params = json!({
@@ -317,7 +346,7 @@ impl A2AClient {
         });
         if let Some(tenant) = peer.tenant { params["tenant"] = json!(tenant); }
         if let Some(contract) = contract { params["metadata"] = json!({ UAR_DELEGATION_CONTRACT_METADATA: contract }); }
-        let result = self.rpc_call(&peer.endpoint, "SendMessage", params).await?;
+        let result = self.rpc_call_with_send_gate(&peer.endpoint, "SendMessage", params, gate).await?;
         let task = streaming::task(result.get("task").ok_or_else(|| anyhow!("A2A send did not return a task receipt"))?)?;
         validate_binding(&task, task_id, context_id)?;
         if let Some(contract) = contract { validate_governed_receipt(&task, contract)?; }

@@ -8,6 +8,7 @@ use std::pin::Pin;
 use async_stream::stream;
 use futures::Stream;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
+use sha2::{Digest, Sha256};
 use tracing::{debug, warn};
 
 use super::anthropic_cache::CacheStrategy;
@@ -365,6 +366,16 @@ impl LlmDriver for AnthropicDriver {
 
         let body = serde_json::to_string(&api_request)
             .map_err(|error| ProviderError::invalid_request(error.to_string()))?;
+        if let Some((slot, digest)) = super::orchestrator::prepared_skill_wire_slot() {
+            crate::uar::runtime::skills::retention::verify_wire_projection(&req.messages, slot, &digest, body.as_bytes())?;
+            super::orchestrator::record_verified_skill_wire();
+        }
+        super::orchestrator::record_attempt_wire(&serde_json::json!({
+            "schema_version":"uar.request-wire.v1", "representation":"final_provider_request",
+            "destination_model":self.model, "serialized_request":true,
+            "serialized_sha256":Sha256::digest(body.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+            "serialized_bytes":body.len(), "count_quality":"unknown", "fit_guarantee":false,
+        }));
         debug!(
             model = %api_request.model,
             has_tools = api_request.tools.is_some(),
@@ -372,16 +383,16 @@ impl LlmDriver for AnthropicDriver {
             "Sending Anthropic Messages API request"
         );
 
-        super::orchestrator::record_provider_submission();
-        let response = self
-            .client
-            .post(&self.base_url)
-            .headers(self.build_headers())
-            .body(body)
-            .send()
-            .await
-            .map_err(ProviderError::from_reqwest)?;
+        super::orchestrator::revalidate_provider_skills().await?;
+        let response = super::orchestrator::submit_provider_open(async {
+            self.client.post(&self.base_url)
+                .headers(self.build_headers())
+                .body(body)
+                .send()
+                .await
+        }).await?.map_err(ProviderError::from_reqwest)?;
 
+        super::orchestrator::record_confirmed_provider_response();
         let status = response.status();
         if !status.is_success() {
             let retry_after = response

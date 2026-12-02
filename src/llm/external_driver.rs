@@ -65,8 +65,14 @@ impl LlmDriver for ExternalLlmDriver {
             )
             .into());
         }
-        super::orchestrator::record_provider_submission();
-        match (self.handler)(req).await {
+        super::orchestrator::revalidate_provider_skills().await?;
+        let opening = {
+            let _lease = super::orchestrator::provider_knowledge_lease().await?;
+            super::orchestrator::record_provider_submission();
+            // The callback owns the request once invoked. Its transport is opaque to UAR.
+            (self.handler)(req)
+        };
+        match opening.await {
             Ok(stream) => Ok(Box::pin(stream.map(|event| match event {
                 Ok(event) => Ok(event),
                 Err(error) if ProviderError::from_anyhow(&error).is_some() => Err(error),
