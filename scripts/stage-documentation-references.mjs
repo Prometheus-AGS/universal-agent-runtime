@@ -95,7 +95,11 @@ export function stageDocumentationReferences({
     const destination = destinations[label];
     rmSync(destination, { recursive: true, force: true });
     mkdirSync(dirname(destination), { recursive: true });
-    cpSync(source, destination, { recursive: true, force: true });
+    cpSync(source, destination, {
+      recursive: true,
+      force: true,
+      filter: label === "rust" ? (path) => path !== join(source, ".lock") : undefined,
+    });
   }
 
   sanitizeRustReference(destinations.rust);
