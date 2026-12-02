@@ -243,7 +243,6 @@ impl IngestService {
         job: &crate::uar::persistence::ingestion_records::IngestionJob,
         extra_metadata: HashMap<String, serde_json::Value>,
     ) -> Result<crate::uar::persistence::ingestion_records::IngestionPublication> {
-        use sha2::{Digest, Sha256};
         use crate::uar::persistence::ingestion_records::{IngestionPublication, IngestionStoreError};
         job.validate_namespace()?;
         let kb = self.persistence.get_knowledge_base(&job.owner_id, &job.kb_id).await?
@@ -268,14 +267,6 @@ impl IngestService {
         anyhow::ensure!(segments.len() == embeddings.len(), "embedding result count differs from chunk count");
         let created_at = chrono::Utc::now().to_rfc3339();
         let chunks = segments.into_iter().zip(embeddings).enumerate().map(|(index, (content, embedding))| {
-            // A logical position in an immutable attempt has one stable chunk identity.
-            let mut hash = Sha256::new();
-            hash.update(job.storage_key().as_bytes());
-            hash.update(job.generation.as_bytes());
-            hash.update((index as u64).to_be_bytes());
-            let digest = hash.finalize();
-            let mut bytes = [0u8; 16];
-            bytes.copy_from_slice(&digest[..16]);
             let mut metadata = extra_metadata.clone();
             metadata.insert("document_id".to_string(), serde_json::json!(job.document_id));
             metadata.insert("index".to_string(), serde_json::json!(index));
@@ -285,7 +276,7 @@ impl IngestService {
                 metadata.insert("knowledge_regeneration".to_string(), serde_json::json!(generation));
             }
             KnowledgeChunk {
-                id: Uuid::from_bytes(bytes), owner_id: job.owner_id.clone(), kb_id: job.kb_id.clone(),
+                id: job.chunk_id(index as u64), owner_id: job.owner_id.clone(), kb_id: job.kb_id.clone(),
                 document_id: Some(job.document_id.clone()), content,
                 metadata: Some(serde_json::json!(metadata)), embedding, created_at: created_at.clone(),
             }

@@ -5,6 +5,7 @@ use crate::uar::persistence::checkpoint_resume::{
     CheckpointResumeError,
 };
 use super::SurrealDbProvider;
+use crate::uar::persistence::{PersistenceLayer, approval_decisions::ApprovalRecord};
 
 fn key(owner: &str, run: &str, checkpoint: &str) -> String {
     crate::uar::persistence::tenant_storage_key(owner,
@@ -55,7 +56,10 @@ fn sdk_reason(error: &surrealdb::Error) -> &'static str {
 }
 
 fn check(mut response: surrealdb::IndexedResults) -> anyhow::Result<()> {
-    let errors = response.take_errors();
+    check_errors(response.take_errors())
+}
+
+fn check_errors(errors: std::collections::HashMap<usize, surrealdb::Error>) -> anyhow::Result<()> {
     for (index, error) in &errors {
         tracing::warn!(checkpoint_stage = "transaction_statement", checkpoint_statement_index = *index,
             checkpoint_sdk_kind = error.kind_str(), checkpoint_error_class = sdk_reason(error),
@@ -105,7 +109,17 @@ pub(super) async fn save(db: &SurrealDbProvider, envelope: &CheckpointResumeEnve
     // the existing `_cp_id` field or the explicit load parameter.
     fields.remove("id");
     fields.insert("_cp_id".to_owned(), checkpoint.id.clone().into());
-    let response = db.db.query(
+    let protected = serde_json::json!({
+        "owner_key": envelope.owner_key,
+        "source_run_id": envelope.source_run_id,
+        "checkpoint_id": envelope.checkpoint_id,
+        "revision": envelope.checkpoint_revision,
+        "source_epoch": envelope.source_runtime_epoch,
+        "created_at": checkpoint.created_at,
+        "data": serde_json::to_string(envelope)?,
+    });
+    let envelope_key = key(&envelope.owner_key, &envelope.source_run_id, &envelope.checkpoint_id);
+    let failures = super::epoch_write_errors(true, || db.db.query(
         "BEGIN TRANSACTION;
          LET $epoch = (SELECT * FROM type::record('checkpoint_runtime_epochs', $epoch_id))[0];
          IF $epoch != NONE AND $epoch.state != 'active' { THROW 'uar_checkpoint_executor_closed'; };
@@ -119,20 +133,13 @@ pub(super) async fn save(db: &SurrealDbProvider, envelope: &CheckpointResumeEnve
          CREATE type::record('checkpoint_resume_envelopes', $key) CONTENT $payload;
          COMMIT TRANSACTION;"
     ).bind(("epoch_id", envelope.source_runtime_epoch.clone()))
-        .bind(("key", key(&envelope.owner_key, &envelope.source_run_id, &envelope.checkpoint_id)))
+        .bind(("key", envelope_key.clone()))
         .bind(("checkpoint", envelope.checkpoint_id.clone()))
-        .bind(("checkpoint_payload", payload))
-        .bind(("payload", serde_json::json!({
-            "owner_key": envelope.owner_key,
-            "source_run_id": envelope.source_run_id,
-            "checkpoint_id": envelope.checkpoint_id,
-            "revision": envelope.checkpoint_revision,
-            "source_epoch": envelope.source_runtime_epoch,
-            "created_at": checkpoint.created_at,
-            "data": serde_json::to_string(envelope)?,
-        }))).await.map_err(|error| write_error("save_query", error.into()))?;
+        .bind(("checkpoint_payload", payload.clone()))
+        .bind(("payload", protected.clone()))).await
+        .map_err(|error| write_error("save_query", error.into()))?;
     // A repeated identical save is idempotent only after full protected readback.
-    match check(response) {
+    match check_errors(failures) {
         Ok(()) => {
             let saved = load(db, &envelope.owner_key, &envelope.source_run_id, &envelope.checkpoint_id).await
                 .map_err(|error| write_error("save_readback", error))?;
@@ -197,6 +204,105 @@ async fn existing_claim(db: &SurrealDbProvider, claim_key: &str) -> anyhow::Resu
     rows.first().map(|data| serde_json::from_str(data).map_err(anyhow::Error::from)).transpose()
 }
 
+/// A cancelled root is recoverable only for the exact unclaimed approval
+/// preserved by its orderly-shutdown issuer. The claim rechecks the approval
+/// bytes in its transaction so concurrent decisions cannot be mistaken for it.
+async fn current_approval(db: &SurrealDbProvider, envelope: &CheckpointResumeEnvelope, orderly: bool)
+    -> anyhow::Result<Option<ApprovalRecord>>
+{
+    use crate::uar::domain::runs::{Run, RunStatus};
+    use crate::uar::runtime::thread::{AgentThreadStatus, approvals::recovery::{ApprovalCheckpoint, PENDING_APPROVAL_KEY, protected_call}};
+    let source = envelope.source_run()?;
+    let subject = source.user_id.as_deref().ok_or(CheckpointResumeError::Invalid)?;
+    if source.status == RunStatus::Cancelled { return Err(CheckpointResumeError::Conflict.into()); }
+    let mut cancelled = false;
+    if let Some(history) = db.load_run_history_record(&source.run_id).await? {
+        let native: Run = serde_json::from_value(history.run)?;
+        if history.run_id != source.run_id || native.run_id != source.run_id || native.agent_id != source.agent_id
+            || native.user_id != source.user_id || native.conversation_id != source.conversation_id
+        {
+            return Err(CheckpointResumeError::PredecessorUncertain.into());
+        }
+        cancelled = native.status == RunStatus::Cancelled;
+    }
+    for thread in db.list_agent_threads(subject, &source.run_id).await? {
+        if thread.thread.parent_thread_id.is_none() && thread.thread.status == AgentThreadStatus::Cancelled {
+            if thread.thread.run_id.as_deref() != Some(source.run_id.as_str()) || thread.thread.artifact_id != source.agent_id {
+                return Err(CheckpointResumeError::PredecessorUncertain.into());
+            }
+            cancelled = true;
+        }
+    }
+    let state = envelope.checkpoint()?.try_restore_state()?;
+    let Some(value) = state.data.get(PENDING_APPROVAL_KEY) else {
+        if cancelled { return Err(CheckpointResumeError::PredecessorUncertain.into()); }
+        return Ok(None);
+    };
+    let marker: ApprovalCheckpoint = serde_json::from_value(value.clone())?;
+    let rows = db.list_approval_records(&envelope.owner_key, &source.run_id).await?;
+    let mut matches = rows.into_iter().filter(|row| row.challenge_id == marker.challenge_id);
+    let record = matches.next().ok_or(CheckpointResumeError::AdmissionDenied)?;
+    if matches.next().is_some() { return Err(CheckpointResumeError::Invalid.into()); }
+    protected_call(&record, envelope)?;
+    let evidence = db.list_tool_admission_evidence(subject).await?;
+    let preserved = crate::uar::persistence::pending_approval_cancelled_on_shutdown(
+        &record, subject, &envelope.source_runtime_epoch, orderly, evidence.iter())?;
+    if cancelled && !preserved { return Err(CheckpointResumeError::PredecessorUncertain.into()); }
+    Ok(Some(record))
+}
+
+/// Private physical keys and the exact stored bytes checked before fencing
+/// the context slot and its current transport binding in the claim transaction.
+struct A2aClaimBinding {
+    context: String,
+    key: String,
+    data: String,
+}
+
+async fn current_a2a_binding(db: &SurrealDbProvider, envelope: &CheckpointResumeEnvelope,
+    claim: &CheckpointContinuationClaim) -> anyhow::Result<Option<A2aClaimBinding>>
+{
+    use crate::uar::api::a2a::{durable::A2aBinding, types::TaskState};
+    use crate::uar::persistence::checkpoint_resume::CheckpointExecutionKind;
+
+    let source = envelope.source_run()?;
+    let session = source.conversation_id.as_deref().ok_or(CheckpointResumeError::Invalid)?;
+    let session_key = session.strip_prefix("a2a-context-")
+        .filter(|key| key.len() == 64 && key.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)));
+    let mut result = db.db.query("SELECT VALUE data FROM a2a_bindings WHERE owner_key=$owner AND agent_id=$agent")
+        .bind(("owner", envelope.owner_key.clone())).bind(("agent", source.agent_id.clone())).await?.check()?;
+    let rows: Vec<String> = result.take(0)?;
+    let mut lineage = None;
+    for data in rows {
+        let row: A2aBinding = serde_json::from_str(&data)?;
+        if row.run_id != claim.source_run_id && row.run_id != claim.continuation_run_id
+            && !row.initial_admission.as_ref().is_some_and(|initial| initial.run_id == claim.source_run_id)
+            && !row.prior_turns.iter().any(|turn| turn.run_id == claim.source_run_id)
+        {
+            continue;
+        }
+        row.validate()?;
+        if row.owner_key != envelope.owner_key || row.agent_id != source.agent_id || lineage.is_some() {
+            return Err(CheckpointResumeError::Conflict.into());
+        }
+        let context = A2aBinding::storage_key_for(&row.owner_key, &row.agent_id, &row.context_id);
+        if session_key.is_some_and(|key| key != context || row.run_id != claim.continuation_run_id)
+            || row.cancellation_requested
+            || row.task.status.state == TaskState::Canceled
+            || (row.run_id != claim.source_run_id && row.run_id != claim.continuation_run_id)
+        {
+            return Err(CheckpointResumeError::Conflict.into());
+        }
+        lineage = Some(A2aClaimBinding { context, key: row.storage_key(), data });
+    }
+    if lineage.is_none() && (session_key.is_some() || envelope.execution_definition()?.kind == CheckpointExecutionKind::A2aToolLoop) {
+        // An A2A session without its source or reserved successor cannot be
+        // reclassified as ordinary native execution, even if its slot moved.
+        return Err(CheckpointResumeError::Conflict.into());
+    }
+    Ok(lineage)
+}
+
 pub(super) async fn claim(db: &SurrealDbProvider, envelope: &CheckpointResumeEnvelope, claim: &CheckpointContinuationClaim) -> anyhow::Result<CheckpointClaimOutcome> {
     supported(db)?;
     envelope.require_claimable_execution()?;
@@ -204,16 +310,15 @@ pub(super) async fn claim(db: &SurrealDbProvider, envelope: &CheckpointResumeEnv
     // Stronger than checkpoint-only uniqueness: a different revision cannot
     // launch another concurrent execution from the same source run either.
     let claim_key = crate::uar::persistence::tenant_storage_key(&claim.owner_key, &claim.source_run_id);
-    let prior = existing_claim(db, &claim_key).await?;
-    if let Some(existing) = &prior {
+    if let Some(existing) = existing_claim(db, &claim_key).await? {
         if existing.checkpoint_id != envelope.checkpoint_id { return Err(CheckpointResumeError::Conflict.into()); }
         existing.validate(envelope)?;
-        if !supervisor_excluded(db,&existing.executor_runtime_epoch).await? {
-            return Ok(CheckpointClaimOutcome::Existing(existing.clone()));
-        }
-        require_resolved_effects(db,&existing.executor_runtime_epoch,&existing.continuation_run_id).await?;
+        // Excluding its executor does not prove this continuation never started.
+        return Ok(CheckpointClaimOutcome::Existing(existing));
     }
     let source_supervisor_excluded = supervisor_excluded(db,&envelope.source_runtime_epoch).await?;
+    let approval = current_approval(db, envelope, !source_supervisor_excluded).await?;
+    let binding = current_a2a_binding(db, envelope, claim).await?;
     if source_supervisor_excluded {
         require_resolved_effects(db,&envelope.source_runtime_epoch,&envelope.source_run_id).await?;
     }
@@ -230,44 +335,54 @@ pub(super) async fn claim(db: &SurrealDbProvider, envelope: &CheckpointResumeEnv
          IF $source_supervisor_excluded != ($predecessor.state = 'supervisor_excluded') {
              THROW 'uar_checkpoint_predecessor_uncertain';
          };
+         IF $has_binding {
+             LET $slot = (SELECT * FROM type::record('a2a_contexts',$context))[0];
+             LET $binding = (SELECT * FROM type::record('a2a_bindings',$binding_key))[0];
+             IF $slot = NONE OR $slot.binding_key != $binding_key OR $binding = NONE
+                 OR $binding.owner_key != $owner OR $binding.agent_id != $agent OR $binding.data != $binding_data {
+                 THROW 'uar_checkpoint_conflict';
+             };
+             UPDATE type::record('a2a_contexts',$context) SET checkpoint_claim_fence=$nonce;
+             UPDATE type::record('a2a_bindings',$binding_key) SET checkpoint_claim_fence=$nonce;
+         };
+         IF $has_approval {
+             LET $approval = (SELECT * FROM type::record('approval_records', $approval_key))[0];
+             IF $approval = NONE OR $approval.state != 'pending' OR $approval.data != $approval_data
+                 OR <datetime>$approval_expires <= time::now() { THROW 'uar_checkpoint_conflict'; };
+             UPDATE type::record('approval_records',$approval_key) SET checkpoint_claim_fence=$nonce;
+         };
          LET $executor = (SELECT * FROM type::record('checkpoint_runtime_epochs', $executor_epoch))[0];
          IF $executor != NONE AND $executor.state != 'active' { THROW 'uar_checkpoint_executor_closed'; };
          IF $executor = NONE { CREATE type::record('checkpoint_runtime_epochs', $executor_epoch)
              CONTENT { state: 'active', epoch: $executor_epoch, checkpoint_fence: 0, claim_fence: 0 }; };
          UPDATE type::record('checkpoint_runtime_epochs', $executor_epoch) SET claim_fence += 1;
          LET $old = (SELECT * FROM type::record('checkpoint_resume_claims', $claim_key))[0];
-         IF $has_prior {
-             IF $old = NONE OR $old.data != $prior_data { THROW 'uar_checkpoint_conflict'; };
-             LET $prior_executor = (SELECT * FROM type::record('checkpoint_runtime_epochs',$prior_epoch))[0];
-             IF $prior_executor = NONE OR $prior_executor.state != 'supervisor_excluded' {
-                 THROW 'uar_checkpoint_predecessor_uncertain';
-             };
-             LET $generation = IF $old.generation = NONE { 1 } ELSE { $old.generation };
-             CREATE type::record('checkpoint_resume_claim_history',$history_key) SET data=$old.data,generation=$generation,excluded_executor=$prior_epoch;
-             UPDATE type::record('checkpoint_resume_claims',$claim_key) CONTENT $payload;
-             UPDATE type::record('checkpoint_resume_claims',$claim_key) SET generation=$generation+1;
-         } ELSE {
-             IF $old != NONE { THROW 'uar_checkpoint_conflict'; };
-             CREATE type::record('checkpoint_resume_claims', $claim_key) CONTENT $payload;
-         };
+         IF $old != NONE { THROW 'uar_checkpoint_conflict'; };
+         CREATE type::record('checkpoint_resume_claims', $claim_key) CONTENT $payload;
          COMMIT TRANSACTION;"
     ).bind(("envelope_key", key(&envelope.owner_key, &envelope.source_run_id, &envelope.checkpoint_id)))
         .bind(("revision", envelope.checkpoint_revision.clone()))
         .bind(("envelope_data", serde_json::to_string(envelope)?))
         .bind(("source_epoch", claim.source_runtime_epoch.clone()))
         .bind(("source_supervisor_excluded", source_supervisor_excluded))
+        .bind(("has_binding", binding.is_some()))
+        .bind(("context", binding.as_ref().map(|row| row.context.clone())))
+        .bind(("binding_key", binding.as_ref().map(|row| row.key.clone())))
+        .bind(("binding_data", binding.map(|row| row.data)))
+        .bind(("owner", envelope.owner_key.clone()))
+        .bind(("agent", envelope.source_run()?.agent_id))
+        .bind(("nonce", uuid::Uuid::new_v4().to_string()))
+        .bind(("has_approval", approval.is_some()))
+        .bind(("approval_key", approval.as_ref().map(ApprovalRecord::storage_key)))
+        .bind(("approval_data", approval.as_ref().map(serde_json::to_string).transpose()?))
+        .bind(("approval_expires", approval.as_ref().map(|record| record.expires_at.to_rfc3339())))
         .bind(("executor_epoch", claim.executor_runtime_epoch.clone()))
         .bind(("claim_key", claim_key.clone()))
-        .bind(("has_prior",prior.is_some()))
-        .bind(("prior_data",prior.as_ref().map(serde_json::to_string).transpose()?.unwrap_or_default()))
-        .bind(("prior_epoch",prior.as_ref().map(|prior| prior.executor_runtime_epoch.clone()).unwrap_or_default()))
-        .bind(("history_key",prior.as_ref().map(|prior| crate::uar::persistence::tenant_storage_key(&claim_key,&prior.continuation_run_id)).unwrap_or_default()))
         .bind(("payload", serde_json::json!({
             "owner_key": claim.owner_key,
             "source_run_id": claim.source_run_id,
             "revision": claim.checkpoint_revision,
             "executor_epoch": claim.executor_runtime_epoch,
-            "generation": 1,
             "data": serde_json::to_string(claim)?,
         }))).await?;
     match check(response) {
@@ -318,7 +433,11 @@ async fn supervisor_excluded(db: &SurrealDbProvider, epoch: &str) -> anyhow::Res
     let mut response = db.db.query("SELECT VALUE state FROM type::record('checkpoint_runtime_epochs',$epoch)")
         .bind(("epoch",epoch.to_owned())).await?.check()?;
     let rows: Vec<String> = response.take(0)?;
-    Ok(rows == ["supervisor_excluded"])
+    match rows.as_slice() {
+        [state] if state == "orderly_excluded" => Ok(false),
+        [state] if state == "supervisor_excluded" => Ok(true),
+        _ => Err(CheckpointResumeError::PredecessorUncertain.into()),
+    }
 }
 pub(super) async fn require_resolved_effects(db: &SurrealDbProvider, epoch: &str, run: &str) -> anyhow::Result<()> {
     use crate::uar::persistence::tool_admission::{ToolAdmissionEvidence,ToolAdmissionEvidenceState};

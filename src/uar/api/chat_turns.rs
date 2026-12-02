@@ -1,6 +1,6 @@
 //! Native-chat admission correlation over the existing durable AG-UI binding store.
 //! Reservations suppress duplicate dispatch; a missing run never permits retry.
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 use axum::{
     Extension, Json,
@@ -12,10 +12,11 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::routes::RunApiState;
+use super::{routes::RunApiState, run_events::PublicReadRefusal};
 use crate::uar::{
     persistence::{PersistenceLayer, agui_runs::AguiRunBinding},
     security::claims::{CredentialPrincipal, UserContext},
+    rag::authority::{KnowledgeBlocked, KnowledgeLease},
 };
 
 const NATIVE_CHAT_AGENT: &str = "native-chat-turn/v1";
@@ -312,6 +313,16 @@ pub async fn native_chat_receipt(
     let resident = manager
         .has_resident_run_for_context(user, &row.native_run_id)
         .await;
+    let _lease = match &run {
+        Some(run) => match manager.authorize_run_knowledge(user, run).await {
+            Ok(lease) => lease,
+            Err(_) => {
+                let reason = PublicReadRefusal::for_run(manager, user, &run.run_id).await;
+                return reason.into_response();
+            }
+        },
+        None => None,
+    };
     let state = match run.as_ref().map(|run| &run.status) {
         Some(crate::uar::domain::runs::RunStatus::Done) => "complete",
         Some(crate::uar::domain::runs::RunStatus::Error) => "error",
@@ -330,13 +341,95 @@ pub async fn native_chat_receipt(
     .into_response()
 }
 
+/// Remove host-only knowledge stamps from every public message. Keep the original
+/// positions so message metadata, history identities and independent turns still agree.
+fn redact_session_messages(session: &crate::session::Session, blocked: &BTreeSet<String>) -> anyhow::Result<Value> {
+    let mut value = serde_json::to_value(session)?;
+    let fields = value.as_object_mut().ok_or_else(|| anyhow::anyhow!("session_history_invalid"))?;
+    let metadata = fields.get_mut("message_metadata").and_then(Value::as_object_mut)
+        .ok_or_else(|| anyhow::anyhow!("session_history_invalid"))?;
+    let mut withheld = Vec::new();
+    for (ordinal, row) in metadata {
+        let row = row.as_object_mut().ok_or_else(|| anyhow::anyhow!("session_history_invalid"))?;
+        row.remove("knowledge");
+        if row.get("message_id").and_then(Value::as_str).is_some_and(|id| blocked.contains(id)) {
+            row.insert("status".into(), json!("error"));
+            row.insert("code".into(), json!(KnowledgeBlocked::CODE));
+            withheld.push(ordinal.parse::<usize>()?);
+        }
+    }
+    if !withheld.is_empty() {
+        // A redacted prefix cannot carry the digest of the withheld contents.
+        fields.remove("protected_history");
+        let messages = fields.get_mut("messages").and_then(Value::as_array_mut)
+            .ok_or_else(|| anyhow::anyhow!("session_history_invalid"))?;
+        for index in withheld {
+            let message = messages.get_mut(index).ok_or_else(|| anyhow::anyhow!("session_history_invalid"))?;
+            *message = json!({"role":message["role"], "content":KnowledgeBlocked.to_string()});
+        }
+    }
+    Ok(value)
+}
+
+fn contains_visible_knowledge(session: &crate::session::Session, blocked: &BTreeSet<String>) -> bool {
+    session.knowledge_messages().iter().any(|entry|
+        !entry.knowledge.is_empty() && !blocked.contains(&entry.message_id))
+}
+
+fn guard_session_json(
+    response: Response, state: &crate::AppState, user: &UserContext, lease: Option<KnowledgeLease>,
+    sessions: Vec<(crate::session::Session, BTreeSet<String>)>, evidence: Vec<crate::uar::domain::runs::Run>,
+) -> Response {
+    if sessions.is_empty() && evidence.is_empty() {
+        return response;
+    }
+    let manager = Arc::clone(&state.run_manager);
+    let user = user.clone();
+    super::run_events::guard_finite_json(response, lease, async move {
+        let mut fresh = None;
+        for (session, previously_blocked) in sessions {
+            let now_blocked = manager.blocked_session_knowledge_under_lease(&user, &session, &mut fresh).await;
+            if !now_blocked.is_subset(&previously_blocked) {
+                let ids = session.knowledge_messages().into_iter()
+                    .filter(|entry| now_blocked.contains(&entry.message_id) && !previously_blocked.contains(&entry.message_id))
+                    .filter_map(|entry| entry.run_id).collect();
+                return Err(PublicReadRefusal::for_runs(&manager, &user, &ids).await);
+            }
+        }
+        for source in evidence {
+            if manager.authorize_knowledge_batch_item(&user, &source, false, &mut fresh).await.is_err() {
+                return Err(PublicReadRefusal::for_run(&manager, &user, &source.run_id).await);
+            }
+        }
+        Ok(fresh)
+    }, PublicReadRefusal::body)
+}
+
+/// Serialize an owner session snapshot under the same read lease as its redactions.
+pub(crate) async fn public_sessions_snapshot(
+    state: &crate::AppState, user: &UserContext, sessions: &[crate::session::Session],
+) -> anyhow::Result<Response> {
+    let owner = user.session_owner_key()?;
+    let mut lease: Option<KnowledgeLease> = None;
+    let mut rows = Vec::with_capacity(sessions.len());
+    let mut protected = Vec::new();
+    for session in sessions {
+        anyhow::ensure!(session.owner_id() == owner, "session_history_owner_mismatch");
+        let snapshot = session.detached_copy();
+        let blocked = state.run_manager.blocked_session_knowledge_under_lease(user, &snapshot, &mut lease).await;
+        rows.push(redact_session_messages(&snapshot, &blocked)?);
+        if contains_visible_knowledge(&snapshot, &blocked) { protected.push((snapshot, blocked)); }
+    }
+    Ok(guard_session_json(Json(rows).into_response(), state, user, lease, protected, Vec::new()))
+}
+
 /// Add public host evidence without exposing run context, tool arguments, or
 /// approval continuation material. Canonical model messages remain untouched.
 pub(super) async fn session_projection(
     state: &crate::AppState,
     user: &UserContext,
     session: &crate::session::Session,
-) -> anyhow::Result<Value> {
+) -> anyhow::Result<Response> {
     use crate::session::SessionMessageStatus;
     use crate::uar::domain::{events::NormalizedEvent, runs::RunStatus};
     let owner_key = user.session_owner_key()?;
@@ -344,6 +437,10 @@ pub(super) async fn session_projection(
         owner_key == session.owner_id(),
         "session_history_owner_mismatch"
     );
+    let snapshot = session.detached_copy();
+    let session = &snapshot;
+    let mut lease = None;
+    let blocked = state.run_manager.blocked_session_knowledge_under_lease(user, session, &mut lease).await;
     let mut history = session.history();
     let mut seen = std::collections::BTreeSet::new();
     let run_ids = history
@@ -354,6 +451,7 @@ pub(super) async fn session_projection(
         .collect::<Vec<_>>();
     let evidence_truncated = run_ids.len() > 64;
     let mut evidence = serde_json::Map::new();
+    let mut source_runs = Vec::new();
     for run_id in run_ids.into_iter().take(64) {
         let Some(run) = state
             .run_manager
@@ -371,6 +469,14 @@ pub(super) async fn session_projection(
             evidence.insert(run_id, json!({"provenance":"unavailable","approvals_availability":"unavailable","policy_availability":"unavailable","usage_availability":"unavailable","sources_availability":"unavailable"}));
             continue;
         };
+        if history.iter().any(|message| message.run_id.as_deref() == Some(run_id.as_str())
+            && blocked.contains(&message.message_id))
+        {
+            let reason = PublicReadRefusal::for_run(&state.run_manager, user, &run_id).await;
+            evidence.insert(run_id, json!({"provenance":"unavailable","sources_availability":"unavailable",
+                "code":reason.code(), "error":reason.message()}));
+            continue;
+        }
         let resident = state
             .run_manager
             .has_resident_run_for_context(user, &run_id)
@@ -506,6 +612,24 @@ pub(super) async fn session_projection(
                 }
             }
         }
+        // The run can bind sources after the first status read. Check its latest
+        // lineage after loading event rows and before publishing reconstructed text.
+        let allowed = match state.run_manager.get_run_for_context(user, &run_id).await {
+            Some(source) if source.conversation_id.as_deref() == Some(session.id()) => {
+                let allowed = state.run_manager.authorize_knowledge_batch_item(user, &source, false, &mut lease).await.is_ok();
+                if allowed && crate::uar::runtime::manager::RunManager::run_uses_knowledge(&source) {
+                    source_runs.push(source);
+                }
+                allowed
+            }
+            _ => false,
+        };
+        if !allowed {
+            let reason = PublicReadRefusal::for_run(&state.run_manager, user, &run_id).await;
+            evidence.insert(run_id, json!({"provenance":"unavailable","sources_availability":"unavailable",
+                "code":reason.code(), "error":reason.message()}));
+            continue;
+        }
         if !events_truncated
             && !partial_text.is_empty()
             && !history.iter().any(|message| {
@@ -543,7 +667,14 @@ pub(super) async fn session_projection(
             "approvals_availability":if approvals_available {"available"} else {"unavailable"},"approvals":approvals
         }));
     }
-    let mut projection = serde_json::to_value(session)?;
+    for message in &mut history {
+        if blocked.contains(&message.message_id) {
+            message.content = crate::llm::MessageContent::text(KnowledgeBlocked.to_string());
+            message.status = SessionMessageStatus::Error;
+            message.provenance = KnowledgeBlocked::CODE;
+        }
+    }
+    let mut projection = redact_session_messages(session, &blocked)?;
     let object = projection
         .as_object_mut()
         .ok_or_else(|| anyhow::anyhow!("session_history_invalid"))?;
@@ -558,5 +689,7 @@ pub(super) async fn session_projection(
             "complete"
         }),
     );
-    Ok(projection)
+    let mut protected = Vec::new();
+    if contains_visible_knowledge(session, &blocked) { protected.push((snapshot, blocked)); }
+    Ok(guard_session_json(Json(projection).into_response(), state, user, lease, protected, source_runs))
 }

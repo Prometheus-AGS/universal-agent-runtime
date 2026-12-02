@@ -8,12 +8,14 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 pub mod cli;
+mod governed;
 #[cfg(test)]
 mod integration_tests;
 mod judge;
 mod persistence;
 mod runner;
 mod scorer_spec;
+mod skill_quality;
 pub mod targeted;
 pub use judge::LlmJudge;
 pub use persistence::{

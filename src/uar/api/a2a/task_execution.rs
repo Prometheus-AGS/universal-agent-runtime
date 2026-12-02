@@ -30,6 +30,8 @@ enum RequestKind {
 pub enum A2AExecutionError {
     #[error("A2A task cancelled before sending")]
     NotStarted,
+    #[error("A2A message was not submitted")]
+    NotDispatched,
     #[error("A2A peer rejected before dispatch: {0}")]
     UnsupportedPeer(String),
     #[error("A2A event stream is unavailable; exact-task reconciliation is required")]
@@ -55,6 +57,7 @@ pub struct A2ATaskExecution {
     task_id: Option<String>,
     context_id: Option<String>,
     pending: Option<(RequestKind, Request)>,
+    send_gate: Option<crate::uar::runtime::cost_budget::RemoteSendGate>,
     admission: Option<Admission>,
     admitted: bool,
     stream: Option<A2ATaskStream>,
@@ -93,6 +96,7 @@ impl A2ATaskExecution {
             task_id,
             context_id,
             pending: None,
+            send_gate: None,
             admission: None,
             admitted: false,
             stream: None,
@@ -121,6 +125,7 @@ impl A2ATaskExecution {
             task_id: Some(task_id),
             context_id: Some(context_id),
             pending: None,
+            send_gate: None,
             admission: None,
             admitted: false,
             stream: None,
@@ -130,6 +135,10 @@ impl A2ATaskExecution {
             cleanup_attempted: false,
             cleanup_confirmed: false,
         }
+    }
+
+    pub(crate) fn bind_send_reservation(&mut self, reservation: &crate::uar::runtime::cost_budget::RemoteBudgetReservation) {
+        self.send_gate = Some(reservation.send_gate(self.cancellation.clone()));
     }
 
     /// Last exact task receipt. Working/input-required are not completion.
@@ -231,6 +240,7 @@ impl A2ATaskExecution {
                 let contract = self.contract.clone();
                 let task_id = self.task_id.clone();
                 let context_id = self.context_id.clone();
+                let send_gate = self.send_gate.clone();
                 self.pending = Some((
                     RequestKind::Send,
                     Box::pin(async move {
@@ -243,6 +253,7 @@ impl A2ATaskExecution {
                                         contract,
                                         task_id.as_deref(),
                                         context_id.as_deref(),
+                                        send_gate.as_ref(),
                                     )
                                     .await
                             }
@@ -255,8 +266,37 @@ impl A2ATaskExecution {
                 continue;
             };
             debug_assert!(*kind == RequestKind::Send);
-            let result = request.await;
+            let result = if let Some(gate) = &self.send_gate {
+                tokio::select! {
+                    biased;
+                    () = self.cancellation.cancelled() => {
+                        if gate.withdraw_unsent() {
+                            Err(anyhow::anyhow!("A2A message withdrawn before submission"))
+                        } else {
+                            // Transport already owns the frame. Keep the exact
+                            // outstanding request to receive the peer task ID.
+                            request.as_mut().await
+                        }
+                    }
+                    result = request.as_mut() => result,
+                }
+            } else {
+                request.await
+            };
             self.pending = None;
+            if self.send_gate.as_ref().is_some_and(|gate| gate.withdraw_unsent()) {
+                // Even an early HTTP response cannot establish a remote task
+                // for a command whose frame was never accepted by transport.
+                self.cleanup_confirmed = self.task_id.is_none();
+                self.outcome = Some(Err(if !self.cleanup_confirmed {
+                    A2AExecutionError::CleanupUnconfirmed
+                } else if self.cancellation.is_cancelled() {
+                    A2AExecutionError::NotStarted
+                } else {
+                    A2AExecutionError::NotDispatched
+                }));
+                continue;
+            }
             match result {
                 Ok(task) => {
                     let cleanup_unconfirmed = task.cleanup_unconfirmed();

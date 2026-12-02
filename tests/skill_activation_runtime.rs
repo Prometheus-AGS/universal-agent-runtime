@@ -29,7 +29,6 @@ use universal_agent_runtime::uar::domain::skills::Skill;
 use universal_agent_runtime::uar::rag::embeddings::{
     EmbeddingBackend, UnavailableEmbeddingBackend, swappable::SwappableEmbeddingBackend,
 };
-use universal_agent_runtime::uar::runtime::context::token_service::TokenService;
 use universal_agent_runtime::uar::runtime::manager::RunManager;
 use universal_agent_runtime::uar::runtime::matching::VectorMatcher;
 use universal_agent_runtime::uar::runtime::native_skill::NativeSkillRegistry;
@@ -684,7 +683,7 @@ async fn keyword_threshold_and_activation_mode_control_body_loading() {
 }
 
 #[tokio::test]
-async fn compaction_reattaches_the_latest_skill_body_within_budget() {
+async fn compaction_blocks_an_active_skill_body_that_exceeds_its_budget() {
     let body = format!(
         "LATEST_SKILL_PREFIX {} LATEST_SKILL_TAIL",
         "bounded body ".repeat(500)
@@ -744,22 +743,14 @@ async fn compaction_reattaches_the_latest_skill_body_within_budget() {
     wait_for_done(&manager, &run_id).await;
 
     let requests = driver.requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 1, "only the activation request was sent");
     let first = serde_json::to_string(&requests[0].messages).expect("first request serializes");
-    let compacted =
-        serde_json::to_string(&requests[1].messages).expect("compacted request serializes");
     assert!(first.contains("USER_TURN_REMOVED_BY_COMPACTION"));
-    assert!(!compacted.contains("USER_TURN_REMOVED_BY_COMPACTION"));
-    assert!(compacted.contains("LATEST_SKILL_PREFIX"));
-    assert!(!compacted.contains(&body));
-
-    let reattached = requests[1]
-        .messages
-        .iter()
-        .filter_map(|message| message["content"].as_str())
-        .find(|content| content.contains("LATEST_SKILL_PREFIX"))
-        .expect("latest skill body is reattached after compaction");
-    assert!(TokenService::count("openai/gpt-4o", reattached) <= 64);
+    assert!(manager.history_since(&run_id, None).await.is_some_and(|events| {
+        events.iter().any(|event| {
+            matches!(&event.event, RunEvent::Error { code, .. } if code == "skill_budget_overflow")
+        })
+    }));
 }
 
 #[tokio::test]

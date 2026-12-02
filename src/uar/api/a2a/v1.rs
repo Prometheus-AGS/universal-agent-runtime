@@ -3,10 +3,11 @@
 use std::{collections::HashMap, sync::Arc};
 
 use axum::{Extension, Json, body::Bytes, extract::{Path, Query, State}, http::{HeaderMap, StatusCode}, response::{IntoResponse, Response}};
+use futures::StreamExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{admission::A2aAdmissionError, handler::A2AState, thread_service::TaskError, types::{self, JsonRpcRequest, JsonRpcResponse, Task}};
+use super::{admission::A2aAdmissionError, handler::{A2AState, guard_task_json, read_refusal}, thread_service::TaskError, types::{self, JsonRpcRequest, JsonRpcResponse, Task}};
 use crate::uar::{runtime::actor::messages::ActorOwner, security::{authority::authorize_context, claims::UserContext, credential_capture::AuthenticatedCredentialCapture}};
 
 /// Exact discovery shape from the pinned 1.0 schema.
@@ -113,6 +114,9 @@ fn error(id: Option<Value>, code: i32, message: &str) -> Response {
     response(StatusCode::OK, JsonRpcResponse::err(id, code, message))
 }
 fn task_error(id: Option<Value>, failure: TaskError, cancel: bool) -> Response {
+    if let Some(reason) = failure.read_refusal() {
+        return response(StatusCode::OK, read_refusal(id, reason));
+    }
     let (code, message) = match failure {
         TaskError::NotFound => (-32001, "Task not found"),
         TaskError::Conflict if cancel => (-32002, "Task cannot be canceled"),
@@ -216,14 +220,19 @@ async fn dispatch(
                 Ok(task) => task, Err(failure) => return task_error(req.id, failure, false),
             };
             if req.method == "SendStreamingMessage" {
-                return task_stream(state, owner, agent.to_owned(), req.id, task, params.configuration.history_length).await;
+                return task_stream(state, owner, user, agent.to_owned(), req.id, task, params.configuration.history_length).await;
             }
             if !params.configuration.return_immediately && is_active(&task) {
                 task = match state.threads.wait_durable_until_settled(&owner, agent, &task.id, &task).await {
                     Ok(task) => task, Err(failure) => return task_error(req.id, failure, false),
                 };
             }
-            response(StatusCode::OK, JsonRpcResponse::ok(req.id, json!({"task": project_task(&task, params.configuration.history_length)})))
+            let mut lease = None;
+            if let Err(failure) = state.threads.authorize_task_output(&user, agent, &task, &mut lease).await {
+                return task_error(req.id, failure, false);
+            }
+            let packet = JsonRpcResponse::ok(req.id.clone(), json!({"task": project_task(&task, params.configuration.history_length)}));
+            guard_task_json(state, user, agent, vec![task], req.id, response(StatusCode::OK, packet), lease)
         }
         "GetTask" | "CancelTask" => {
             let Ok(params) = parse::<TaskParams>(req.params) else { return error(req.id, -32602, "Invalid parameters"); };
@@ -235,7 +244,14 @@ async fn dispatch(
             let result = if cancel { state.threads.cancel_durable(&owner, agent, &params.id).await }
                 else { state.threads.get_durable(&owner, agent, &params.id).await };
             match result {
-                Ok(task) => response(StatusCode::OK, JsonRpcResponse::ok(req.id, project_task(&task, params.history_length))),
+                Ok(task) => {
+                    let mut lease = None;
+                    if let Err(failure) = state.threads.authorize_task_output(&user, agent, &task, &mut lease).await {
+                        return task_error(req.id, failure, cancel);
+                    }
+                    let packet = JsonRpcResponse::ok(req.id.clone(), project_task(&task, params.history_length));
+                    guard_task_json(state, user, agent, vec![task], req.id, response(StatusCode::OK, packet), lease)
+                }
                 Err(failure) => task_error(req.id, failure, cancel),
             }
         }
@@ -264,14 +280,19 @@ async fn dispatch(
                     Some(index) => index + 1, None => return error(req.id, -32602, "Invalid pageToken"),
                 },
             };
-            let page = tasks.iter().skip(start).take(size).collect::<Vec<_>>();
+            let page = tasks.into_iter().skip(start).take(size).collect::<Vec<_>>();
             let next = if start + page.len() < total { page.last().map(|task| task.id.clone()).unwrap_or_default() } else { String::new() };
-            let page = page.into_iter().map(|task| {
+            let mut lease = None;
+            if let Err(failure) = state.threads.authorize_task_outputs(&user, agent, &page, &mut lease).await {
+                return task_error(req.id, failure, false);
+            }
+            let projected = page.iter().map(|task| {
                 let mut value = project_task(task, params.history_length);
                 if !params.include_artifacts { if let Some(value) = value.as_object_mut() { value.remove("artifacts"); } }
                 value
             }).collect::<Vec<_>>();
-            response(StatusCode::OK, JsonRpcResponse::ok(req.id, json!({"tasks": page, "nextPageToken": next, "pageSize": size, "totalSize": total})))
+            let packet = JsonRpcResponse::ok(req.id.clone(), json!({"tasks": projected, "nextPageToken": next, "pageSize": size, "totalSize": total}));
+            guard_task_json(state, user, agent, page, req.id, response(StatusCode::OK, packet), lease)
         }
         "GetExtendedAgentCard" => error(req.id, -32007, "Extended agent card is not configured"),
         "CreateTaskPushNotificationConfig" | "GetTaskPushNotificationConfig" | "ListTaskPushNotificationConfigs" | "DeleteTaskPushNotificationConfig" => error(req.id, -32003, "Push notifications are not supported"),
@@ -288,20 +309,21 @@ async fn dispatch(
             if matches!(task_state(&task), "TASK_STATE_COMPLETED" | "TASK_STATE_FAILED" | "TASK_STATE_CANCELED" | "TASK_STATE_REJECTED") {
                 return error(req.id, -32004, "Terminal tasks do not support subscription");
             }
-            task_stream(state, owner, agent.to_owned(), req.id, task, None).await
+            task_stream(state, owner, user, agent.to_owned(), req.id, task, None).await
         },
         _ => error(req.id, -32601, "Method not found"),
     }
 }
 
 async fn task_stream(
-    state: &A2AState, owner: ActorOwner, agent: String, request_id: Option<Value>,
+    state: &A2AState, owner: ActorOwner, user: UserContext, agent: String, request_id: Option<Value>,
     initial: Task, history_length: Option<usize>,
 ) -> Response {
     let mut updates = match state.threads.subscribe_durable(&owner, &agent, &initial).await {
         Ok(updates) => updates,
         Err(failure) => return task_error(request_id, failure, false),
     };
+    let threads = Arc::clone(&state.threads);
     let stream = async_stream::stream! {
         let mut first = true;
         while let Some(update) = updates.recv().await {
@@ -309,7 +331,7 @@ async fn task_stream(
                 Ok(task) => task,
                 Err(_) => {
                     let body = JsonRpcResponse::err(request_id.clone(), -32603, "Task stream unavailable; reconcile exact task before resubscribing");
-                    yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().data(serde_json::to_string(&body).unwrap_or_default()));
+                    yield (Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().data(serde_json::to_string(&body).unwrap_or_default())), None);
                     break;
                 }
             };
@@ -327,12 +349,22 @@ async fn task_stream(
                 payloads
             };
             for payload in payloads {
+                let mut lease = None;
+                if let Err(error) = threads.authorize_task_output(&user, &agent, &task, &mut lease).await {
+                    drop(lease);
+                    let body = match error.read_refusal() {
+                        Some(reason) => read_refusal(request_id.clone(), reason),
+                        None => JsonRpcResponse::err(request_id.clone(), -32603, "Task stream unavailable"),
+                    };
+                    yield (Ok(axum::response::sse::Event::default().data(serde_json::to_string(&body).unwrap_or_default())), None);
+                    return;
+                }
                 let body = JsonRpcResponse::ok(request_id.clone(), payload);
-                yield Ok::<_, std::convert::Infallible>(axum::response::sse::Event::default().data(serde_json::to_string(&body).unwrap_or_default()));
+                yield (Ok(axum::response::sse::Event::default().data(serde_json::to_string(&body).unwrap_or_default())), lease);
             }
         }
     };
-    ([("a2a-version", "1.0")], axum::response::Sse::new(stream)).into_response()
+    ([("a2a-version", "1.0")], axum::response::Sse::new(stream.map(|(event, _lease)| event))).into_response()
 }
 
 fn is_active(task: &Task) -> bool {

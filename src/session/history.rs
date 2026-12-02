@@ -27,9 +27,28 @@ pub struct SessionMessageMetadata {
     pub created_at: Option<String>,
     #[serde(default)]
     pub status: SessionMessageStatus,
+    #[serde(default, skip_serializing_if = "crate::uar::rag::authority::KnowledgeLineage::is_empty")]
+    pub(crate) knowledge: crate::uar::rag::authority::KnowledgeLineage,
+    /// The host records checked output or an explicitly supplied caller message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) knowledge_origin: Option<KnowledgeOrigin>,
+    /// Evidence authority for restored bytes, independent of the public message author.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) knowledge_run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum KnowledgeOrigin {
+    HostChecked,
+    CallerSupplied,
 }
 
 impl SessionMessageMetadata {
+    pub(crate) fn known_source_free(&self) -> bool {
+        self.knowledge.is_empty() && self.knowledge_origin.is_some()
+    }
+
     /// Construct metadata for a host-admitted message using its original identity.
     pub fn for_run(
         message_id: String,
@@ -43,6 +62,8 @@ impl SessionMessageMetadata {
             client_turn_id,
             created_at: Some(chrono::Utc::now().to_rfc3339()),
             status,
+            knowledge: Default::default(),
+            knowledge_origin: None, knowledge_run_id: None,
         }
     }
 }

@@ -1,5 +1,5 @@
 use crate::config::{AppConfig, Cli};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use notify::Watcher;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +34,10 @@ pub struct ConfigManager {
     /// when the manager is dropped.
     watcher_scope: crate::uar::runtime::lifecycle::ResourceScope,
     watcher_stop: tokio_util::sync::CancellationToken,
+    reload_lock: tokio::sync::Mutex<()>,
+    reload_warning: ArcSwapOption<ConfigReloadWarning>,
+    #[cfg(feature = "postgres-backend")]
+    live_default: std::sync::OnceLock<crate::uar::settings::config_default::LiveConfigDefault>,
 }
 
 impl ConfigManager {
@@ -58,6 +62,10 @@ impl ConfigManager {
             initial,
             watcher_scope: crate::uar::runtime::lifecycle::ResourceScope::standalone("configuration-watcher", "config-manager"),
             watcher_stop: tokio_util::sync::CancellationToken::new(),
+            reload_lock: tokio::sync::Mutex::new(()),
+            reload_warning: ArcSwapOption::empty(),
+            #[cfg(feature = "postgres-backend")]
+            live_default: std::sync::OnceLock::new(),
         });
 
         manager.watch();
@@ -83,6 +91,10 @@ impl ConfigManager {
             initial,
             watcher_scope: crate::uar::runtime::lifecycle::ResourceScope::standalone("configuration-watcher", "config-manager"),
             watcher_stop: tokio_util::sync::CancellationToken::new(),
+            reload_lock: tokio::sync::Mutex::new(()),
+            reload_warning: ArcSwapOption::empty(),
+            #[cfg(feature = "postgres-backend")]
+            live_default: std::sync::OnceLock::new(),
         }))
     }
 
@@ -109,6 +121,27 @@ impl ConfigManager {
             .watcher_scope
             .admit_named("configuration-reload")
             .map_err(|_| ConfigError::LifecycleClosed)?;
+        let _serial = self.reload_lock.lock().await;
+        let result = self.reload_locked().await;
+        self.reload_warning.store(result.as_ref().err().map(|error| Arc::new(error.warning())));
+        result
+    }
+
+    /// Run an explicit reload in the configuration scope. An HTTP client
+    /// disconnect must not cancel a transaction after PostgreSQL has committed.
+    pub(crate) async fn reload_from_host(self: &Arc<Self>) -> Result<(), ConfigError> {
+        let (result, receive) = tokio::sync::oneshot::channel();
+        let manager = Arc::clone(self);
+        self.watcher_scope
+            .spawn("explicit-configuration-reload", async move {
+                let _ = result.send(manager.reload().await);
+                Ok(())
+            })
+            .map_err(|_| ConfigError::LifecycleClosed)?;
+        receive.await.map_err(|_| ConfigError::LifecycleClosed)?
+    }
+
+    async fn reload_locked(&self) -> Result<(), ConfigError> {
         #[cfg(feature = "vault")]
         let mut new_config =
             AppConfig::load_with_cli(self.cli.clone()).map_err(ConfigError::Config)?;
@@ -128,9 +161,28 @@ impl ConfigManager {
             ));
         }
 
-        self.current.store(Arc::clone(&new_arc));
+        #[cfg(feature = "postgres-backend")]
+        if let Some(default) = self.live_default.get() {
+            default.reconcile(&self.current.load_full(), &new_arc).await?;
+        }
+        self.current.store(new_arc);
         info!(name: "config.reloaded", "Configuration reloaded successfully");
         Ok(())
+    }
+
+    /// Return the redacted warning from the latest completed reload attempt.
+    pub(crate) fn reload_warning(&self) -> Option<ConfigReloadWarning> {
+        self.reload_warning.load_full().as_deref().copied()
+    }
+
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) fn attach_live_default(
+        &self,
+        default: crate::uar::settings::config_default::LiveConfigDefault,
+    ) -> anyhow::Result<()> {
+        self.live_default
+            .set(default)
+            .map_err(|_| anyhow::anyhow!("live configuration default is already attached"))
     }
 
     /// Path currently watched for changes, if any.
@@ -185,7 +237,7 @@ impl ConfigManager {
                         ) {
                             let Some(manager) = manager.upgrade() else { break; };
                             if let Err(e) = manager.reload().await {
-                                error!(name: "config.reload.failed", error = %e, "Automatic config reload rejected");
+                                error!(name: "config.reload.failed", reason = ?e.warning(), "Automatic config reload rejected");
                             }
                         }
                     }
@@ -216,6 +268,32 @@ pub enum ConfigError {
     Vault(String),
     #[error("configuration reload is unavailable while lifecycle shutdown is in progress")]
     LifecycleClosed,
+    #[cfg(feature = "postgres-backend")]
+    #[error("the live provider default could not be applied")]
+    LiveDefault,
+}
+
+/// Safe operator-facing reload failure categories.
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConfigReloadWarning {
+    InvalidConfiguration,
+    #[cfg(feature = "postgres-backend")]
+    ProviderActivationFailed,
+    ReloadUnavailable,
+}
+
+impl ConfigError {
+    pub(crate) fn warning(&self) -> ConfigReloadWarning {
+        match self {
+            #[cfg(feature = "postgres-backend")]
+            Self::LiveDefault => ConfigReloadWarning::ProviderActivationFailed,
+            Self::LifecycleClosed => ConfigReloadWarning::ReloadUnavailable,
+            Self::Config(_) | Self::StrictConflict(_) | Self::Vault(_) => {
+                ConfigReloadWarning::InvalidConfiguration
+            }
+        }
+    }
 }
 
 impl From<config::ConfigError> for ConfigError {

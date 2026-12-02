@@ -7,6 +7,7 @@ use crate::uar::{
         manager::{RunManager, StreamEvent},
     },
     security::{claims::UserContext, sidecar_guard::HostAuthenticated},
+    rag::authority::KnowledgeBlocked,
 };
 use axum::{
     Extension, Json, Router,
@@ -147,6 +148,7 @@ struct RunInspection {
     effective_service_binding: Option<serde_json::Value>,
     skill_matching: Option<serde_json::Value>,
     activated_skills: Option<serde_json::Value>,
+    skill_activation_receipts: Option<serde_json::Value>,
     context_reduction: Option<serde_json::Value>,
 }
 
@@ -155,6 +157,7 @@ impl From<crate::uar::domain::runs::Run> for RunInspection {
         Self {
             skill_matching: run.context.get("skill_matching").cloned(),
             activated_skills: run.context.get("activated_skills").cloned(),
+            skill_activation_receipts: run.context.get("skill_activation_receipts").cloned(),
             context_reduction: run.context.get("context_reduction").cloned(),
             run_id: run.run_id,
             agent_id: run.agent_id,
@@ -181,28 +184,35 @@ impl From<crate::uar::domain::runs::Run> for RunInspection {
 async fn list_runs(
     State(RunManagerState(manager)): State<RunManagerState>,
     Extension(user): Extension<UserContext>,
-) -> Json<Vec<RunInspection>> {
-    Json(
-        manager
-            .list_runs_for_context(&user)
-            .await
-            .into_iter()
-            .map(RunInspection::from)
-            .collect(),
-    )
+) -> axum::response::Response {
+    let mut visible = Vec::new();
+    let mut sources = Vec::new();
+    let mut lease = None;
+    for run in manager.list_runs_for_context(&user).await {
+        if manager.authorize_knowledge_batch_item(&user, &run, false, &mut lease).await.is_ok() {
+            if RunManager::run_uses_knowledge(&run) { sources.push(run.clone()); }
+            visible.push(RunInspection::from(run));
+        }
+    }
+    super::run_events::guard_run_json(Json(visible).into_response(), manager, user, sources, lease)
 }
 
 async fn read_run(
     State(RunManagerState(manager)): State<RunManagerState>,
     Extension(user): Extension<UserContext>,
     Path(run_id): Path<String>,
-) -> Result<Json<RunInspection>, StatusCode> {
-    manager
-        .get_run_for_context(&user, &run_id)
-        .await
-        .map(RunInspection::from)
-        .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
+) -> Result<axum::response::Response, super::run_events::PublicRunReadError> {
+    let (run, lease) = super::run_events::checked_public_run(&manager, &user, &run_id).await?;
+    let sources = lease.is_some().then(|| run.clone()).into_iter().collect();
+    Ok(super::run_events::guard_run_json(Json(RunInspection::from(run)).into_response(), manager, user, sources, lease))
+}
+
+pub(crate) fn knowledge_blocked() -> RunApiError {
+    RunApiError {
+        status: StatusCode::FORBIDDEN,
+        code: KnowledgeBlocked::CODE,
+        message: KnowledgeBlocked.to_string(),
+    }
 }
 
 #[derive(Debug)]
@@ -758,7 +768,7 @@ async fn admit_run_inner(
                 message: "caller tools require durable continuation storage".into(),
             })?;
         let owner = user.session_owner_key().map_err(|_| principal_invalid())?;
-        super::client_tools::validate_visible_history(
+        let runs = super::client_tools::history_knowledge_runs(
             store,
             &owner,
             user.tenant_id.as_ref().map(|tenant| tenant.as_str()),
@@ -766,11 +776,14 @@ async fn admit_run_inner(
             client,
         )
         .await
-        .map_err(|error| RunApiError {
-            status: StatusCode::BAD_REQUEST,
-            code: "invalid_client_tool_history",
-            message: error.to_string(),
+        .map_err(|error| {
+            if error.downcast_ref::<KnowledgeBlocked>().is_some() {
+                knowledge_blocked()
+            } else {
+                RunApiError { status: StatusCode::BAD_REQUEST, code: "invalid_client_tool_history", message: error.to_string() }
+            }
         })?;
+        let _lease = state.manager.lease_client_knowledge_runs(&user, &runs).await.map_err(|_| knowledge_blocked())?;
     }
     request.skill_attachments = skill_attachments;
     request.host_instructions = host_instructions;
@@ -1020,55 +1033,56 @@ async fn stream_run(
     Query(params): Query<StreamParams>,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    if manager.get_run_for_context(&user, &run_id).await.is_none() {
-        return StatusCode::NOT_FOUND.into_response();
+    if let Err(error) = super::run_events::checked_public_run(&manager, &user, &run_id).await {
+        return error.into_response();
     }
-    let Some(rx) = manager.subscribe(&run_id).await else {
-        return axum::http::StatusCode::NOT_FOUND.into_response();
+    // Subscribe before reading the ring. A missing producer may still have
+    // committed archive rows; reconnect never starts or resumes execution.
+    let rx = manager.subscribe(&run_id).await;
+    let last_event_id = match headers.get("last-event-id") {
+        None => params.last_event_id,
+        Some(value) => match value.to_str().ok().and_then(|value| value.parse::<u64>().ok()) {
+            Some(id) => Some(id),
+            None => return RunApiError {
+                status: StatusCode::BAD_REQUEST, code: "invalid_event_cursor",
+                message: "Last-Event-ID must be a native event cursor".into(),
+            }.into_response(),
+        },
     };
-
-    let last_event_id = params.last_event_id.or_else(|| {
-        headers
-            .get("last-event-id")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-    });
-
+    let (history, retention, available) = match super::run_events::observer_history(&manager, &user, &run_id).await {
+        Ok(history) => history,
+        Err(status) => return status.into_response(),
+    };
+    let archived = retention == "durable-archive";
     let agui_spec = params.stream_mode.as_deref() == Some("agui_spec");
-    let (replay, replay_max_id, replay_snapshot) = if agui_spec {
-        let full_history = manager
-            .history_since(&run_id, None)
-            .await
-            .unwrap_or_default();
-        let cursor =
-            last_event_id.unwrap_or_else(|| full_history.last().map_or(0, |event| event.id));
-        let mut replay = full_history
-            .iter()
-            .filter(|event| event.id > cursor)
-            .cloned()
-            .collect::<Vec<_>>();
-        if replay
-            .first()
-            .is_some_and(|event| event.id > cursor.saturating_add(1))
-        {
-            replay = vec![unrecoverable_stream_gap(&run_id, cursor)];
-        }
-        let replay_max_id = replay.last().map_or(cursor, |event| event.id);
-        let snapshot = build_agui_replay_snapshot(&run_id, &full_history, cursor);
-        (replay, replay_max_id, Some(snapshot))
-    } else {
-        let replay = manager
-            .history_since(&run_id, last_event_id)
-            .await
-            .unwrap_or_default();
-        let replay_max_id = replay.last().map_or(0, |event| event.id);
-        (replay, replay_max_id, None)
-    };
+    let last = history.last().map_or(0, |event| event.id);
+    let terminal = history.iter().any(is_terminal_stream_event);
+    let cursor = last_event_id.unwrap_or(if agui_spec && !archived && !terminal { last } else { 0 });
+    let replay: Vec<_> = history.iter().filter(|event| event.id > cursor).cloned().collect();
+    let mut previous = cursor;
+    let gap = replay.iter().any(|event| {
+        let expected = previous.checked_add(1);
+        previous = event.id;
+        expected != Some(event.id)
+    });
+    let prefix = &history[..history.partition_point(|event| event.id <= cursor)];
+    let complete_prefix = u64::try_from(prefix.len()).ok() == Some(cursor)
+        && prefix.iter().zip(1_u64..).all(|(event, expected)| event.id == expected);
+    if !available || gap || cursor > last || (agui_spec && !complete_prefix) {
+        return RunApiError {
+            status: StatusCode::CONFLICT, code: "STREAM_GAP",
+            message: "The requested native run history is incomplete".into(),
+        }.into_response();
+    }
+    let replay_max_id = last;
+    let replay_snapshot = agui_spec.then(|| build_agui_replay_snapshot(&run_id, &history, cursor));
+    let projector = super::sse::AguiSpecProjector::from_prefix(if agui_spec { prefix } else { &[] });
 
     let live_manager = Arc::clone(&manager);
+    let live_user = user.clone();
     let live_run_id = run_id.clone();
     let live_stream = async_stream::stream! {
-        let mut rx = rx;
+        let Some(mut rx) = rx.filter(|_| !terminal) else { return; };
         let mut last_id = replay_max_id;
         loop {
             match rx.recv().await {
@@ -1082,7 +1096,7 @@ async fn stream_run(
                     break;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    let Some(recovered) = live_manager.history_since(&live_run_id, Some(last_id)).await else {
+                    let Some(recovered) = live_manager.history_since_for_context(&live_user, &live_run_id, Some(last_id)).await else {
                         yield unrecoverable_stream_gap(&live_run_id, last_id);
                         break;
                     };
@@ -1128,7 +1142,7 @@ async fn stream_run(
         }
     };
 
-    build_sse_response(stream, agui_spec, replay_snapshot).into_response()
+    build_sse_response(stream, agui_spec, replay_snapshot, projector, manager, user, run_id).into_response()
 }
 
 pub(crate) fn unrecoverable_stream_gap(run_id: &str, last_id: u64) -> StreamEvent {
@@ -1240,7 +1254,7 @@ async fn api_tool_approval(
         if !body.approved {
             return match manager.deny_recovered_approval(&record).await {
                 Ok(true) => (StatusCode::OK, Json(serde_json::json!({"resolved":true,"decision":"deny"}))).into_response(),
-                Ok(false) => (StatusCode::CONFLICT, Json(serde_json::json!({"resolved":false,"code":"approval_not_pending"}))).into_response(),
+                Ok(false) => (StatusCode::CONFLICT, Json(serde_json::json!({"resolved":false,"code":"approval_decision_unavailable"}))).into_response(),
                 Err(_) => (StatusCode::SERVICE_UNAVAILABLE, Json(serde_json::json!({"resolved":false,"code":"approval_persistence_unavailable"}))).into_response(),
             };
         }
@@ -1360,12 +1374,18 @@ async fn api_pending_tool_approval(
     let pending = manager
         .pending_approval_for_user(&user.user_id, &run_id)
         .await;
-    Json(serde_json::json!({
+    let (sources, lease) = if pending.is_some() {
+        match super::run_events::checked_public_run(&manager, &user, &run_id).await {
+            Ok((run, lease)) => (vec![run], lease),
+            Err(error) => return error.into_response(),
+        }
+    } else { (Vec::new(), None) };
+    let response = Json(serde_json::json!({
         "version": 1,
         "runId": run_id,
         "pending": pending,
-    }))
-    .into_response()
+    })).into_response();
+    super::run_events::guard_run_json(response, manager, user, sources, lease)
 }
 
 /// GET /api/uar/runs/{run_id}/tool-admission-evidence
@@ -1494,6 +1514,9 @@ struct CheckpointListResponse {
 /// List all persisted checkpoints for a run, ordered by creation time.
 /// Returns 503 if no persistence layer is configured.
 fn checkpoint_resume_api_error(error: anyhow::Error) -> RunApiError {
+    if error.downcast_ref::<KnowledgeBlocked>().is_some() {
+        return knowledge_blocked();
+    }
     if error
         .downcast_ref::<crate::uar::persistence::approval_decisions::ApprovalRecoveryError>()
         .is_some()
@@ -1567,26 +1590,52 @@ async fn list_checkpoints(
         )
         .into_response();
     };
-    let envelopes = match db.list_checkpoint_resumes(&owner, &run_id).await {
+    let mut envelopes = match db.list_checkpoint_resumes(&owner, &run_id).await {
         Ok(envelopes) => envelopes,
         Err(error) => return checkpoint_resume_api_error(error).into_response(),
     };
+    let mut delivery_attempts = std::collections::BTreeSet::new();
+    for row in &envelopes {
+        if row.owner_key != owner || row.source_run_id != run_id {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        if let Err(error) = row.validate() {
+            return checkpoint_resume_api_error(error).into_response();
+        }
+        match row.delivery_attempt() {
+            Ok(Some(attempt)) => { delivery_attempts.insert(attempt); }
+            Ok(None) => {}
+            Err(error) => return checkpoint_resume_api_error(error).into_response(),
+        }
+    }
+    envelopes.retain(|row| !row.delivery_attempt().is_ok_and(|attempt| attempt.is_some()));
     if envelopes.is_empty() && manager.get_run_for_context(&user, &run_id).await.is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let checkpoints = match envelopes
-        .iter()
-        .map(|envelope| envelope.checkpoint())
-        .collect::<anyhow::Result<Vec<_>>>()
-    {
-        Ok(checkpoints) => checkpoints,
-        Err(error) => return checkpoint_resume_api_error(error).into_response(),
-    };
+    let mut lease = None;
+    let mut sources = Vec::new();
+    let mut checkpoints = Vec::with_capacity(envelopes.len());
+    for envelope in &envelopes {
+        let source = match envelope.source_run() {
+            Ok(source) => source,
+            Err(error) => return checkpoint_resume_api_error(error).into_response(),
+        };
+        if manager.authorize_knowledge_batch_item(&user, &source, true, &mut lease).await.is_err() {
+            return super::run_events::PublicReadRefusal::for_run(&manager, &user, &source.run_id).await.into_response();
+        }
+        if RunManager::run_uses_knowledge(&source) { sources.push(source); }
+        match envelope.checkpoint() {
+            Ok(checkpoint) => checkpoints.push(checkpoint),
+            Err(error) => return checkpoint_resume_api_error(error).into_response(),
+        }
+    }
     let execution_restorable = !envelopes.is_empty()
         && envelopes
             .iter()
-            .all(|envelope| envelope.require_restorable_execution().is_ok());
-    Json(CheckpointListResponse {
+            .all(|envelope| envelope.require_restorable_execution().is_ok()
+                && manager.require_installed_checkpoint_execution(envelope).is_ok()
+                && !delivery_attempts.contains(&(envelope.checkpoint_id.clone(), envelope.checkpoint_revision.clone())));
+    let response = Json(CheckpointListResponse {
         run_id,
         checkpoints,
         execution_restorable,
@@ -1598,7 +1647,8 @@ async fn list_checkpoints(
             Some("checkpoint_execution_unavailable")
         },
     })
-    .into_response()
+    .into_response();
+    super::run_events::guard_run_json(response, manager, user, sources, lease)
 }
 
 #[derive(Clone, Deserialize)]
@@ -1921,6 +1971,7 @@ async fn resume_run(
         Ok(envelopes) => envelopes,
         Err(error) => return checkpoint_resume_api_error(error).into_response(),
     };
+    envelopes.retain(|row| !row.delivery_attempt().is_ok_and(|attempt| attempt.is_some()));
     let Some(envelope) = envelopes.pop() else {
         return RunApiError {
             status: StatusCode::NOT_FOUND,
@@ -2205,7 +2256,8 @@ pub(crate) async fn resume_checkpoint_admitted(
         Some(_) => {
             Err(crate::uar::persistence::checkpoint_resume::CheckpointResumeError::Invalid.into())
         }
-        None => envelope.require_restorable_execution(),
+        None => envelope.require_restorable_execution()
+            .and_then(|()| manager.require_installed_checkpoint_execution(&envelope)),
     };
     if let Err(error) = restorable {
         return Err(checkpoint_resume_api_error(error).into_response());

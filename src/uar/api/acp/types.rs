@@ -28,6 +28,9 @@ pub struct JsonRpcResponse {
     pub result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<JsonRpcError>,
+    /// Host-only sources for a buffered run response delivered by the HTTP adapter.
+    #[serde(skip)]
+    pub(crate) knowledge_runs: std::collections::BTreeSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -45,6 +48,7 @@ impl JsonRpcResponse {
             id,
             result: Some(result),
             error: None,
+            knowledge_runs: Default::default(),
         }
     }
     pub fn err(id: Option<Value>, code: i32, message: impl Into<String>) -> Self {
@@ -57,6 +61,7 @@ impl JsonRpcResponse {
                 message: message.into(),
                 data: None,
             }),
+            knowledge_runs: Default::default(),
         }
     }
 }

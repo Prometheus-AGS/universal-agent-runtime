@@ -34,6 +34,7 @@ pub struct AgentNode {
     agent_id_or_url: String,
     history_fork: HistoryForkMode,
     selected_local: bool,
+    configured_remote: bool,
 }
 
 impl AgentNode {
@@ -48,7 +49,16 @@ impl AgentNode {
             agent_id_or_url: agent_id_or_url.into(),
             history_fork: HistoryForkMode::None,
             selected_local: false,
+            configured_remote: false,
         }
+    }
+
+    /// The standalone host has already resolved this peer against its trust configuration.
+    #[cfg(feature = "server")]
+    pub(crate) fn for_configured_peer(agent_id: String, endpoint: String) -> Self {
+        let mut node = Self::new(agent_id, endpoint);
+        node.configured_remote = true;
+        node
     }
 
     /// Execute the registered local target selected by a live-roster router.
@@ -69,7 +79,9 @@ impl AgentNode {
     }
 
     fn is_remote(&self) -> bool {
-        self.agent_id_or_url.starts_with("http://") || self.agent_id_or_url.starts_with("https://")
+        self.configured_remote
+            || self.agent_id_or_url.starts_with("http://")
+            || self.agent_id_or_url.starts_with("https://")
     }
 
     fn output_key(&self) -> String {
@@ -157,6 +169,10 @@ impl AgentNode {
         match outcome.result {
             Some(AgentThreadResult::Completed { output }) => match delegated_contribution(output) {
                 Ok(answer) => {
+                    if self.configured_remote {
+                        state.data.remove("_agent_roster_revision");
+                        state.set("_route", &self.id);
+                    }
                     state.set(&self.output_key(), answer);
                     NodeResult::Continue(state)
                 }
@@ -191,7 +207,7 @@ impl std::fmt::Debug for AgentNode {
     }
 }
 
-const DELEGATED_ANSWER_REASONING_ONLY: &str = "delegated_answer_missing: reasoning_only";
+pub(crate) const DELEGATED_ANSWER_REASONING_ONLY: &str = "delegated_answer_missing: reasoning_only";
 
 /// Why a completed child produced no contribution.
 #[derive(Debug, PartialEq, Eq)]
@@ -293,6 +309,26 @@ impl GraphNode for AgentNode {
                 NodeResult::Error(state, format!("AgentNode '{}' failed: {e}", self.id))
             }
         }
+    }
+}
+
+/// Last node of the installed registered-agent graph. Attribution belongs
+/// to this step and its answer is the input consumed by the host publisher.
+pub(crate) struct DeliverAnswer;
+
+#[async_trait]
+impl GraphNode for DeliverAnswer {
+    fn id(&self) -> &str { "deliver-answer" }
+
+    async fn execute(&self, mut state: GraphState, _ctx: &GraphContext) -> NodeResult {
+        let Some(route) = state.get::<String>("_route") else {
+            return NodeResult::Error(state, "graph_routing_selection_missing".into());
+        };
+        let Some(output) = state.get::<String>("_agent_output_selected-agent") else {
+            return NodeResult::Error(state, "delegation_output_missing".into());
+        };
+        state.set("_delivered_answer", format!("[{route}]\n\n{output}"));
+        NodeResult::Finished(state)
     }
 }
 

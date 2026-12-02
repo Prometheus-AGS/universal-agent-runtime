@@ -25,18 +25,21 @@ impl From<&Skill> for CatalogEntry {
         Self {
             skill_id: single_line(&skill.skill_id),
             title: single_line(&skill.title),
-            source: if skill.provider_id.is_empty() {
-                match skill.origin {
-                    SkillOrigin::Builtin => "builtin",
-                    SkillOrigin::User => "user",
-                }
-                .to_string()
-            } else {
-                single_line(&skill.provider_id)
-            },
+            source: single_line(registered_source(skill)),
             description: single_line(&skill.description),
             suggested: false,
         }
+    }
+}
+
+/// Public provenance of a registered global definition.
+pub(crate) fn registered_source(skill: &Skill) -> &str {
+    if !skill.provider_id.is_empty() {
+        return &skill.provider_id;
+    }
+    match skill.origin {
+        SkillOrigin::Builtin => "builtin",
+        SkillOrigin::User => "user",
     }
 }
 

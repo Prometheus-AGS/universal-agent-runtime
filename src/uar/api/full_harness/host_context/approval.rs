@@ -4,6 +4,7 @@ use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use secrecy::ExposeSecret;
 use serde::Deserialize;
 use serde_json::json;
+use crate::uar::rag::authority::KnowledgeBlocked;
 use super::{ApiError, DelegatedHostContext, FullHarnessApiState, TaskReceipt, UserContext};
 
 #[derive(Deserialize)]
@@ -42,14 +43,29 @@ pub(super) async fn coordinate(context: &DelegatedHostContext, state: &FullHarne
     }
     let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
         .build().map_err(|_| failed("private callback unavailable"))?;
-    let response = client.post(url).headers(headers).json(&json!({
+    let (_, lease) = crate::uar::api::run_events::checked_public_run(&state.authority.manager, user, &receipt.run_id)
+        .await.map_err(|error| {
+            if let Some(refusal) = error.refusal() {
+                ApiError::conflict(refusal.code(), refusal.message(), None, None)
+            } else {
+                ApiError::conflict(KnowledgeBlocked::CODE, KnowledgeBlocked.to_string(), None, None)
+            }
+        })?;
+    let request = client.post(url).headers(headers).json(&json!({
         "version": 1, "contextId": context.receipt.context_id,
         "grantId": context.receipt.grant_id, "runtimeEpoch": context.receipt.runtime_epoch,
         "workspaceId": context.receipt.workspace_id, "workingDirectory": context.working_directory,
         "definition": context.receipt.definition, "binding": context.receipt.binding,
         "taskId": receipt.task_id, "nativeTaskId": receipt.native_task_id, "runId": receipt.run_id,
         "approval": pending, "approved": approved,
-    })).send().await.map_err(|_| failed("POST private approval callback transport failed"))?;
+    }));
+    let request = if lease.is_some() {
+        request.timeout(state.authority.manager.knowledge_handoff_timeout())
+    } else {
+        request
+    };
+    let response = request.send().await.map_err(|_| failed("POST private approval callback transport failed"))?;
+    drop(lease);
     if !response.status().is_success() {
         return Err(failed(&format!("POST private approval callback HTTP {}", response.status().as_u16())));
     }

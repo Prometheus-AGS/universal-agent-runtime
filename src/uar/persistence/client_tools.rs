@@ -43,6 +43,9 @@ pub struct ClientToolContinuation {
     #[serde(default)]
     pub source_settled: bool,
     pub result_batch: Option<BTreeMap<String, Value>>,
+    /// Host run whose projection was committed by the successful continuation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_run_id: Option<String>,
     pub completed_response: Option<Value>,
     pub completed_events: Vec<Value>,
 }
@@ -57,7 +60,7 @@ impl ClientToolContinuation {
     }
     pub fn validate(&self) -> anyhow::Result<()> {
         for id in [&self.owner_key, &self.agent_id, &self.batch_id, &self.protocol, &self.source_run_id]
-            .into_iter().chain(self.tenant_id.iter()).chain(self.session_id.iter()).chain(self.pending_call_ids.iter()) {
+            .into_iter().chain(self.tenant_id.iter()).chain(self.session_id.iter()).chain(self.completed_run_id.iter()).chain(self.pending_call_ids.iter()) {
             anyhow::ensure!(!id.is_empty() && id.trim() == id && !id.chars().any(char::is_control), "invalid_client_tool_identity");
         }
         anyhow::ensure!(self.output_token_cap.is_none_or(|cap| cap > 0), "invalid_client_tool_output_token_cap");
@@ -77,6 +80,8 @@ impl ClientToolContinuation {
             anyhow::ensure!(results.keys().collect::<BTreeSet<_>>() == calls, "client_tool_result_batch_mismatch");
         }
         anyhow::ensure!(self.state == ClientToolContinuationState::Pending || self.source_settled, "client_tool_source_not_settled");
+        anyhow::ensure!(self.completed_run_id.is_none() || self.state == ClientToolContinuationState::Completed,
+            "invalid_client_tool_completion_source");
         match self.state {
             ClientToolContinuationState::Pending => anyhow::ensure!(self.result_batch.is_none() && self.completed_response.is_none() && self.completed_events.is_empty(), "invalid_client_tool_pending"),
             ClientToolContinuationState::Claimed => anyhow::ensure!(self.result_batch.is_some() && self.completed_response.is_none() && self.completed_events.is_empty(), "invalid_client_tool_claim"),
@@ -103,12 +108,14 @@ impl ClientToolContinuation {
         identity.state = self.state.clone();
         identity.result_batch = self.result_batch.clone();
         identity.completed_response = self.completed_response.clone();
+        identity.completed_run_id.clone_from(&self.completed_run_id);
         identity.completed_events = self.completed_events.clone();
         anyhow::ensure!(&identity == self, "client_tool_continuation_binding_conflict");
         anyhow::ensure!(matches!((&self.state, &next.state),
             (ClientToolContinuationState::Pending, ClientToolContinuationState::Claimed) |
             (ClientToolContinuationState::Claimed, ClientToolContinuationState::Completed)), "client_tool_continuation_state_conflict");
         if self.state == ClientToolContinuationState::Claimed {
+            anyhow::ensure!(next.completed_run_id.is_some(), "client_tool_completion_source_required");
             anyhow::ensure!(self.result_batch == next.result_batch, "client_tool_result_batch_conflict");
         }
         Ok(())

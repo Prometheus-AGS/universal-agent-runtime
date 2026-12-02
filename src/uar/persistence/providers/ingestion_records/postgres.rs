@@ -41,6 +41,35 @@ pub(super) async fn discover(store: &PostgresProvider, limit: usize) -> Result<V
     }).collect()
 }
 
+pub(super) async fn schedule(store: &PostgresProvider, limit: usize) -> Result<crate::uar::persistence::ingestion_records::IngestionSchedule> {
+    let rows = sqlx::query("SELECT data, principal, next_attempt_at,
+        FLOOR(EXTRACT(EPOCH FROM statement_timestamp()))::bigint AS cutoff FROM (
+        SELECT j.data,j.next_attempt_at,j.owner_id,j.document_id,true AS principal
+        FROM principal_knowledge_ingestion j JOIN principal_knowledge_bases b ON b.owner_id=j.owner_id AND b.id=j.kb_id
+        WHERE j.state IN ('pending','processing','retryable') AND COALESCE(b.config->'regeneration'->>'state','complete')!='failed'
+        UNION ALL
+        SELECT j.data,j.next_attempt_at,j.owner_id,j.document_id,false AS principal
+        FROM knowledge_ingestion j JOIN knowledge_bases b ON b.owner_id=j.owner_id AND b.id=j.kb_id
+        WHERE j.owner_id='anonymous' AND j.state IN ('pending','processing','retryable')
+        AND COALESCE(b.config->'regeneration'->>'state','complete')!='failed'
+    ) jobs ORDER BY next_attempt_at,owner_id,document_id LIMIT $1")
+        .bind(i64::try_from(limit)?).fetch_all(&store.pool).await?;
+    let mut schedule = crate::uar::persistence::ingestion_records::IngestionSchedule::default();
+    for row in rows {
+        let deadline: i64 = row.try_get("next_attempt_at")?;
+        let cutoff: i64 = row.try_get("cutoff")?;
+        if deadline > cutoff {
+            schedule.observe_future(deadline, cutoff);
+            break;
+        }
+        let job: IngestionJob = serde_json::from_value(row.try_get("data")?)?;
+        job.validate_namespace()?;
+        anyhow::ensure!((job.namespace == KnowledgeNamespace::PrincipalV1) == row.try_get::<bool, _>("principal")?, "ingestion record namespace differs from its table");
+        schedule.jobs.push(job);
+    }
+    Ok(schedule)
+}
+
 pub(super) async fn next_due_at(store: &PostgresProvider) -> Result<Option<i64>> {
     let row = sqlx::query("SELECT MIN(next_attempt_at) AS due_at FROM (SELECT j.next_attempt_at FROM principal_knowledge_ingestion j JOIN principal_knowledge_bases b ON b.owner_id=j.owner_id AND b.id=j.kb_id WHERE j.state IN ('pending','processing','retryable') AND COALESCE(b.config->'regeneration'->>'state','complete')!='failed' AND j.next_attempt_at > EXTRACT(EPOCH FROM clock_timestamp()) UNION ALL SELECT j.next_attempt_at FROM knowledge_ingestion j JOIN knowledge_bases b ON b.owner_id=j.owner_id AND b.id=j.kb_id WHERE j.owner_id='anonymous' AND j.state IN ('pending','processing','retryable') AND COALESCE(b.config->'regeneration'->>'state','complete')!='failed' AND j.next_attempt_at > EXTRACT(EPOCH FROM clock_timestamp())) jobs")
         .fetch_one(&store.pool)
@@ -71,6 +100,14 @@ pub(super) async fn source(store: &PostgresProvider, job: &IngestionJob) -> Resu
 pub(super) async fn transition(store: &PostgresProvider, before: &IngestionJob, after: &IngestionJob) -> Result<bool> {
     let namespace = before.namespace;
     before.validate_transition(after)?;
+    if before.source_freshness != after.source_freshness {
+        // A source transition never changes the index, document stamp, or regeneration state.
+        let changed = sqlx::query(namespace.sql("UPDATE knowledge_ingestion SET data=$5 WHERE owner_id=$1 AND document_id=$2 AND kb_id=$3 AND state='indexed' AND data=$4"))
+            .bind(&before.owner_id).bind(&before.document_id).bind(&before.kb_id)
+            .bind(serde_json::to_value(before)?).bind(serde_json::to_value(after)?)
+            .execute(&store.pool).await?;
+        return Ok(changed.rows_affected() == 1);
+    }
     let mut tx = store.pool.begin().await?;
     let kb = sqlx::query(namespace.sql("SELECT config FROM knowledge_bases WHERE owner_id=$1 AND id=$2 FOR UPDATE"))
         .bind(&before.owner_id).bind(&before.kb_id).fetch_optional(&mut *tx).await?;
@@ -220,7 +257,7 @@ pub(super) async fn search_in_space(store: &PostgresProvider, owner: &str, ids: 
         AND ($5::jsonb IS NULL OR b.config->'indexed_embedding'=$5)
         AND vector_dims(c.embedding)=vector_dims($1))
         SELECT id,owner_id,kb_id,document_id,content,metadata,created_at,1-(embedding <=> $1) AS score
-        FROM eligible WHERE 1-(embedding <=> $1)>=$6 ORDER BY embedding <=> $1 LIMIT $7"))
+        FROM eligible WHERE 1-(embedding <=> $1)>=$6 ORDER BY embedding <=> $1, id LIMIT $7"))
         .bind(pgvector::Vector::from(query.to_vec())).bind(owner).bind(ids.is_none()).bind(selected)
         .bind(space.map(serde_json::to_value).transpose()?).bind(f64::from(min_score)).bind(i64::try_from(limit)?)
         .fetch_all(&store.pool).await?;

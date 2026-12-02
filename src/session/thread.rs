@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
 use crate::llm::{Message, MessageContent, MessageRole, ToolCall};
+use crate::uar::runtime::checkpoint::ProtectedHistoryProvenance;
 
 /// Default session timeout (30 minutes).
 #[allow(dead_code)]
@@ -28,6 +29,7 @@ fn anonymous_session_owner() -> String {
 pub struct Session {
     inner: Arc<SessionInner>,
     history_run: Option<(String, Option<String>)>,
+    history_knowledge: Option<crate::uar::rag::authority::KnowledgeLineage>,
 }
 
 #[derive(Debug)]
@@ -39,6 +41,9 @@ struct SessionInner {
     /// Conversation messages.
     messages: RwLock<Vec<Message>>,
     message_metadata: RwLock<BTreeMap<usize, super::SessionMessageMetadata>>,
+    protected_history: RwLock<Option<ProtectedHistoryProvenance>>,
+    /// True only for the detached checkpoint dialogue. Never deserialized.
+    checkpoint_projection: bool,
     /// Session creation time.
     #[allow(dead_code)]
     created_at: DateTime<Utc>,
@@ -63,9 +68,132 @@ pub struct SessionState {
     pub messages: Vec<Message>,
     #[serde(default)]
     pub message_metadata: BTreeMap<usize, super::SessionMessageMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protected_history: Option<ProtectedHistoryProvenance>,
     pub created_at: String,    // RFC3339
     pub last_activity: String, // RFC3339
     pub system_prompt: Option<String>,
+}
+
+fn protected_prefix_digest(
+    owner: &str,
+    session: &str,
+    messages: &[Message],
+    metadata: &BTreeMap<usize, super::SessionMessageMetadata>,
+    length: usize,
+) -> anyhow::Result<String> {
+    let prefix = messages.get(..length)
+        .ok_or_else(|| anyhow::anyhow!("protected history prefix was shortened"))?;
+    let mut ids = HashSet::new();
+    let mut occurrences = Vec::with_capacity(length);
+    for (index, message) in prefix.iter().enumerate() {
+        let stored = metadata.get(&index);
+        let id = stored.map_or_else(
+            || super::history::legacy_message_id(owner, session, index),
+            |record| record.message_id.clone(),
+        );
+        anyhow::ensure!(!id.is_empty() && ids.insert(id.clone()), "ambiguous protected history identity");
+        occurrences.push((index, stored.is_some(), id, message));
+    }
+    let knowledge = metadata.range(..length).filter(|(_, entry)| entry.knowledge_origin.is_some() || !entry.knowledge.is_empty())
+        .map(|(index, entry)| (index, &entry.run_id, entry.knowledge_origin, &entry.knowledge_run_id, &entry.knowledge)).collect::<Vec<_>>();
+    if knowledge.is_empty() {
+        Ok(crate::uar::runtime::checkpoint::raw_digest(&(owner, session, occurrences)))
+    } else {
+        Ok(crate::uar::runtime::checkpoint::raw_digest(&(owner, session, occurrences, knowledge)))
+    }
+}
+
+fn verify_history_extension(
+    owner: &str,
+    session: &str,
+    committed: &[Message],
+    committed_metadata: &BTreeMap<usize, super::SessionMessageMetadata>,
+    next: &[Message],
+    next_metadata: &BTreeMap<usize, super::SessionMessageMetadata>,
+) -> anyhow::Result<()> {
+    let prefix = protected_prefix_digest(owner, session, committed, committed_metadata, committed.len())?;
+    anyhow::ensure!(protected_prefix_digest(owner, session, next, next_metadata, committed.len())? == prefix,
+        "committed protected history changed");
+    if next.len() > committed.len() {
+        // Detect ID reuse across the committed prefix and the incoming suffix.
+        protected_prefix_digest(owner, session, next, next_metadata, next.len())?;
+    }
+    Ok(())
+}
+
+impl SessionState {
+    pub(crate) fn is_history_protected(&self) -> bool {
+        self.protected_history.is_some()
+    }
+
+    fn enrollment_base_digest(&self) -> anyhow::Result<String> {
+        let mut value = serde_json::to_value(self)?;
+        let fields = value.as_object_mut().ok_or_else(|| anyhow::anyhow!("invalid session state"))?;
+        fields.remove("protected_history");
+        // Session hydration renders equivalent RFC3339 instants in UTC.
+        for (name, timestamp) in [("created_at", &self.created_at), ("last_activity", &self.last_activity)] {
+            let instant = DateTime::parse_from_rfc3339(timestamp)?.with_timezone(&Utc);
+            fields.insert(name.to_owned(), serde_json::Value::String(instant.to_rfc3339()));
+        }
+        Ok(crate::uar::runtime::checkpoint::raw_digest(&value))
+    }
+
+    /// A save must extend every committed occurrence, including appends made after enrollment.
+    pub(crate) fn validate_save_over(&self, committed: Option<&Self>) -> anyhow::Result<()> {
+        let Some(seal) = &self.protected_history else {
+            anyhow::ensure!(!committed.is_some_and(Self::is_history_protected), "protected history save conflict");
+            return Ok(());
+        };
+        let committed = committed.ok_or_else(|| anyhow::anyhow!("protected history base missing"))?;
+        self.verify_protected_prefix(seal)?;
+        anyhow::ensure!(committed.owner_id == self.owner_id && committed.id == self.id,
+            "protected history partition mismatch");
+        let committed_len = committed.messages.len();
+        if let Some(previous) = &committed.protected_history {
+            anyhow::ensure!(previous == seal, "protected history enrollment mismatch");
+        } else {
+            let expected = seal.enrollment_base_sha256.as_ref()
+                .ok_or_else(|| anyhow::anyhow!("protected history enrollment base missing"))?;
+            anyhow::ensure!(committed_len == seal.prefix_len && self.messages.len() == seal.prefix_len
+                && committed.enrollment_base_digest()? == *expected && self.enrollment_base_digest()? == *expected,
+                "protected history enrollment base changed");
+        }
+        anyhow::ensure!(committed_len >= seal.prefix_len, "committed protected history was shortened");
+        verify_history_extension(&self.owner_id, &self.id, &committed.messages, &committed.message_metadata,
+            &self.messages, &self.message_metadata)
+    }
+
+    fn verify_protected_prefix(&self, seal: &ProtectedHistoryProvenance) -> anyhow::Result<()> {
+        seal.validate()?;
+        anyhow::ensure!(seal.owner_id == self.owner_id && seal.session_id == self.id
+            && protected_prefix_digest(&self.owner_id, &self.id, &self.messages,
+                &self.message_metadata, seal.prefix_len)? == seal.prefix_sha256,
+            "protected history prefix mismatch");
+        Ok(())
+    }
+}
+
+impl ProtectedHistoryProvenance {
+    pub(crate) fn for_session(session: &Session, agent_revision: &str, grant_sha256: String) -> anyhow::Result<Self> {
+        let state = session.to_state();
+        anyhow::ensure!(!state.is_history_protected(), "session already has a protected enrollment");
+        let prefix_len = state.messages.len();
+        let prefix_sha256 = protected_prefix_digest(&state.owner_id, &state.id, &state.messages,
+            &state.message_metadata, prefix_len)?;
+        let enrollment_base_sha256 = Some(state.enrollment_base_digest()?);
+        let seal = Self {
+            owner_id: state.owner_id,
+            session_id: state.id,
+            agent_revision: agent_revision.to_owned(),
+            grant_sha256,
+            prefix_len,
+            prefix_sha256,
+            enrollment_base_sha256,
+        };
+        seal.validate()?;
+        Ok(seal)
+    }
 }
 
 /// Atomic result of attempting to seed a host-restored conversation.
@@ -81,6 +209,9 @@ impl Serialize for Session {
         S: Serializer,
     {
         let state = self.to_state();
+        if let Some(seal) = &state.protected_history {
+            state.verify_protected_prefix(seal).map_err(serde::ser::Error::custom)?;
+        }
         state.serialize(serializer)
     }
 }
@@ -91,6 +222,9 @@ impl<'de> Deserialize<'de> for Session {
         D: Deserializer<'de>,
     {
         let state = SessionState::deserialize(deserializer)?;
+        if let Some(seal) = &state.protected_history {
+            state.verify_protected_prefix(seal).map_err(serde::de::Error::custom)?;
+        }
         Ok(Session::from_state(state))
     }
 }
@@ -100,6 +234,7 @@ impl Clone for Session {
         Self {
             inner: Arc::clone(&self.inner),
             history_run: self.history_run.clone(),
+            history_knowledge: self.history_knowledge.clone(),
         }
     }
 }
@@ -123,6 +258,8 @@ impl Session {
                 owner_id,
                 messages: RwLock::new(Vec::new()),
                 message_metadata: RwLock::new(BTreeMap::new()),
+                protected_history: RwLock::new(None),
+                checkpoint_projection: false,
                 created_at: now,
                 last_activity: RwLock::new(now),
                 system_prompt: RwLock::new(None),
@@ -131,6 +268,7 @@ impl Session {
                 activity_generation,
             }),
             history_run: None,
+            history_knowledge: Default::default(),
         }
     }
 
@@ -142,13 +280,18 @@ impl Session {
             owner_id: self.inner.owner_id.clone(),
             messages: messages.clone(),
             message_metadata: metadata.clone(),
+            protected_history: self.protected_history_provenance(),
             created_at: self.inner.created_at.to_rfc3339(),
             last_activity: self.inner.last_activity.read().unwrap().to_rfc3339(),
             system_prompt: self.inner.system_prompt.read().unwrap().clone(),
         }
     }
 
-    pub fn from_state(mut state: SessionState) -> Self {
+    pub fn from_state(state: SessionState) -> Self {
+        Self::from_state_inner(state, false)
+    }
+
+    fn from_state_inner(mut state: SessionState, checkpoint_projection: bool) -> Self {
         let message_count = state.messages.len();
         state
             .message_metadata
@@ -166,6 +309,8 @@ impl Session {
                 owner_id: state.owner_id,
                 messages: RwLock::new(state.messages),
                 message_metadata: RwLock::new(state.message_metadata),
+                protected_history: RwLock::new(state.protected_history),
+                checkpoint_projection,
                 created_at,
                 last_activity: RwLock::new(last_activity),
                 system_prompt: RwLock::new(state.system_prompt),
@@ -174,7 +319,76 @@ impl Session {
                 activity_generation: None,
             }),
             history_run: None,
+            history_knowledge: Default::default(),
         }
+    }
+
+    /// A detached staging session that retains the original durable enrollment.
+    pub(crate) fn detached_copy(&self) -> Self {
+        Self::from_state(self.to_state())
+    }
+
+    /// Create an empty dialogue that will receive the projected checkpoint
+    /// history. The source session and its raw durable prefix remain separate.
+    pub(crate) fn checkpoint_projection(&self) -> Self {
+        let mut state = self.to_state();
+        state.messages.clear();
+        state.system_prompt = None;
+        Self::from_state_inner(state, true)
+    }
+
+    pub(crate) fn protected_history_provenance(&self) -> Option<ProtectedHistoryProvenance> {
+        self.inner.protected_history.read().unwrap().clone()
+    }
+
+    pub(crate) fn verify_protected_prefix(&self, seal: &ProtectedHistoryProvenance) -> anyhow::Result<()> {
+        self.to_state().verify_protected_prefix(seal)
+    }
+
+    pub(crate) fn enroll_protected_history(&self, seal: &ProtectedHistoryProvenance) -> anyhow::Result<()> {
+        let messages = self.inner.messages.read().unwrap();
+        let identities = self.inner.message_metadata.read().unwrap();
+        anyhow::ensure!(protected_prefix_digest(self.owner_id(), self.id(), &messages, &identities,
+            seal.prefix_len)? == seal.prefix_sha256, "protected history prefix changed during enrollment");
+        self.merge_protected_history(Some(seal))
+    }
+
+    /// Publish a committed enrollment only while the cache still holds its exact raw history.
+    pub(crate) fn publish_protected_enrollment(&self, committed: &Self) -> anyhow::Result<()> {
+        let committed = committed.to_state();
+        let seal = committed.protected_history.as_ref()
+            .ok_or_else(|| anyhow::anyhow!("committed protected history enrollment missing"))?;
+        committed.verify_protected_prefix(seal)?;
+        let messages = self.inner.messages.read().unwrap();
+        let metadata = self.inner.message_metadata.read().unwrap();
+        anyhow::ensure!(messages.len() == committed.messages.len(), "protected history enrollment base changed");
+        verify_history_extension(self.owner_id(), self.id(), &committed.messages, &committed.message_metadata,
+            &messages, &metadata)?;
+        self.merge_protected_history(Some(seal))
+    }
+
+    /// A detached rendering may already have redacted content. Carrying the
+    /// restriction does not certify that rendering as a durable source.
+    pub(crate) fn carry_protected_history(&self, seal: &ProtectedHistoryProvenance) -> anyhow::Result<()> {
+        let _messages = self.inner.messages.read().unwrap();
+        self.merge_protected_history(Some(seal))
+    }
+
+    // Called while holding the message lock, so ordinary replacement cannot
+    // publish a stale, unsealed snapshot concurrently with enrollment.
+    fn merge_protected_history(&self, seal: Option<&ProtectedHistoryProvenance>) -> anyhow::Result<()> {
+        let mut current = self.inner.protected_history.write().unwrap();
+        let Some(seal) = seal else {
+            anyhow::ensure!(current.is_none(), "replacement history is missing protected enrollment");
+            return Ok(());
+        };
+        seal.validate()?;
+        anyhow::ensure!(seal.owner_id == self.owner_id() && seal.session_id == self.id(),
+            "protected history partition mismatch");
+        anyhow::ensure!(current.as_ref().is_none_or(|existing| existing == seal),
+            "protected history enrollment mismatch");
+        *current = Some(seal.clone());
+        Ok(())
     }
 
     /// A run-local handle to the same conversation. Concurrent runs never share
@@ -183,6 +397,55 @@ impl Session {
         Self {
             inner: Arc::clone(&self.inner),
             history_run: Some((run_id.to_owned(), client_turn_id)),
+            history_knowledge: self.history_knowledge.clone(),
+        }
+    }
+
+    pub(crate) fn with_knowledge(mut self, knowledge: &crate::uar::rag::authority::KnowledgeLineage) -> Self {
+        self.history_knowledge = Some(knowledge.clone());
+        self
+    }
+
+    pub(crate) fn knowledge_messages(&self) -> Vec<super::SessionMessageMetadata> {
+        let messages = self.inner.messages.read().unwrap();
+        let metadata = self.inner.message_metadata.read().unwrap();
+        messages.iter().enumerate().filter(|(_, message)| message.role != MessageRole::User)
+            .map(|(index, _)| metadata.get(&index).cloned().unwrap_or_else(|| self.unattributed_message(index)))
+            .collect()
+    }
+
+    fn unattributed_message(&self, index: usize) -> super::SessionMessageMetadata {
+        super::SessionMessageMetadata {
+            message_id: super::history::legacy_message_id(self.owner_id(), self.id(), index),
+            run_id: None, client_turn_id: None, created_at: None, status: Default::default(),
+            knowledge: Default::default(), knowledge_origin: None, knowledge_run_id: None,
+        }
+    }
+
+    /// The protected checkpoint stores canonical messages without presentation IDs.
+    /// Keep their original content and associate restored derivatives with the sealed source.
+    pub(crate) fn bind_restored_knowledge(&self, original: &Self, source_run: &str, lineage: &crate::uar::rag::authority::KnowledgeLineage) {
+        let previous = original.to_state();
+        let messages = self.inner.messages.read().unwrap();
+        let mut metadata = self.inner.message_metadata.write().unwrap();
+        let matching_prefix = messages.iter().zip(&previous.messages).take_while(|(restored, saved)|
+            crate::uar::runtime::checkpoint::raw_digest(restored) == crate::uar::runtime::checkpoint::raw_digest(saved)).count();
+        for (index, message) in messages.iter().enumerate() {
+            if index < matching_prefix {
+                if let Some(record) = previous.message_metadata.get(&index) {
+                    metadata.insert(index, record.clone());
+                }
+                continue;
+            }
+            if message.role == MessageRole::User { continue; }
+            let entry = metadata.entry(index).or_insert_with(|| super::SessionMessageMetadata {
+                message_id: super::history::legacy_message_id(self.owner_id(), self.id(), index),
+                run_id: None, client_turn_id: None, created_at: None,
+                status: Default::default(), knowledge: Default::default(), knowledge_origin: Some(super::history::KnowledgeOrigin::HostChecked), knowledge_run_id: None,
+            });
+            entry.knowledge_run_id = Some(source_run.to_owned());
+            entry.knowledge_origin = Some(super::history::KnowledgeOrigin::HostChecked);
+            entry.knowledge.merge(lineage);
         }
     }
 
@@ -203,6 +466,18 @@ impl Session {
     /// Publish protected replacement history without regenerating its persisted IDs.
     /// The host must already have authorized the source history; ownership cannot move.
     pub fn replace_message_history_from(&self, source: &Self) -> anyhow::Result<()> {
+        self.replace_message_history(source, None)
+    }
+
+    /// Publish an admitted A2A turn only if the warm cache still precedes its
+    /// durable base. Hold both history locks through validation and publication.
+    pub(crate) fn publish_a2a_history(&self, base: &Self, source: &Self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.id() == base.id() && self.owner_id() == base.owner_id(),
+            "session_history_partition_mismatch");
+        self.replace_message_history(source, Some(base.to_state()))
+    }
+
+    fn replace_message_history(&self, source: &Self, base: Option<SessionState>) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.id() == source.id() && self.owner_id() == source.owner_id(),
             "session_history_partition_mismatch"
@@ -210,6 +485,20 @@ impl Session {
         let source = source.to_state();
         let mut messages = self.inner.messages.write().unwrap();
         let mut identities = self.inner.message_metadata.write().unwrap();
+        if let Some(base) = base {
+            verify_history_extension(self.owner_id(), self.id(), &messages, &identities,
+                &base.messages, &base.message_metadata)?;
+            verify_history_extension(self.owner_id(), self.id(), &base.messages, &base.message_metadata,
+                &source.messages, &source.message_metadata)?;
+        }
+        if !self.inner.checkpoint_projection && let Some(seal) = &source.protected_history {
+            source.verify_protected_prefix(seal)?;
+            if self.protected_history_provenance().is_some() {
+                verify_history_extension(self.owner_id(), self.id(), &messages, &identities,
+                    &source.messages, &source.message_metadata)?;
+            }
+        }
+        self.merge_protected_history(source.protected_history.as_ref())?;
         *messages = source.messages;
         *identities = source.message_metadata;
         drop(identities);
@@ -332,9 +621,13 @@ impl Session {
         } else {
             Uuid::new_v4().to_string()
         };
+        let knowledge = (message.role != MessageRole::User).then_some(self.history_knowledge.as_ref()).flatten();
         self.add_message_with_metadata(
             message,
             super::SessionMessageMetadata {
+                knowledge: knowledge.cloned().unwrap_or_default(),
+                knowledge_origin: knowledge.map(|_| super::history::KnowledgeOrigin::HostChecked),
+                knowledge_run_id: None,
                 message_id,
                 run_id: self.history_run.as_ref().map(|(run, _)| run.clone()),
                 client_turn_id: self.history_run.as_ref().and_then(|(_, turn)| turn.clone()),
@@ -429,9 +722,25 @@ impl Session {
     /// Seed a cold session under one write lock. Concurrent first turns cannot
     /// both observe an empty session and duplicate the host's history.
     pub fn seed_if_empty(&self, messages: &[Message]) -> SeedOutcome {
+        self.seed_messages(messages, false)
+    }
+
+    pub(crate) fn seed_caller_history_if_empty(&self, messages: &[Message]) -> SeedOutcome {
+        self.seed_messages(messages, true)
+    }
+
+    fn seed_messages(&self, messages: &[Message], caller_supplied: bool) -> SeedOutcome {
         let mut guard = self.inner.messages.write().unwrap();
         if !guard.is_empty() {
             return SeedOutcome::IgnoredWarmSession;
+        }
+        if caller_supplied {
+            let mut metadata = self.inner.message_metadata.write().unwrap();
+            for (index, _) in messages.iter().enumerate().filter(|(_, message)| message.role != MessageRole::User) {
+                let mut entry = self.unattributed_message(index);
+                entry.knowledge_origin = Some(super::history::KnowledgeOrigin::CallerSupplied);
+                metadata.insert(index, entry);
+            }
         }
         guard.extend(messages.iter().cloned());
         let seeded = messages.len();
@@ -448,10 +757,22 @@ impl Session {
             "session_history_partition_mismatch"
         );
         let source = source.to_state();
+        if let Some(seal) = &source.protected_history {
+            source.verify_protected_prefix(seal)?;
+        }
         let mut messages = self.inner.messages.write().unwrap();
         if !messages.is_empty() {
+            if let Some(seal) = &source.protected_history {
+                let metadata = self.inner.message_metadata.read().unwrap();
+                anyhow::ensure!(self.protected_history_provenance().is_some() || messages.len() == source.messages.len(),
+                    "protected history enrollment base changed");
+                verify_history_extension(self.owner_id(), self.id(), &source.messages, &source.message_metadata,
+                    &messages, &metadata)?;
+                self.merge_protected_history(Some(seal))?;
+            }
             return Ok(SeedOutcome::IgnoredWarmSession);
         }
+        self.merge_protected_history(source.protected_history.as_ref())?;
         let count = source.messages.len();
         let mut identities = self.inner.message_metadata.write().unwrap();
         *messages = source.messages;

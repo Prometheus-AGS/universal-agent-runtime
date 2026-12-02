@@ -31,6 +31,7 @@ pub(crate) struct GraphTurnTranscript {
     calls: Vec<ToolCall>,
     outstanding: BTreeMap<String, (usize, String)>,
     caller_handoff: bool,
+    claim_review: Option<std::sync::Arc<super::super::manager::KnowledgeAnswerReview>>,
 }
 
 impl GraphTurnTranscript {
@@ -42,6 +43,7 @@ impl GraphTurnTranscript {
         a2ui: std::sync::Arc<dyn A2uiReplayBackbone>,
         presentations: std::sync::Arc<super::super::presentations::RunPresentationSnapshot>,
         cancellation: tokio_util::sync::CancellationToken,
+        claim_review: Option<std::sync::Arc<super::super::manager::KnowledgeAnswerReview>>,
     ) -> Self {
         Self {
             run_id,
@@ -55,6 +57,7 @@ impl GraphTurnTranscript {
             calls: Vec::new(),
             outstanding: BTreeMap::new(),
             caller_handoff: false,
+            claim_review,
         }
     }
 
@@ -74,7 +77,16 @@ impl GraphTurnTranscript {
             tool_call_id: None,
             tool_calls: (!self.calls.is_empty()).then(|| std::mem::take(&mut self.calls)),
         };
-        self.record(message);
+        if self.claim_review.is_some() && message.tool_calls.is_some() {
+            // The graph's private continuation keeps the original assistant/tool group.
+            let mut public = message.clone();
+            public.content = MessageContent::text(String::new());
+            self.dialogue.add_message(message.clone());
+            self.conversation.add_message(public);
+            self.history.push(message);
+        } else {
+            self.record(message);
+        }
     }
 
     pub(crate) fn has_outstanding_tools(&self) -> bool {
@@ -89,6 +101,12 @@ impl GraphTurnTranscript {
     ) -> anyhow::Result<bool> {
         let run_id = self.run_id.clone();
         let event = match event {
+            NormalizedEvent::MessageDelta { text } if self.claim_review.is_some() => {
+                self.text.push_str(&text);
+                None
+            }
+            NormalizedEvent::ThinkingDelta { .. } | NormalizedEvent::ReasoningDelta { .. }
+            | NormalizedEvent::CitationAdded(_) if self.claim_review.is_some() => None,
             NormalizedEvent::MessageDelta { text } => {
                 self.text.push_str(&text);
                 Some(RuntimeEvent::ChatDelta {
@@ -211,7 +229,22 @@ impl GraphTurnTranscript {
                 self.flush_assistant();
                 Some(RuntimeEvent::ClientToolsRequested { run_id, batch_id, calls })
             }
-            NormalizedEvent::Done => return Ok(true),
+            NormalizedEvent::Done => {
+                if let Some(review) = &self.claim_review
+                    && !self.caller_handoff && self.calls.is_empty() && self.outstanding.is_empty()
+                {
+                    let draft = std::mem::take(&mut self.text);
+                    match review.project(&draft, &self.cancellation).await {
+                        Ok(text) => {
+                            events.emit(RuntimeEvent::ChatDelta { run_id, text_delta: text.clone() }).await;
+                            review.record_graph_answer(&text);
+                            self.text = text;
+                        }
+                        Err(reason) => return Err(review.graph_error(reason)),
+                    }
+                }
+                return Ok(true);
+            }
             // The graph engine owns RuntimeStep numbering. Model wrappers own
             // usage charges; neither counter is reconstructed from UI events.
             _ => None,
@@ -226,6 +259,7 @@ impl GraphTurnTranscript {
         if !self.outstanding.is_empty() && error.is_none() {
             error = Some("Graph model ended with unresolved tool calls".into());
         }
+        if self.claim_review.is_some() && error.is_some() { self.text.clear(); }
         let text = self.text.clone();
         if error.is_some() && (!self.text.is_empty() || !self.calls.is_empty()) {
             let marker = TurnInterrupted {

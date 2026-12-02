@@ -1,8 +1,11 @@
 use crate::uar::domain::events::NormalizedEvent;
-use crate::uar::runtime::manager::StreamEvent;
+use crate::uar::runtime::manager::{RunManager, StreamEvent};
+use super::run_events::PublicReadRefusal;
+use crate::uar::security::claims::UserContext;
+use std::sync::Arc;
 use axum::response::sse::{Event, Sse};
 use futures::{Stream, StreamExt};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -177,12 +180,22 @@ struct AguiSpecFrame {
 }
 
 #[derive(Default)]
-struct AguiSpecProjector {
+pub(crate) struct AguiSpecProjector {
     seen_tool_calls: HashSet<String>,
     pending_tool_args: HashMap<String, Vec<AguiSpecFrame>>,
 }
 
 impl AguiSpecProjector {
+    pub(crate) fn from_prefix(prefix: &[StreamEvent]) -> Self {
+        let mut projector = Self::default();
+        for item in prefix {
+            // Earlier buffered arguments and seen tool calls determine exactly
+            // which frames (and ordinals) the next native event projects.
+            drop(projector.project(&item.event));
+        }
+        projector
+    }
+
     fn project(&mut self, event: &NormalizedEvent) -> Vec<AguiSpecFrame> {
         if let NormalizedEvent::ToolDelta { tool_call_id, .. } = event
             && !self.seen_tool_calls.contains(tool_call_id)
@@ -271,7 +284,7 @@ fn replay_snapshot_events(snapshot: AguiReplaySnapshot) -> Vec<Result<Event, Inf
     let source_id = snapshot.cursor.to_string();
     let mut frames = Vec::new();
     if let Some(state) = snapshot.state {
-        let payload = enrich_agui_spec_payload(
+        let mut payload = enrich_agui_spec_payload(
             "STATE_SNAPSHOT",
             serde_json::json!({
                 "type": "STATE_SNAPSHOT", "profile": "uar.agui/1",
@@ -281,9 +294,9 @@ fn replay_snapshot_events(snapshot: AguiReplaySnapshot) -> Vec<Result<Event, Inf
             &source_id,
             1,
         );
+        payload["eventId"] = serde_json::json!(format!("{source_id}:state-snapshot"));
         frames.push(Ok(Event::default()
             .event("STATE_SNAPSHOT")
-            .id(source_id.clone())
             .data(payload.to_string())));
     } else if let Some(presentation) = snapshot.presentation {
         // An unrelated incomplete state patch must not fabricate a synchronized
@@ -301,10 +314,9 @@ fn replay_snapshot_events(snapshot: AguiReplaySnapshot) -> Vec<Result<Event, Inf
         payload["eventId"] = serde_json::json!(format!("{source_id}:presentation-snapshot"));
         frames.push(Ok(Event::default()
             .event("CUSTOM")
-            .id(source_id.clone())
             .data(payload.to_string())));
     }
-    let payload = enrich_agui_spec_payload(
+    let mut payload = enrich_agui_spec_payload(
         "MESSAGES_SNAPSHOT",
         serde_json::json!({
             "type": "MESSAGES_SNAPSHOT", "profile": "uar.agui/1",
@@ -314,9 +326,9 @@ fn replay_snapshot_events(snapshot: AguiReplaySnapshot) -> Vec<Result<Event, Inf
         &source_id,
         2,
     );
+    payload["eventId"] = serde_json::json!(format!("{source_id}:messages-snapshot"));
     frames.push(Ok(Event::default()
         .event("MESSAGES_SNAPSHOT")
-        .id(source_id)
         .data(payload.to_string())));
     frames
 }
@@ -325,18 +337,10 @@ pub(crate) fn build_sse_response<S>(
     stream: S,
     agui_spec: bool,
     replay_snapshot: Option<AguiReplaySnapshot>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>> + Send>
-where
-    S: Stream<Item = StreamEvent> + Send + 'static,
-{
-    build_sse_response_inner(stream, agui_spec, replay_snapshot, None)
-}
-
-fn build_sse_response_inner<S>(
-    stream: S,
-    agui_spec: bool,
-    replay_snapshot: Option<AguiReplaySnapshot>,
-    cursor_run_id: Option<String>,
+    mut agui_spec_projector: AguiSpecProjector,
+    manager: Arc<RunManager>,
+    user: UserContext,
+    run_id: String,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>> + Send>
 where
     S: Stream<Item = StreamEvent> + Send + 'static,
@@ -347,33 +351,40 @@ where
             .map(replay_snapshot_events)
             .unwrap_or_default(),
     );
-    let mut agui_spec_projector = AguiSpecProjector::default();
     let event_stream = stream.flat_map(move |event| {
+        // A gap is a transport observation without a native event. Browsers
+        // must retain the preceding Last-Event-ID for the next reconnect.
+        if let NormalizedEvent::Error { run_id, code, message } = &event.event
+            && code == "STREAM_GAP"
+        {
+            let (name, data) = if agui_spec {
+                ("CUSTOM", serde_json::json!({"type":"CUSTOM","name":"uar.stream.gap",
+                    "runId":run_id,"value":{"code":code,"message":message}}))
+            } else {
+                ("agui.error", serde_json::json!({"request_id":run_id,"code":code,"message":message}))
+            };
+            return futures::stream::iter(vec![Ok(Event::default().event(name).data(data.to_string()))]);
+        }
         let source_id = event.id.to_string();
         let frames = if agui_spec {
-            agui_spec_projector
-                .project(&event.event)
-                .into_iter()
-                .map(|frame| {
+            let projected = agui_spec_projector.project(&event.event);
+            let count = projected.len();
+            projected.into_iter().enumerate()
+                .map(|(index, frame)| {
                     let payload = enrich_agui_spec_payload(
                         frame.event_name,
                         frame.payload,
                         &source_id,
                         frame.ordinal,
                     );
-                    Ok(Event::default()
-                        .event(frame.event_name)
-                        .id(source_id.clone())
-                        .data(payload.to_string()))
+                    let event = Event::default().event(frame.event_name).data(payload.to_string());
+                    // The browser acknowledges the native cursor only after
+                    // every sibling frame has been delivered.
+                    Ok(if index + 1 == count { event.id(source_id.clone()) } else { event })
                 })
                 .collect()
         } else {
             to_agui_event(&event.event)
-                .or_else(|| {
-                    cursor_run_id
-                        .as_ref()
-                        .map(|run_id| ("uar.cursor", serde_json::json!({"request_id": run_id})))
-                })
                 .map(|(event_name, payload)| {
                     let json = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
                     vec![Ok(Event::default()
@@ -386,8 +397,79 @@ where
         futures::stream::iter(frames)
     });
 
-    Sse::new(snapshot_stream.chain(event_stream))
+    let frames = snapshot_stream.chain(event_stream);
+    let body = guard_public_frames(frames, manager, user, run_id, move |reason| vec![refusal_frame(agui_spec, reason)]);
+    Sse::new(body)
         .keep_alive(axum::response::sse::KeepAlive::new().interval(Duration::from_secs(15)))
+}
+
+pub(crate) fn refusal_frame(agui_spec: bool, reason: PublicReadRefusal) -> Event {
+    let (name, payload) = if agui_spec {
+        ("RUN_ERROR", serde_json::json!({"type":"RUN_ERROR", "code":reason.code(), "message":reason.message()}))
+    } else {
+        ("agui.error", serde_json::json!({"code":reason.code(), "message":reason.message()}))
+    };
+    Event::default().event(name).data(payload.to_string())
+}
+
+pub(crate) fn guard_public_frames<S>(
+    frames: S, manager: Arc<RunManager>, user: UserContext, run_id: String,
+    blocked_frames: impl FnOnce(PublicReadRefusal) -> Vec<Event> + Send,
+) -> impl Stream<Item = Result<Event, Infallible>> + Send
+where
+    S: Stream<Item = Result<Event, Infallible>> + Send,
+{
+    guard_frames(frames, manager, user, FrameSources::Native(run_id), blocked_frames)
+}
+
+pub(crate) fn guard_knowledge_frames<S>(
+    frames: S, manager: Arc<RunManager>, user: UserContext, run_ids: BTreeSet<String>,
+    blocked_frames: impl FnOnce(PublicReadRefusal) -> Vec<Event> + Send,
+) -> impl Stream<Item = Result<Event, Infallible>> + Send
+where
+    S: Stream<Item = Result<Event, Infallible>> + Send,
+{
+    guard_frames(frames, manager, user, FrameSources::Retained(run_ids), blocked_frames)
+}
+
+enum FrameSources {
+    Native(String),
+    Retained(BTreeSet<String>),
+}
+
+/// Authorize the actual transport frame, including projected siblings, frozen
+/// snapshots and lag recovery. A refusal never acknowledges a native cursor.
+fn guard_frames<S>(
+    frames: S, manager: Arc<RunManager>, user: UserContext, sources: FrameSources,
+    blocked_frames: impl FnOnce(PublicReadRefusal) -> Vec<Event> + Send,
+) -> impl Stream<Item = Result<Event, Infallible>> + Send
+where
+    S: Stream<Item = Result<Event, Infallible>> + Send,
+{
+    let guarded = async_stream::stream! {
+        futures::pin_mut!(frames);
+        while let Some(frame) = frames.next().await {
+            let authorization = match &sources {
+                FrameSources::Native(run_id) => super::run_events::checked_public_run(&manager, &user, run_id)
+                    .await.map(|(_, lease)| lease).map_err(|error| error.refusal().unwrap_or(PublicReadRefusal::KnowledgeBlocked)),
+                FrameSources::Retained(ids) => match manager.lease_client_knowledge_runs(&user, ids).await {
+                    Ok(lease) => Ok(lease),
+                    Err(_) => Err(PublicReadRefusal::for_runs(&manager, &user, ids).await),
+                },
+            };
+            match authorization {
+                Ok(lease) => yield (frame, lease),
+                Err(reason) => {
+                    for event in blocked_frames(reason) {
+                        yield (Ok(event), None);
+                    }
+                    break;
+                }
+            }
+        }
+    };
+    // Release at the transport handoff, without retaining a lease while the client is idle.
+    guarded.map(|(frame, _lease)| frame)
 }
 
 pub fn to_agui_event(event: &NormalizedEvent) -> Option<(&'static str, serde_json::Value)> {
@@ -888,8 +970,13 @@ pub fn to_agui_event(event: &NormalizedEvent) -> Option<(&'static str, serde_jso
                 "memory_type": memory_type
             }),
         )),
-        // Runtime step progress is delivered on the `runtime.*` entity bus
-        // (see `to_runtime_entity_event`), not the agui surface.
+        NormalizedEvent::RuntimeStep { run_id, step, kind, graph: Some(graph), tool, observed_at } => Some((
+            "agui.runtime.step",
+            serde_json::json!({
+                "request_id": run_id, "step": step, "status": kind, "graph": graph, "tool": tool, "observed_at": observed_at,
+            }),
+        )),
+        // Legacy linear progress retains its runtime entity bus projection.
         NormalizedEvent::RuntimeStep { .. } => None,
         NormalizedEvent::McpServerStateChanged { run_id, lifecycle } => Some((
             "agui.mcp.state",
@@ -1111,7 +1198,7 @@ pub fn to_runtime_entity_event(
                 "updated_at": chrono::Utc::now().to_rfc3339()
             }),
         )),
-        NormalizedEvent::RuntimeStep { run_id, step, kind } => Some((
+        NormalizedEvent::RuntimeStep { run_id, step, kind, graph, tool, observed_at } => Some((
             "runtime.step",
             serde_json::json!({
                 "type": format!("step_{kind}"),
@@ -1119,7 +1206,9 @@ pub fn to_runtime_entity_event(
                 "run_id": run_id,
                 "step": step,
                 "status": kind,
-                "updated_at": chrono::Utc::now().to_rfc3339()
+                "graph": graph,
+                "tool": tool,
+                "updated_at": observed_at.as_ref().map(chrono::DateTime::to_rfc3339)
             }),
         )),
         NormalizedEvent::BudgetAlert {
@@ -1191,7 +1280,7 @@ mod tests {
                 document_id: Some("doc-1".to_string()),
                 knowledge_base_id: Some("kb-1".to_string()),
                 document_name: "handbook.txt".to_string(),
-                relevance_score: 0.91,
+                relevance_score: Some(0.91),
                 snippet: "grounded content".to_string(),
             }],
         };
@@ -1210,6 +1299,9 @@ mod tests {
             run_id: "run-1".to_string(),
             step: 2,
             kind: "started".to_string(),
+            graph: None,
+            tool: None,
+            observed_at: None,
         };
         let (name, payload) = to_runtime_entity_event(&event).expect("step should map");
         assert_eq!(name, "runtime.step");
@@ -1227,6 +1319,9 @@ mod tests {
             run_id: "run-9".to_string(),
             step: 5,
             kind: "finished".to_string(),
+            graph: None,
+            tool: None,
+            observed_at: None,
         };
         let (name, payload) = to_runtime_entity_event(&event).expect("step should map");
         assert_eq!(name, "runtime.step");

@@ -100,6 +100,14 @@ impl McpPreflight {
         &self.servers
     }
 
+    /// Names with a current prepared generation, without reopening a binding.
+    pub(crate) fn current_server_names(&self) -> BTreeSet<&str> {
+        self.servers
+            .iter()
+            .filter_map(|(name, server)| server.is_current().then_some(name.as_str()))
+            .collect()
+    }
+
     /// Named availability failures to surface in the run's diagnostics.
     pub fn warnings(&self) -> &[McpPreflightWarning] {
         &self.warnings

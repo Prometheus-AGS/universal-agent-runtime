@@ -84,11 +84,13 @@ pub enum OutputCeilingField {
 }
 
 /// Final wire representation whose framing has been proven for counting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireContract {
     /// Liter's generic OpenAI-compatible chat JSON for an explicitly bound
     /// base URL, after stream insertion and `extra_body` merging.
     SyntheticOpenAiCompatibleChatV1,
+    /// The exact wire model whose isolated peer meters the pinned image and JSON.
+    SyntheticImageOpenAiCompatibleChatV1 { wire_model: String },
 }
 
 /// Immutable contract carried to the final production request boundary.
@@ -198,6 +200,14 @@ impl AuxiliaryRequestAllowance {
 }
 
 impl RequestBudgetContract {
+    pub(crate) fn bounded_image_wire_model(&self) -> Option<&str> {
+        match (&self.wire, self.counting) {
+            (WireContract::SyntheticImageOpenAiCompatibleChatV1 { wire_model },
+                SerializedCountingContract::SyntheticImageEnvelopeV1) => Some(wire_model),
+            _ => None,
+        }
+    }
+
     /// Deterministic exact contract for the supported synthetic fixture at
     /// one explicit base URL.
     #[must_use]
@@ -218,6 +228,18 @@ impl RequestBudgetContract {
             output_ceiling: OutputCeilingField::MaxCompletionTokens,
         }
     }
+}
+
+/// An explicit HTTP loopback Chat Completions base. Reject alternate IP
+/// spellings, implicit ports and paths that Liter could reinterpret.
+pub(crate) fn synthetic_image_endpoint(base_url: &str) -> bool {
+    let normalized = base_url.trim_end_matches('/');
+    url::Url::parse(normalized).is_ok_and(|url| {
+        url.as_str() == normalized && url.scheme() == "http" && url.port().is_some()
+            && url.path() == "/v1" && url.username().is_empty() && url.password().is_none()
+            && url.query().is_none() && url.fragment().is_none()
+            && matches!(url.host(), Some(url::Host::Ipv4(ip)) if ip == std::net::Ipv4Addr::LOCALHOST)
+    })
 }
 
 /// Stable, non-secret identity for an explicitly configured endpoint.

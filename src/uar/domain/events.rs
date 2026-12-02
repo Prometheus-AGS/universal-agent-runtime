@@ -168,8 +168,16 @@ pub enum NormalizedEvent {
         run_id: String,
         /// Monotonic per-run step index (the orchestrator iteration number).
         step: u32,
-        /// `started` | `finished`.
+        /// The observed boundary or tool disposition.
         kind: String,
+        /// Absent on historical and ordinary linear iteration events.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        graph: Option<GraphStep>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool: Option<GraphStepTool>,
+        /// Original host observation time, retained across projections and replay.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observed_at: Option<chrono::DateTime<chrono::Utc>>,
     },
     /// A persisted child turn started. Never contains its prompt or history.
     AgentThreadStarted {
@@ -315,11 +323,36 @@ pub struct RunUsage {
     pub model: Option<String>,
 }
 
+/// The host graph invocation that admitted this work.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphStep {
+    pub run_id: String,
+    pub node_id: String,
+    pub iteration: u32,
+}
+
+/// Tool identity and observed state only. Arguments, output and errors stay
+/// on their separate application/receipt paths.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GraphStepTool {
+    pub run_id: String,
+    /// Lowercase SHA-256 of the issuing run ID, one zero byte, then the
+    /// original call ID (UTF-8). A peer journal can reproduce this join.
+    pub call_id: String,
+    /// Captured host descriptor label, absent for denied or unknown calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_thread_id: Option<String>,
+}
+
 /// Content-free lifecycle projection. This is deliberately not a serialized
 /// thread/result: arbitrary model output and backend error text stay private.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentLifecycle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graph: Option<GraphStep>,
     pub root_thread_id: String,
     pub parent_thread_id: String,
     pub child_thread_id: String,
@@ -434,8 +467,9 @@ pub struct RagCitation {
     pub knowledge_base_id: Option<String>,
     /// Human-readable document name (filename, or a fallback label).
     pub document_name: String,
-    /// Retrieval relevance score (0.0-1.0-ish, retriever-dependent).
-    pub relevance_score: f32,
+    /// Score from this retrieval, omitted for evidence restored from an owned checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relevance_score: Option<f32>,
     /// Short snippet of the cited chunk's content, for the hover panel.
     pub snippet: String,
 }

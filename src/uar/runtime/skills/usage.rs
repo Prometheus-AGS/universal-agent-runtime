@@ -1,9 +1,12 @@
-//! Per-request attribution to the skills active when that request began.
+//! Per-request associations for the skills active when a request began.
 
 use crate::normalized::NormalizedEvent;
 
 /// Flushes once on stream completion, failure, or cancellation. Repeated usage
-/// reports within one request replace the previous cumulative report.
+/// reports within one request replace the previous cumulative report. Every
+/// associated skill observes that same whole request. These overlapping series
+/// must not be added to obtain billed usage; each attempt manifest reports
+/// the provider's usage once under its own attempt ID.
 #[derive(Debug)]
 pub struct SkillRequestUsage {
     pub model: String,
@@ -37,6 +40,16 @@ impl SkillRequestUsage {
             ));
         }
     }
+    pub(crate) fn track(mut self, mut stream: crate::llm::ExternalDriverStream) -> crate::llm::ExternalDriverStream {
+        use futures::StreamExt;
+        Box::pin(async_stream::stream! {
+            while let Some(event) = stream.next().await {
+                if let Ok(event) = &event { self.observe(event); }
+                yield event;
+            }
+        })
+    }
+
 }
 
 impl Drop for SkillRequestUsage {
@@ -48,6 +61,8 @@ impl Drop for SkillRequestUsage {
             .cost_tracking
             .then(|| crate::llm::catalog::estimate_cost(&self.model, input, output, cached))
             .flatten();
+        self.skills.sort_unstable();
+        self.skills.dedup();
         for skill_id in &self.skills {
             crate::uar::telemetry::metrics::record_skill_request_usage(
                 skill_id,
@@ -84,9 +99,10 @@ impl crate::llm::LlmDriver for SkillRequestDriver {
         &self,
         mut request: crate::llm::LlmRequest,
     ) -> anyhow::Result<crate::llm::ExternalDriverStream> {
-        use futures::StreamExt;
-        let active = self.context.lock().await.active();
-        let mut usage = SkillRequestUsage::new(
+        let context = self.context.lock().await;
+        context.revalidate().await?;
+        let active = context.active();
+        let usage = SkillRequestUsage::new(
             self.model.clone(),
             active
                 .iter()
@@ -108,19 +124,13 @@ impl crate::llm::LlmDriver for SkillRequestDriver {
                 prefers_xml_envelope: dialect.prefers_xml_envelope(),
                 markdown_averse: dialect.markdown_averse(),
             },
-        );
+        )?;
         request.messages = attached
             .iter()
             .map(|message| serde_json::json!(message))
             .collect();
-        let mut stream = self.inner.stream(request).await?;
-        Ok(Box::pin(async_stream::stream! {
-            while let Some(event) = stream.next().await {
-                if let Ok(event) = &event {
-                    usage.observe(event);
-                }
-                yield event;
-            }
-        }))
+        context.revalidate().await?;
+        drop(context);
+        Ok(usage.track(self.inner.stream(request).await?))
     }
 }

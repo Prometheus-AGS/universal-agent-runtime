@@ -12,7 +12,7 @@ use axum::{
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use crate::uar::persistence::ingestion_records::{IngestionJob, IngestionState, IngestionStoreError};
+use crate::uar::persistence::ingestion_records::{IngestionJob, IngestionState, IngestionStoreError, SourceFreshness};
 use std::{convert::Infallible, sync::Arc};
 
 use crate::uar::{
@@ -186,6 +186,7 @@ pub fn build_router() -> Router<Arc<KnowledgeApiState>> {
             get(stream_ingestion_job),
         )
         .route("/{id}/documents/{doc_id}/retry", post(retry_ingestion))
+        .route("/{id}/documents/{doc_id}/supersede", post(supersede_document))
         .route("/{id}/regeneration", get(get_regeneration).post(begin_regeneration))
         // Search
         .route("/{id}/search", post(search_knowledge_base))
@@ -695,6 +696,39 @@ fn ingestion_gap_event(
         "generation": topic_state.as_ref().map(|state| state.generation),
         "ready": topic_state.as_ref().map(|state| state.ready),
     }).to_string())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SupersedeDocument {
+    source_revision: u64,
+}
+
+/// Mark a specific immutable upload obsolete while retaining its owner-accessible evidence.
+async fn supersede_document(
+    State(state): State<Arc<KnowledgeApiState>>,
+    Extension(user): Extension<UserContext>,
+    Path((kb_id, doc_id)): Path<(String, String)>,
+    Json(request): Json<SupersedeDocument>,
+) -> Result<Json<IngestionJob>, (StatusCode, String)> {
+    let owner = user.session_owner_key().map_err(|error| (StatusCode::UNAUTHORIZED, error.to_string()))?;
+    let before = authorized_ingestion_job(&state, &owner, &kb_id, &doc_id).await?;
+    if request.source_revision != IngestionJob::SOURCE_REVISION {
+        return Err((StatusCode::CONFLICT, "Source revision differs from this upload".into()));
+    }
+    let superseded = SourceFreshness::Superseded { source_revision: request.source_revision };
+    if before.source_freshness == superseded {
+        return Ok(Json(before));
+    }
+    if before.state != IngestionState::Indexed {
+        return Err((StatusCode::CONFLICT, "Source must be indexed before supersession".into()));
+    }
+    let mut after = before.clone();
+    after.source_freshness = superseded;
+    if !state.persistence.transition_ingestion(&before, &after).await.map_err(ingestion_api_error)? {
+        return Err((StatusCode::CONFLICT, "Ingestion changed concurrently".into()));
+    }
+    Ok(Json(after))
 }
 
 /// Retry committed bytes after an operator has corrected the processing configuration.

@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use tracing::{debug, warn};
 
-use crate::llm::{LlmRequest, MessageRole};
+use crate::llm::{ContentPart, LlmRequest, MessageContent, MessageRole};
 use crate::normalized::NormalizedEvent;
 use crate::uar::runtime::graph::types::{GraphContext, GraphNode, GraphState, NodeResult};
 
@@ -120,10 +120,19 @@ impl GraphNode for RouterNode {
                 Ok(history) => history,
                 Err(_) => return NodeResult::Error(state, "graph_routing_history_invalid".into()),
             };
-            let dialogue = crate::uar::runtime::thread::spawn::fork_history(
+            let mut dialogue = crate::uar::runtime::thread::spawn::fork_history(
                 &history,
                 crate::uar::runtime::thread::spawn::HistoryForkMode::Full,
             );
+            if ctx.driver.supplies_typed_graph_media() {
+                // The host inserts the original media as native message parts.
+                // Carry only the text projection in the generated routing prompt.
+                for message in &mut dialogue {
+                    if let MessageContent::Parts { content } = &mut message.content {
+                        content.retain(|part| matches!(part, ContentPart::Text { .. }));
+                    }
+                }
+            }
             let input = serde_json::json!({
                 "candidates": roster.candidates,
                 "dialogue": dialogue,

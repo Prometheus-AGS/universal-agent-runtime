@@ -1,4 +1,6 @@
 use async_trait::async_trait;
+use crate::uar::runtime::tool_admission::HostDispatch;
+use std::sync::{Arc, Mutex};
 
 use super::runner::*;
 use super::types::*;
@@ -10,6 +12,19 @@ pub struct RemoteRunner {
     auth_token: Option<String>,
 }
 
+/// An early HTTP response or a dropped request must also close a body
+/// that the connection driver may still be polling on another task.
+#[derive(Default)]
+struct CommandBody {
+    closed: Arc<Mutex<bool>>,
+}
+
+impl Drop for CommandBody {
+    fn drop(&mut self) {
+        *self.closed.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+    }
+}
+
 impl RemoteRunner {
     #[must_use]
     pub fn new(base_url: String, auth_token: Option<String>) -> Self {
@@ -18,6 +33,56 @@ impl RemoteRunner {
             base_url,
             auth_token,
         }
+    }
+
+    pub(crate) fn guards_command_body(runner: &(dyn SandboxRunner + 'static)) -> bool {
+        HostDispatch::active() && runner.implementation_type() == std::any::TypeId::of::<Self>()
+    }
+
+    pub(crate) async fn record_command_failure(read_only: bool) {
+        let recorded = if !HostDispatch::payload_submitted() {
+            HostDispatch::record_unsubmitted().await
+        } else if !read_only {
+            HostDispatch::record_unknown().await
+        } else {
+            Ok(())
+        };
+        if let Err(error) = recorded {
+            tracing::warn!(%error, "Remote sandbox dispatch disposition could not be recorded");
+        }
+    }
+
+    async fn send_command(
+        &self, method: &str, payload: &impl serde::Serialize,
+        failed: impl FnOnce(reqwest::Error) -> SandboxError,
+    ) -> Result<reqwest::Response, SandboxError> {
+        let request = self.build_request(method);
+        if !HostDispatch::active() {
+            return request.json(payload).send().await.map_err(failed);
+        }
+        let bytes = serde_json::to_vec(payload)
+            .map_err(|_| SandboxError::ExecutionFailed("remote command serialization failed".into()))?;
+        let length = bytes.len();
+        let body = CommandBody::default();
+        let closed = Arc::clone(&body.closed);
+        let frame = HostDispatch::inherit(async move {
+            let mut leases = HostDispatch::leases().await.map_err(std::io::Error::other)?;
+            let closed = closed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *closed { return Err(std::io::Error::other("remote command body is closed")); }
+            for lease in &mut leases { lease.commit(); }
+            HostDispatch::mark_payload_submitted();
+            Ok(bytes)
+        });
+        // Headers can be transmitted before the transport requests a body.
+        // Only this single data frame carries the command, handle or content.
+        let response = request.header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::CONTENT_LENGTH, length.to_string())
+            .body(reqwest::Body::wrap_stream(futures::stream::once(frame))).send().await;
+        drop(body);
+        if !HostDispatch::payload_submitted() {
+            return Err(SandboxError::ExecutionFailed("remote command body was not submitted".into()));
+        }
+        response.map_err(failed)
     }
 
     fn build_request(&self, method: &str) -> reqwest::RequestBuilder {
@@ -89,15 +154,9 @@ impl SandboxRunner for RemoteRunner {
             request: ExecutionRequest,
         }
 
-        let resp = self
-            .build_request("execute")
-            .json(&ExecPayload {
-                sandbox_id: handle.id.clone(),
-                request,
-            })
-            .send()
-            .await
-            .map_err(|_| SandboxError::OutcomeUnknown("remote execute acknowledgment unavailable".into()))?;
+        let resp = self.send_command("execute", &ExecPayload {
+            sandbox_id: handle.id.clone(), request,
+        }, |_| SandboxError::OutcomeUnknown("remote execute acknowledgment unavailable".into())).await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -127,16 +186,9 @@ impl SandboxRunner for RemoteRunner {
         use base64::Engine as _;
         let encoded = base64::engine::general_purpose::STANDARD.encode(content);
 
-        let resp = self
-            .build_request("write_file")
-            .json(&WritePayload {
-                sandbox_id: handle.id.clone(),
-                path: path.to_string(),
-                content_base64: encoded,
-            })
-            .send()
-            .await
-            .map_err(|_| SandboxError::OutcomeUnknown("remote write acknowledgment unavailable".into()))?;
+        let resp = self.send_command("write_file", &WritePayload {
+            sandbox_id: handle.id.clone(), path: path.to_string(), content_base64: encoded,
+        }, |_| SandboxError::OutcomeUnknown("remote write acknowledgment unavailable".into())).await?;
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -160,15 +212,9 @@ impl SandboxRunner for RemoteRunner {
             content_base64: String,
         }
 
-        let resp = self
-            .build_request("read_file")
-            .json(&ReadPayload {
-                sandbox_id: handle.id.clone(),
-                path: path.to_string(),
-            })
-            .send()
-            .await
-            .map_err(|e| SandboxError::FileError(e.to_string()))?;
+        let resp = self.send_command("read_file", &ReadPayload {
+            sandbox_id: handle.id.clone(), path: path.to_string(),
+        }, |error| SandboxError::FileError(error.to_string())).await?;
 
         if !resp.status().is_success() {
             let status = resp.status();

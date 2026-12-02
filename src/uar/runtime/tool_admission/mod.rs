@@ -14,6 +14,9 @@ use uuid::Uuid;
 
 use crate::uar::domain::artifact::AgentArtifact;
 use crate::uar::domain::policy::EffectiveRunPolicy;
+use crate::uar::persistence::tool_admission::SkillDispatchEvidence;
+use crate::uar::rag::authority::{KnowledgeAuthority, KnowledgeBlocked, KnowledgeLease, KnowledgeLineage};
+use crate::uar::runtime::skills::activation::{ActivationContext, SkillActivationInvalidated};
 use crate::uar::tools::descriptor::{ApprovalClass, ToolDescriptor, ToolEffect, ToolSource};
 
 mod approval_class_wire;
@@ -212,18 +215,7 @@ impl ToolAdmissionContext {
             .and_then(|server| descriptor.id.strip_prefix(&format!("{server}::")))
             .unwrap_or(&descriptor.id)
             .to_string();
-        let tool_policy_revision = digest_json(&serde_json::json!({
-            "descriptorId": &descriptor.id,
-            "providerName": &descriptor.provider_name,
-            "source": source_identity(descriptor.source),
-            "server": &descriptor.server,
-            "effect": effect_identity(descriptor.effect),
-            "approval": approval_identity(descriptor.approval_class),
-            "sandboxRequired": descriptor.sandbox_required,
-            "inputSchema": &descriptor.input_schema,
-            "concurrencyKey": &descriptor.concurrency_key,
-            "exposure": format!("{:?}", descriptor.exposure),
-        }));
+        let tool_policy_revision = descriptor_policy_revision(descriptor);
         let resource_revision = digest_json(&serde_json::json!({
             "mountedServerId": &mounted_server_id,
             "nativeToolName": &native_tool_name,
@@ -272,6 +264,7 @@ impl ToolAdmissionContext {
         }));
         PreparedToolInvocation {
             version: TOOL_ADMISSION_PROTOCOL_VERSION,
+            skill_dispatch: Default::default(),
             execution_kind,
             representation_effect: descriptor.effect,
             admission_owner: crate::uar::persistence::tool_admission::AdmissionOwner::PairedHost,
@@ -339,6 +332,9 @@ pub struct EffectBudgetReservationFacts {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PreparedToolInvocation {
+    /// Host-only observation shared by the lease commit and terminal writer.
+    #[serde(skip)]
+    pub(crate) skill_dispatch: Arc<std::sync::OnceLock<SkillDispatchEvidence>>,
     /// Captured descriptor classification; deserialization cannot assert effect safety.
     #[serde(skip, default = "unknown_representation_effect")]
     pub(crate) representation_effect: ToolEffect,
@@ -665,9 +661,51 @@ pub trait HostToolAdmissionPort: Send + Sync + std::fmt::Debug {
     ) -> anyhow::Result<()>;
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("This action was denied before dispatch")]
+pub(crate) struct DispatchDenied;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Tool execution outcome is unknown after dispatch")]
+pub(crate) struct DispatchOutcomeUnknown;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Tool transport closed before submitting the command")]
+pub(crate) struct DispatchNotSubmitted;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Tool admission arguments were withheld before handoff")]
+struct ArgumentsWithheld;
+
+#[derive(Debug, thiserror::Error)]
+#[error("Tool admission argument handoff was not confirmed")]
+struct ArgumentsHandoffUnconfirmed;
+
+const SKILL_INVALIDATED_BEFORE_DISPATCH: u8 = 5;
+const KNOWLEDGE_BLOCKED_BEFORE_DISPATCH: u8 = 6;
+
 #[async_trait]
 pub trait ClaimRevalidator: Send + Sync + std::fmt::Debug {
     async fn revalidate(&self) -> anyhow::Result<()>;
+
+    fn tracks_knowledge(&self) -> bool { false }
+
+    /// Record an inconclusive outcome observed by the trusted admission or execution port.
+    fn observe_unknown_outcome(&self) {}
+
+    /// Check whether the model's arguments can leave for another admission participant.
+    async fn authorize_arguments(&self) -> anyhow::Result<()> { Ok(()) }
+
+    /// Fence the bounded admission-port handoff of the complete arguments.
+    async fn argument_lease(&self) -> anyhow::Result<Option<Box<dyn DispatchLease>>> { Ok(None) }
+
+    /// Observe an explicit, identity-checked denial from the admission owner.
+    async fn observe_host_denial(&self, _: &PreparedToolInvocation) {}
+
+    /// A root decision guard covers commitment and entry into the executor.
+    async fn begin_dispatch(&self, _: &PreparedToolInvocation) -> anyhow::Result<Option<Box<dyn DispatchLease>>> {
+        Ok(None)
+    }
 
     async fn prepare_invocation(&self, _: &PreparedToolInvocation) -> anyhow::Result<bool> {
         self.revalidate().await?;
@@ -676,6 +714,363 @@ pub trait ClaimRevalidator: Send + Sync + std::fmt::Debug {
 
     async fn revalidate_invocation(&self, _: &AdmittedToolInvocation) -> anyhow::Result<()> {
         self.revalidate().await
+    }
+}
+
+/// Source dependencies of model-generated tool arguments, installed by the run host.
+#[derive(Debug, Default)]
+pub(crate) struct KnowledgeDispatchGuard {
+    unknown: std::sync::atomic::AtomicBool,
+    source: std::sync::OnceLock<(KnowledgeAuthority, KnowledgeLineage, bool)>,
+    invalidated: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl KnowledgeDispatchGuard {
+    pub(crate) fn mark_unknown_outcome(&self) {
+        self.unknown.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn unknown_outcome(&self) -> bool {
+        self.unknown.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn bind(&self, authority: KnowledgeAuthority, lineage: KnowledgeLineage, deny_untracked_parent_effect: bool)
+        -> Result<(), KnowledgeBlocked> {
+        self.source.set((authority, lineage, deny_untracked_parent_effect)).map_err(|_| KnowledgeBlocked)
+    }
+
+    fn permitted_source(&self) -> Result<(&KnowledgeAuthority, &KnowledgeLineage), KnowledgeBlocked> {
+        match self.source.get() {
+            Some((authority, lineage, false)) => Ok((authority, lineage)),
+            _ => Err(KnowledgeBlocked),
+        }
+    }
+}
+
+impl DispatchLease for KnowledgeLease {
+    fn commit(&mut self) {}
+}
+
+struct KnowledgeDispatchLease {
+    _lease: KnowledgeLease,
+    committed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DispatchLease for KnowledgeDispatchLease {
+    fn commit(&mut self) {
+        self.committed.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[async_trait]
+impl ClaimRevalidator for KnowledgeDispatchGuard {
+    fn tracks_knowledge(&self) -> bool {
+        self.source.get().is_some_and(|(_, lineage, _)| !lineage.is_empty())
+    }
+
+    fn observe_unknown_outcome(&self) { self.mark_unknown_outcome(); }
+
+    async fn authorize_arguments(&self) -> anyhow::Result<()> {
+        let (authority, lineage) = self.permitted_source()?;
+        Ok(authority.check(lineage).await?)
+    }
+
+    async fn argument_lease(&self) -> anyhow::Result<Option<Box<dyn DispatchLease>>> {
+        let (authority, lineage) = self.permitted_source()?;
+        if lineage.is_empty() { return Ok(None); }
+        Ok(Some(Box::new(authority.lease(lineage).await?)))
+    }
+
+    async fn revalidate(&self) -> anyhow::Result<()> { Ok(()) }
+
+    async fn begin_dispatch(&self, call: &PreparedToolInvocation) -> anyhow::Result<Option<Box<dyn DispatchLease>>> {
+        let (authority, lineage) = self.permitted_source()?;
+        if lineage.is_empty() { return Ok(None); }
+        let invalidated = || self.invalidated.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        anyhow::ensure!(!invalidated().contains(&call.invocation_id), KnowledgeBlocked);
+        let lease = match authority.lease(lineage).await {
+            Ok(lease) => lease,
+            Err(blocked) => {
+                invalidated().insert(call.invocation_id.clone());
+                return Err(blocked.into());
+            }
+        };
+        let committed = CURRENT_DISPATCH.try_with(|scope| scope.as_ref().map(|scope| scope.knowledge_committed.clone()))
+            .ok().flatten().ok_or(KnowledgeBlocked)?;
+        Ok(Some(Box::new(KnowledgeDispatchLease { _lease: lease, committed })))
+    }
+}
+
+/// Run assembly creates tool admission before it can bind the activation context.
+/// A queued adapter must not prolong that context's lifetime.
+#[derive(Debug, Default)]
+pub(crate) struct SkillDispatchGuard {
+    context: std::sync::OnceLock<std::sync::Weak<tokio::sync::Mutex<ActivationContext>>>,
+    invalidated: std::sync::Mutex<std::collections::HashSet<String>>,
+}
+
+impl SkillDispatchGuard {
+    pub(crate) fn bind(&self, context: &Arc<tokio::sync::Mutex<ActivationContext>>) -> anyhow::Result<()> {
+        self.context.set(Arc::downgrade(context)).map_err(|_| SkillActivationInvalidated.into())
+    }
+}
+
+struct SkillDispatchLease {
+    observation: Arc<std::sync::OnceLock<SkillDispatchEvidence>>,
+    binding: Option<SkillDispatchEvidence>,
+}
+
+impl DispatchLease for SkillDispatchLease {
+    fn commit(&mut self) {
+        if let Some(binding) = self.binding.take() {
+            let _ = self.observation.set(binding);
+        }
+    }
+}
+
+#[async_trait]
+impl ClaimRevalidator for SkillDispatchGuard {
+    async fn revalidate(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    async fn begin_dispatch(&self, call: &PreparedToolInvocation) -> anyhow::Result<Option<Box<dyn DispatchLease>>> {
+        let invalidated = || self.invalidated.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        anyhow::ensure!(!invalidated().contains(&call.invocation_id), SkillActivationInvalidated);
+        let context = self.context.get().and_then(std::sync::Weak::upgrade);
+        if let Some(context) = context {
+            let current = context.lock().await;
+            if current.revalidate().await.is_ok() {
+                return Ok(Some(Box::new(SkillDispatchLease {
+                    observation: Arc::clone(&call.skill_dispatch),
+                    binding: Some(current.dispatch_binding(call)),
+                })));
+            }
+        }
+        // A second adapter poll cannot revive this exact unused claim while
+        // its owner releases the grant, even if the skill is later restored.
+        invalidated().insert(call.invocation_id.clone());
+        Err(SkillActivationInvalidated.into())
+    }
+}
+
+// All implementations inherit this identity, including existing third-party
+// adapters. A lookalike tool name cannot opt into a builtin's deferred gate.
+pub(crate) mod native_implementation {
+    pub trait Concrete {
+        fn implementation_type(&self) -> std::any::TypeId where Self: 'static;
+    }
+    impl<T: ?Sized> Concrete for T {
+        fn implementation_type(&self) -> std::any::TypeId where Self: 'static {
+            std::any::TypeId::of::<T>()
+        }
+    }
+}
+
+/// Decision ownership lasts only through local handoff. Remote completion
+/// never holds the root action lock.
+pub trait DispatchLease: Send {
+    fn commit(&mut self);
+}
+
+#[derive(Clone)]
+pub(crate) struct HostDispatch {
+    admitted: AdmittedToolInvocation,
+    host: Arc<dyn HostToolAdmissionPort>,
+    lifecycle: Arc<lifecycle::AdmissionLifecycle>,
+    validators: Vec<Arc<dyn ClaimRevalidator>>,
+    cancellation: tokio_util::sync::CancellationToken,
+    refused: Arc<std::sync::atomic::AtomicU8>,
+    settlement: Arc<tokio::sync::Mutex<()>>,
+    payload_submitted: Arc<std::sync::atomic::AtomicBool>,
+    knowledge_committed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+tokio::task_local! {
+    static CURRENT_DISPATCH: Option<HostDispatch>;
+}
+
+impl HostDispatch {
+    pub(crate) fn tracks_knowledge() -> bool {
+        CURRENT_DISPATCH.try_with(|current| current.as_ref().is_some_and(|current|
+            current.validators.iter().any(|guard| guard.tracks_knowledge()))).unwrap_or(false)
+    }
+
+    /// A check for an intermediate disclosure does not commit the final tool invocation.
+    pub(crate) async fn argument_leases() -> anyhow::Result<Vec<Box<dyn DispatchLease>>> {
+        let Some(current) = CURRENT_DISPATCH.try_with(Clone::clone).ok().flatten() else { return Ok(Vec::new()); };
+        let mut leases = Vec::new();
+        for guard in &current.validators {
+            match guard.argument_lease().await {
+                Ok(Some(lease)) => leases.push(lease),
+                Ok(None) => {}
+                Err(error) if error.is::<KnowledgeBlocked>() => {
+                    if current.settle_unused(KNOWLEDGE_BLOCKED_BEFORE_DISPATCH).await.is_err() {
+                        current.mark_unknown();
+                        return Err(DispatchOutcomeUnknown.into());
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(leases)
+    }
+
+    fn mark_unknown(&self) {
+        self.refused.store(3, std::sync::atomic::Ordering::Release);
+        for guard in &self.validators { guard.observe_unknown_outcome(); }
+    }
+
+    pub(crate) fn active() -> bool {
+        CURRENT_DISPATCH.try_with(Option::is_some).unwrap_or(false)
+    }
+
+    pub(crate) fn mark_payload_submitted() {
+        let _ = CURRENT_DISPATCH.try_with(|current| {
+            if let Some(current) = current {
+                current.payload_submitted.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+    }
+
+    pub(crate) fn payload_submitted() -> bool {
+        CURRENT_DISPATCH.try_with(|current| current.as_ref().is_some_and(|current|
+            current.payload_submitted.load(std::sync::atomic::Ordering::Acquire)
+        )).unwrap_or(false)
+    }
+
+    pub(crate) fn refused() -> bool {
+        CURRENT_DISPATCH.try_with(|current| current.as_ref().is_some_and(|current|
+            current.refused.load(std::sync::atomic::Ordering::Acquire) != 0
+        )).unwrap_or(false)
+    }
+
+    /// The HTTP request owner has sealed its body and observed the handoff
+    /// flag. A failed connection/early response cannot become an application
+    /// error or overwrite a different executor's committed invocation.
+    pub(crate) async fn record_unsubmitted() -> anyhow::Result<()> {
+        let Some(current) = CURRENT_DISPATCH.try_with(Clone::clone).ok().flatten() else { return Ok(()); };
+        match Self::leases().await {
+            Ok(leases) => {
+                drop(leases);
+                current.settle_unused(4).await
+            }
+            Err(error) if error.is::<DispatchDenied>() || error.is::<SkillActivationInvalidated>() || error.is::<KnowledgeBlocked>() => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn settle_unused(&self, confirmed: u8) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        let _settlement = self.settlement.lock().await;
+        match self.refused.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {}
+            Err(1 | 4 | SKILL_INVALIDATED_BEFORE_DISPATCH | KNOWLEDGE_BLOCKED_BEFORE_DISPATCH) => return Ok(()),
+            Err(_) => anyhow::bail!("Undispatched admission release is unconfirmed"),
+        }
+        if let Err(error) = self.lifecycle.retire_undispatched(self.host.as_ref(), &self.admitted).await {
+            if self.validators.iter().any(|guard| guard.tracks_knowledge()) {
+                self.mark_unknown();
+                return Err(DispatchOutcomeUnknown.into());
+            }
+            return Err(error);
+        }
+        self.refused.store(confirmed, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) async fn record_unknown() -> anyhow::Result<()> {
+        let Some(current) = CURRENT_DISPATCH.try_with(Clone::clone).ok().flatten() else { return Ok(()); };
+        current.mark_unknown();
+        current.lifecycle.finish(&current.admitted, AdmissionTerminalOutcome::OutcomeUnknown).await?;
+        current.host.finish(&current.admitted.prepared, &current.admitted.host_receipt.admission_id,
+            AdmissionTerminalOutcome::OutcomeUnknown).await
+    }
+
+    /// Capture only for an explicitly owned adapter task, never for a child turn.
+    pub(crate) fn inherit<F: std::future::Future>(future: F) -> impl std::future::Future<Output = F::Output> {
+        CURRENT_DISPATCH.scope(CURRENT_DISPATCH.try_with(Clone::clone).ok().flatten(), future)
+    }
+
+    async fn acquire(&self) -> anyhow::Result<Vec<Box<dyn DispatchLease>>> {
+        let mut leases = Vec::new();
+        for validator in &self.validators {
+            if let Some(lease) = validator.begin_dispatch(&self.admitted.prepared).await? {
+                leases.push(lease);
+            }
+        }
+        anyhow::ensure!(!self.cancellation.is_cancelled(), DispatchDenied);
+        Ok(leases)
+    }
+
+    pub(crate) async fn leases() -> anyhow::Result<Vec<Box<dyn DispatchLease>>> {
+        let Some(current) = CURRENT_DISPATCH.try_with(Clone::clone).ok().flatten() else { return Ok(Vec::new()); };
+        match current.acquire().await {
+            Ok(leases) => Ok(leases),
+            Err(error) if error.is::<KnowledgeBlocked>() => {
+                use std::sync::atomic::Ordering;
+                if current.knowledge_committed.load(Ordering::Acquire) || current.payload_submitted.load(Ordering::Acquire) {
+                    Self::record_unknown().await?;
+                    return Err(DispatchOutcomeUnknown.into());
+                }
+                if current.settle_unused(KNOWLEDGE_BLOCKED_BEFORE_DISPATCH).await.is_err() {
+                    current.mark_unknown();
+                    return Err(DispatchOutcomeUnknown.into());
+                }
+                Err(error)
+            }
+            Err(error) if error.is::<DispatchDenied>() || error.is::<SkillActivationInvalidated>() => {
+                // The owned worker retires the unused grant even if the
+                // request that scheduled it has already dropped its waiter.
+                let disposition = if error.is::<SkillActivationInvalidated>() {
+                    SKILL_INVALIDATED_BEFORE_DISPATCH
+                } else {
+                    1
+                };
+                current.settle_unused(disposition).await?;
+                Err(error)
+            }
+            Err(error) => {
+                // A prior positive commitment or an identity mismatch is
+                // never evidence that this invocation's effect did not occur.
+                use std::sync::atomic::Ordering;
+                let _ = current.refused.compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) async fn enter<F: std::future::Future>(future: F) -> anyhow::Result<F::Output> {
+        use std::task::Poll;
+        let mut leases = Self::leases().await?;
+        let mut future = std::pin::pin!(CURRENT_DISPATCH.scope(None, future));
+        let first = std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await;
+        for lease in &mut leases { lease.commit(); }
+        drop(leases);
+        Ok(match first { Poll::Ready(value) => value, Poll::Pending => future.await })
+    }
+
+    /// RMCP can wait for queue capacity. A pending submission has not handed
+    /// off a request. Release the lock, then check the decision on every wake.
+    pub(crate) async fn enqueue<T, E>(
+        submission: impl std::future::Future<Output = Result<T, E>>,
+    ) -> anyhow::Result<Result<T, E>> {
+        use std::task::Poll;
+        let mut submission = std::pin::pin!(submission);
+        let mut acquiring = None;
+        std::future::poll_fn(|cx| {
+            let acquire = acquiring.get_or_insert_with(|| Box::pin(Self::leases()));
+            let mut leases = std::task::ready!(acquire.as_mut().poll(cx))?;
+            acquiring = None;
+            match submission.as_mut().poll(cx) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(result) => {
+                    if result.is_ok() { for lease in &mut leases { lease.commit(); } }
+                    Poll::Ready(Ok(result))
+                }
+            }
+        }).await
     }
 }
 
@@ -848,18 +1243,40 @@ impl ToolAdmissionRuntime {
         Arc::new(invocation)
     }
 
+    fn unknown_outcome(&self) -> anyhow::Error {
+        for guard in &self.claim_revalidators { guard.observe_unknown_outcome(); }
+        DispatchOutcomeUnknown.into()
+    }
+
+    /// The paired prepare and claim requests carry the full invocation. Release the
+    /// owner fence before any human wait, tool execution or response stream.
+    async fn release_arguments<T, F: std::future::Future<Output = anyhow::Result<T>>>(&self, handoff: impl FnOnce() -> F) -> anyhow::Result<T> {
+        let mut leases = Vec::new();
+        for guard in &self.claim_revalidators {
+            if let Some(lease) = guard.argument_lease().await.map_err(|error| error.context(ArgumentsWithheld))? {
+                leases.push(lease);
+            }
+        }
+        if leases.is_empty() { return handoff().await; }
+        tokio::time::timeout(std::time::Duration::from_secs(DEFAULT_EFFECT_AUTHORITY_TTL_SECONDS), handoff())
+            .await
+            .map_err(|error| anyhow::Error::new(error).context(ArgumentsHandoffUnconfirmed))?
+            .map_err(|error| error.context(ArgumentsHandoffUnconfirmed))
+    }
+
     /// Allocate correlation under the invocation's trusted admission owner.
     pub async fn prepare_host(
         &self,
         invocation: Arc<PreparedToolInvocation>,
     ) -> anyhow::Result<HostAdmissionPreparation> {
         invocation.validate_authority_envelope()?;
+        for guard in &self.claim_revalidators { guard.authorize_arguments().await?; }
         self.lifecycle.reconcile(&self.context).await?;
         let mut requires_human = false;
         for revalidator in &self.claim_revalidators {
             requires_human |= revalidator.prepare_invocation(&invocation).await?;
         }
-        let mut prepared = self.host.prepare(invocation.clone()).await?;
+        let mut prepared = self.release_arguments(|| self.host.prepare(invocation.clone())).await?;
         if requires_human && prepared.host_disposition == HostAdmissionDisposition::Auto {
             prepared.host_disposition = HostAdmissionDisposition::Ask;
         }
@@ -872,6 +1289,9 @@ impl ToolAdmissionRuntime {
                 && prepared.authority_revision == invocation.authority_revision,
             "Host preparation does not match the prepared invocation"
         );
+        if prepared.host_disposition == HostAdmissionDisposition::Deny {
+            for guard in &self.claim_revalidators { guard.observe_host_denial(&invocation).await; }
+        }
         if let Err(error) = self
             .lifecycle
             .record_prepared(invocation.as_ref(), &prepared)
@@ -904,6 +1324,39 @@ impl ToolAdmissionRuntime {
                 anyhow::anyhow!("tool admission cancellation owner is unavailable: {error}")
             })?;
         Ok(prepared)
+    }
+
+    /// Release an exact claim that the current host has never handed to an executor.
+    pub(crate) async fn retire_undispatched(&self, admitted: &AdmittedToolInvocation) -> anyhow::Result<()> {
+        self.lifecycle.retire_undispatched(self.host.as_ref(), admitted).await.map_err(|_| self.unknown_outcome())
+    }
+
+    /// Bind the actual owned adapter to this invocation. The adapter can wait
+    /// for local preflight before acquiring the root decision at its handoff.
+    pub(crate) async fn dispatch<F: std::future::Future>(
+        &self, admitted: &AdmittedToolInvocation, effect: F,
+    ) -> anyhow::Result<F::Output> {
+        let dispatch = HostDispatch {
+            admitted: admitted.clone(),
+            host: Arc::clone(&self.host),
+            lifecycle: Arc::clone(&self.lifecycle),
+            validators: self.claim_revalidators.clone(),
+            cancellation: self.cancellation.clone(),
+            refused: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            settlement: Arc::new(tokio::sync::Mutex::new(())),
+            payload_submitted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            knowledge_committed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+        let outcome = CURRENT_DISPATCH.scope(Some(dispatch.clone()), effect).await;
+        match dispatch.refused.load(std::sync::atomic::Ordering::Acquire) {
+            0 => Ok(outcome),
+            1 => Err(DispatchDenied.into()),
+            3 => Err(DispatchOutcomeUnknown.into()),
+            4 => Err(DispatchNotSubmitted.into()),
+            SKILL_INVALIDATED_BEFORE_DISPATCH => Err(SkillActivationInvalidated.into()),
+            KNOWLEDGE_BLOCKED_BEFORE_DISPATCH => Err(KnowledgeBlocked.into()),
+            _ => anyhow::bail!("Undispatched admission release is unconfirmed"),
+        }
     }
 
     /// Resolve local governance against the exact host preparation.
@@ -939,6 +1392,21 @@ impl ToolAdmissionRuntime {
         );
         Ok(Some(admitted))
     }
+}
+
+pub(crate) fn descriptor_policy_revision(descriptor: &ToolDescriptor) -> String {
+    digest_json(&serde_json::json!({
+        "descriptorId": &descriptor.id,
+        "providerName": &descriptor.provider_name,
+        "source": source_identity(descriptor.source),
+        "server": &descriptor.server,
+        "effect": effect_identity(descriptor.effect),
+        "approval": approval_identity(descriptor.approval_class),
+        "sandboxRequired": descriptor.sandbox_required,
+        "inputSchema": &descriptor.input_schema,
+        "concurrencyKey": &descriptor.concurrency_key,
+        "exposure": format!("{:?}", descriptor.exposure),
+    }))
 }
 
 fn digest_json(value: &Value) -> String {

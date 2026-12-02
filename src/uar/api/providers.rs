@@ -376,6 +376,7 @@ async fn set_default(
     State(state): State<ProviderApiState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    let _administration = state.registry.administration_guard().await;
     let Some(provider) = state.registry.get(&id).await else {
         return Err((
             StatusCode::NOT_FOUND,

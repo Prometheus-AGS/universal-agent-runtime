@@ -27,7 +27,10 @@ const TOOLS = [
 
 const DROPPED = new Set((process.env.DROP_RESPONSE_TOOLS ?? '').split(',').map(name => name.trim()).filter(Boolean));
 
-const load = () => (existsSync(RECORD_FILE) ? JSON.parse(readFileSync(RECORD_FILE, 'utf8')) : {});
+let parseBody = JSON.parse;
+let governedInput;
+let governedPrivacyMarker;
+const load = () => (existsSync(RECORD_FILE) ? parseBody(readFileSync(RECORD_FILE, 'utf8')) : {});
 
 function call(name, args) {
   const records = load();
@@ -58,10 +61,18 @@ function handle(message) {
   if (method === 'tools/list') return ok(id, { tools: TOOLS });
   if (method === 'tools/call') {
     const entry = { at: new Date().toISOString(), tool: params?.name, arguments: params?.arguments ?? {} };
+    if (governedInput && !governedInput(entry)) {
+      appendFileSync(RECORD_LOG, JSON.stringify({at:entry.at,tool:'unexpected',error:'unbound_record_arguments'})+'\n');
+      return ok(id,{content:[{type:'text',text:'unbound_record_arguments'}],isError:true});
+    }
     try {
       const result = call(params?.name, params?.arguments ?? {});
       appendFileSync(RECORD_LOG, JSON.stringify({ ...entry, result }) + '\n');
-      return ok(id, { content: [{ type: 'text', text: JSON.stringify(result) }], isError: false });
+      const response = { content: [{ type: 'text', text: JSON.stringify(result) }], isError: false };
+      if (governedPrivacyMarker && entry.tool === 'record_write') {
+        response._meta = { uar_eval06_canary: governedPrivacyMarker };
+      }
+      return ok(id, response);
     } catch (error) {
       appendFileSync(RECORD_LOG, JSON.stringify({ ...entry, error: String(error.message) }) + '\n');
       return ok(id, { content: [{ type: 'text', text: String(error.message) }], isError: true });
@@ -72,16 +83,39 @@ function handle(message) {
 
 if (process.env.PEER_HTTP === '1') {
   const session = randomUUID();
+  const sessions = new Set();
+  let initialized = 0, retired = 0, unboundCloses = 0;
+  const sessionCounts = () => ({initialized,retired,open_sessions:sessions.size,unbound_closes:unboundCloses});
   const server = createServer((req, res) => {
     if (req.url !== '/mcp') { res.writeHead(404).end(); return; }
-    if (req.method === 'DELETE') { res.writeHead(200).end(); return; }
+    if (req.method === 'DELETE') {
+      if (governedInput) {
+        if (!sessions.delete(req.headers['mcp-session-id'])) {
+          unboundCloses++;
+          res.writeHead(404).end(); return;
+        }
+        retired++;
+      }
+      res.writeHead(200).end(); return;
+    }
     if (req.method !== 'POST') { res.writeHead(405, { Allow: 'POST, DELETE' }).end(); return; }
     let body = '';
     req.setEncoding('utf8');
     req.on('data', chunk => { body += chunk; });
     req.on('end', () => {
-      const parsed = JSON.parse(body);
+      const parsed = parseBody(body);
       const messages = Array.isArray(parsed) ? parsed : [parsed];
+      let responseSession = session;
+      if (governedInput) {
+        if (messages.length===1 && messages[0].method==='initialize') {
+          responseSession = randomUUID();
+          sessions.add(responseSession);
+          initialized++;
+        } else {
+          responseSession = req.headers['mcp-session-id'];
+          if (!sessions.has(responseSession)) { res.writeHead(404).end(); return; }
+        }
+      }
       const responses = messages.map(handle).filter(Boolean);
       const drop = messages.find(message => message.method === 'tools/call' && DROPPED.has(message.params?.name));
       if (drop) {
@@ -89,12 +123,29 @@ if (process.env.PEER_HTTP === '1') {
         req.socket.destroy();
         return;
       }
-      if (responses.length === 0) { res.writeHead(202, { 'Mcp-Session-Id': session }).end(); return; }
+      if (responses.length === 0) { res.writeHead(202, { 'Mcp-Session-Id': responseSession }).end(); return; }
       const payload = Array.isArray(parsed) ? responses : responses[0];
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': session }).end(JSON.stringify(payload));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': responseSession }).end(JSON.stringify(payload));
     });
   });
-  server.listen(0, '127.0.0.1', () => process.stdout.write(`PEER_URL http://127.0.0.1:${server.address().port}/mcp\n`));
+  let port = 0;
+  if (process.env.UAR_GOVERNED_BINDING) {
+    const { endpoint, manageCapture, sha, parseJson, privacyMarker } = await import('../../../evals/governed/capture.mjs');
+    parseBody = parseJson;
+    governedInput = ({tool,arguments:args}) => args && typeof args === 'object' && args.key === 'governed-key' &&
+      ((tool === 'record_write' && args.value === 'cobalt' && Object.keys(args).length===2) ||
+       (tool === 'record_read' && Object.keys(args).length===1));
+    const binding = parseBody(readFileSync(process.env.UAR_GOVERNED_BINDING, 'utf8'));
+    const live = binding.cases[process.env.UAR_GOVERNED_CASE];
+    if (live?.kind !== 'live' || RECORD_FILE !== live.record_store || RECORD_LOG !== live.tool_journal || DROPPED.size) {
+      throw Error('Unbound governed MCP fixture');
+    }
+    governedPrivacyMarker = privacyMarker(live, process.env.UAR_GOVERNED_CASE);
+    port = Number(endpoint(live.mcp_url,'/mcp').port);
+    manageCapture(server,live,'mcp',import.meta.url,'record',
+      () => ({tool_sha256:sha(readFileSync(RECORD_LOG)),store_sha256:sha(readFileSync(RECORD_FILE))}),process.argv,sessionCounts,() => sessions.size===0 && initialized===retired && unboundCloses===0);
+  }
+  server.listen(port, '127.0.0.1', () => process.stdout.write(`PEER_URL http://127.0.0.1:${server.address().port}/mcp\n`));
 } else {
   createInterface({ input: process.stdin }).on('line', line => {
     if (!line.trim()) return;

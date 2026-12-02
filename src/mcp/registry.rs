@@ -1,3 +1,4 @@
+use crate::uar::runtime::tool_admission::HostDispatch;
 use crate::mcp::config::{
     McpServerEntry, expand_env_map, expand_env_placeholders, expand_env_placeholders_strict,
     expand_from_environment, load_mcp_config,
@@ -59,8 +60,16 @@ pub(crate) fn same_http_origin(left: &Url, right: &Url) -> bool {
         && left.port_or_known_default() == right.port_or_known_default()
 }
 
+fn uses_managed_sandbox(tool: &(dyn NativeTool + 'static)) -> bool {
+    use crate::sandbox::mcp_tools::{SandboxCodeExecTool, SandboxShellExecTool, SandboxFileReadTool, SandboxFileWriteTool};
+    use std::any::TypeId;
+    let implementation = tool.implementation_type();
+    [TypeId::of::<SandboxCodeExecTool>(), TypeId::of::<SandboxShellExecTool>(),
+        TypeId::of::<SandboxFileReadTool>(), TypeId::of::<SandboxFileWriteTool>()].contains(&implementation)
+}
+
 #[async_trait]
-pub trait NativeTool: Send + Sync + std::fmt::Debug {
+pub trait NativeTool: Send + Sync + std::fmt::Debug + crate::uar::runtime::tool_admission::native_implementation::Concrete {
     fn name(&self) -> &'static str;
     fn description(&self) -> &'static str;
     fn schema(&self) -> serde_json::Value;
@@ -347,6 +356,7 @@ impl RegistryAdmission {
         let operation_scope = scope.clone();
         let scope_cancel = scope.as_ref().map(|scope| scope.cancellation_token()).unwrap_or_default();
         let (mut sender, receiver) = tokio::sync::oneshot::channel();
+        let future = HostDispatch::inherit(future);
         let operation = async move {
             let _admission = admission;
             let retained = async {
@@ -2148,7 +2158,10 @@ impl McpRegistry {
         }
         // NativeTool has no cancellation acknowledgement contract. Retain the
         // admitted future until its real result, even if its caller disappears.
-        tool.call_with_context(arguments, context).await
+        if uses_managed_sandbox(tool.as_ref()) {
+            return tool.call_with_context(arguments, context).await;
+        }
+        HostDispatch::enter(tool.call_with_context(arguments, context)).await?
     }
 
     /// Resolve the backing MCP server and raw tool name for a namespaced tool.
@@ -2782,7 +2795,8 @@ impl McpRegistry {
         }
 
         if let Some(tool) = self.native_tools.get(namespaced_tool) {
-            return tool.call(arguments).await;
+            if uses_managed_sandbox(tool.as_ref()) { return tool.call(arguments).await; }
+            return HostDispatch::enter(tool.call(arguments)).await?;
         }
 
         // 1. Lookup server + raw_tool_name
@@ -2841,9 +2855,24 @@ impl McpRegistry {
         let mut interaction_call = service.service().channel().map(|_| ElicitationCallLifetime {
             slot: Arc::clone(&service_slot), completed: false,
         });
+        let guarded = HostDispatch::active();
+        let enqueued = AtomicBool::new(false);
         let res = if dispatched {
             anyhow::ensure!(!cancellation.is_cancelled(), "MCP invocation canceled before dispatch");
-            let request = service.peer().call_tool(call_params);
+            let request = async {
+                if !guarded {
+                    return service.peer().call_tool(call_params).await.map_err(anyhow::Error::from);
+                }
+                let wire_request = rmcp::model::ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(call_params));
+                let accepted = HostDispatch::enqueue(service.peer().send_request_with_option(
+                    wire_request, rmcp::service::PeerRequestOptions::no_options(),
+                )).await??;
+                enqueued.store(true, Ordering::Release);
+                match accepted.await_response().await? {
+                    rmcp::model::ServerResult::CallToolResult(result) => Ok::<_, anyhow::Error>(result),
+                    _ => Err(rmcp::service::ServiceError::UnexpectedResponse.into()),
+                }
+            };
             tokio::pin!(request);
             let budget_result = if let Some(budget) = budget {
                 tokio::select! {
@@ -2859,13 +2888,23 @@ impl McpRegistry {
                 }
             };
             match budget_result {
-                Ok(result) => result.map_err(anyhow::Error::from),
+                Ok(result) => result,
+                Err(()) if HostDispatch::refused() => {
+                    // The queue was refused. Let its owned admission cleanup
+                    // finish even if the original waiter or budget elapsed.
+                    request.await
+                }
+                Err(()) if guarded && !enqueued.load(Ordering::Acquire) => {
+                    // No SDK handoff occurred. Do not drive a waiting submit
+                    // after cancellation, or interrupt another call's transport.
+                    Err(anyhow!("MCP request cancelled before queue admission"))
+                }
                 Err(()) => {
                     // Budget expiry requests local connection cancellation.
                     // Keep the accepted request until the SDK reports its
                     // result or transport failure; never infer remote rollback.
                     begin_service_shutdown(&service_slot);
-                    let result = request.await.map_err(anyhow::Error::from);
+                    let result = request.await;
                     let failures = close_service_slot(&service_slot).await;
                     if !failures.is_empty() {
                         self.admission.failures.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2880,8 +2919,17 @@ impl McpRegistry {
         } else {
             Err(anyhow!("MCP request queue closed before dispatch"))
         };
-        if let Some(guard) = &mut interaction_call { guard.completed = res.is_ok(); }
+        let never_enqueued = guarded && !enqueued.load(Ordering::Acquire);
+        if let Some(guard) = &mut interaction_call { guard.completed = res.is_ok() || never_enqueued; }
         drop(interaction_call);
+        if never_enqueued && res.is_err() {
+            // A refused action cannot trigger an MCP reconnect or another
+            // caller's elicitation shutdown. The owner retains release truth.
+            if HostDispatch::refused() { return Err(crate::uar::runtime::tool_admission::DispatchDenied.into()); }
+            return Err(super::outcome::McpToolFailure {
+                outcome: super::outcome::ToolOutcome::TransportFailed, result: None,
+            }.into());
+        }
         let duration = start.elapsed();
         let success = res
             .as_ref()

@@ -57,6 +57,7 @@ async fn manager_with_run(captured: bool) -> RunManager {
     manager.active_runs.write().await.insert(
         "run".into(),
         RunStreamState {
+            attempts: Default::default(),
             run: Run {
                 run_id: "run".into(),
                 agent_id: "agent".into(),

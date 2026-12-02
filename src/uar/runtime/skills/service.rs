@@ -166,7 +166,7 @@ pub enum SkillContentImportError {
     Persistence(#[source] anyhow::Error),
 }
 
-fn sha256_digest(bytes: &[u8]) -> String {
+pub(super) fn sha256_digest(bytes: &[u8]) -> String {
     let mut encoded = String::from("sha256:");
     for byte in Sha256::digest(bytes) {
         write!(&mut encoded, "{byte:02x}").expect("writing to String cannot fail");
@@ -1098,6 +1098,40 @@ impl SkillService {
     /// Update the matching configuration.
     pub async fn set_matching_config(&self, config: SkillMatchingConfig) {
         *self.matching_config.write().await = config;
+    }
+
+    /// Resolve one currently installed definition at a protected execution boundary.
+    /// The caller supplies the live host registry, before applying its verified
+    /// owner's scoped body and the current run policy.
+    pub(crate) async fn current_activation_skill(
+        live_registry: &Arc<RwLock<SkillRegistry>>,
+        skill_id: &str,
+        agent_id: &str,
+        conversation_id: &str,
+    ) -> anyhow::Result<Skill> {
+        let registry = live_registry.read().await;
+        let mut installed = registry.get(skill_id).filter(|skill| !skill.tombstoned)
+            .cloned().ok_or_else(|| anyhow::anyhow!("skill_activation_definition_unavailable"))?;
+        if registry.has_persistence() {
+            let durable = registry.load_persisted_skill(skill_id).await?
+                .ok_or_else(|| anyhow::anyhow!("skill_activation_definition_unavailable"))?;
+            anyhow::ensure!(durable.skill_id == skill_id && !durable.tombstoned, "skill_activation_definition_unavailable");
+
+            // Durable selection can change without loading a new body. All other
+            // published definition fields must still describe the installed row.
+            installed.enabled = durable.enabled;
+            installed.scoped_config.clone_from(&durable.scoped_config);
+            anyhow::ensure!(serde_json::to_value(&installed)? == serde_json::to_value(&durable)?,
+                "skill_activation_definition_changed");
+            // Database definitions deliberately omit private MCP configuration.
+            // A storage provider which retains it can additionally confirm it.
+            if let Some(config) = &durable.mcp_config {
+                anyhow::ensure!(serde_json::to_value(&installed.mcp_config)? == serde_json::to_value(config)?,
+                    "skill_activation_dependency_changed");
+            }
+        }
+        anyhow::ensure!(installed.enabled_for(Some(agent_id), Some(conversation_id)), "skill_activation_disabled");
+        Ok(installed)
     }
 
     /// Get access to the internal registry.

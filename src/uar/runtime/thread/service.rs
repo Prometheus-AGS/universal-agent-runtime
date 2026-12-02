@@ -66,6 +66,7 @@ pub trait ThreadExecutionHost: Send + Sync {
 }
 
 struct Entry {
+    graph: Option<crate::uar::domain::events::GraphStep>,
     record: PersistedAgentThread,
     confirmed: bool,
     pending: Option<PersistedAgentThread>,
@@ -98,12 +99,30 @@ struct RemoteChild {
     // Monotonic host fact: absence of a current execution alone does not prove
     // the peer was never contacted (completed turns clear that handle).
     execution_admitted: bool,
+    active_turn: Option<ActiveChildPermit>,
+}
+
+impl Entry {
+    fn remote_unconfirmed(&self) -> bool {
+        matches!(&self.target, ChildTarget::Remote(remote) if remote.execution_admitted && !remote.reservation.is_released())
+    }
+
+    fn cancel_disposition(&self) -> AgentThreadResult {
+        if self.remote_unconfirmed() {
+            AgentThreadResult::Failed {
+                code: "remote_cleanup_unconfirmed".into(),
+                message: "Remote child cleanup remains unconfirmed".into(),
+            }
+        } else {
+            AgentThreadResult::Cancelled
+        }
+    }
 }
 
 impl RemoteChild {
     async fn release_if_never_dispatched(&self) -> anyhow::Result<()> {
         if !self.execution_admitted {
-            self.reservation.release_confirmed().await?;
+            self.reservation.release_undispatched().await?;
         }
         Ok(())
     }
@@ -241,6 +260,7 @@ impl ThreadService {
         let (first_turn_handle, first_turn_publisher) = AgentHandle::channel(root.thread.clone())?;
         let root_thread = root.thread.clone();
         let entry = Entry {
+            graph: None,
             record: root,
             confirmed: true,
             pending: None,
@@ -279,14 +299,18 @@ impl ThreadService {
         if !entry.confirmed || entry.pending.is_some() {
             anyhow::bail!("Thread write is unresolved");
         }
-        Ok(Arc::new(AgentToolContext::for_turn(
+        let controls = AgentToolContext::for_turn(
             &entry.record,
             Arc::clone(&entry.policy),
             &entry.original_artifact,
             Arc::new(self.clone()),
             entry.cancellation.clone(),
             self.inner.grant.get().cloned(),
-        )?))
+        )?;
+        Ok(Arc::new(match &entry.graph {
+            Some(graph) => controls.with_graph_events(graph.clone(), Arc::clone(&self.inner.events)),
+            None => controls,
+        }))
     }
 
     /// Obtain root-bound controls after attachment, for the root kernel only.
@@ -318,7 +342,8 @@ impl ThreadService {
             controls.permits("spawn_agent"),
             "Actor root policy denies delegation"
         );
-        self.inner.kernel.remote_budget().admit_tool_durable().await?;
+        // The authenticated actor host already consumed this invocation through
+        // the very same approval/budget gate as graph and model delegation.
         let child = controls.spawn(request).await?;
         let handle = {
             let entries = self.inner.entries.lock().await;
@@ -526,7 +551,7 @@ impl ThreadService {
                 }
                 if !entry.record.thread.status.is_terminal() {
                     let mut next = entry.record.thread.clone();
-                    next.finish_turn(AgentThreadResult::Cancelled)?;
+                    next.finish_turn(entry.cancel_disposition())?;
                     self.persist(entry, next).await?;
                 }
                 entry.worker_running = false;
@@ -551,6 +576,7 @@ impl ThreadService {
         &self,
         operation: impl Future<Output = anyhow::Result<T>> + Send + 'static,
     ) -> anyhow::Result<T> {
+        let operation = crate::uar::runtime::tool_admission::HostDispatch::inherit(operation);
         self.reap_finished().await?;
         let (reply, receiver) = oneshot::channel();
         self.track(async move {
@@ -608,15 +634,25 @@ impl ThreadService {
         entry.record = stored;
         entry.confirmed = true;
         entry.pending = None;
+        if let Some(mut event) = event {
+            use crate::uar::domain::events::NormalizedEvent::*;
+            match &mut event {
+                AgentThreadStarted { lifecycle, .. } | AgentThreadUpdated { lifecycle, .. }
+                | AgentThreadError { lifecycle, .. } | AgentThreadFinished { lifecycle, .. } => {
+                    lifecycle.graph.clone_from(&entry.graph);
+                }
+                _ => {}
+            }
+            self.inner.events.emit(event).await;
+        }
+        // Release waiters after the committed transition has reached the root
+        // stream. The parent node may publish its own outcome immediately.
         let _ = entry.publisher.send(entry.record.thread.clone());
         // Graph delegation consumes the first invocation, not whichever
         // follow-up happens to be latest when its waiter next gets scheduled.
         // Keep this one receipt after later turns replace the ordinary watch.
         if !entry.first_turn_publisher.borrow().status.is_terminal() {
             let _ = entry.first_turn_publisher.send(entry.record.thread.clone());
-        }
-        if let Some(event) = event {
-            self.inner.events.emit(event).await;
         }
         Ok(())
     }
@@ -641,30 +677,57 @@ impl ThreadService {
             let root = self.live_root().await?;
             agent_threads::new_child(&self.inner.root.owner_id, &next, &edge, parent, &root)?
         };
-        entry.pending = Some(expected.clone());
+        let creating = !entry.confirmed;
         let result = if entry.confirmed {
+            entry.pending = Some(expected.clone());
             self.inner
                 .persistence
                 .update_agent_thread(&self.inner.root.owner_id, entry.record.revision, &next)
                 .await
         } else {
-            let reservation = entry
-                .reservation
-                .as_mut()
+            let reservation = entry.reservation.as_mut()
                 .ok_or_else(|| anyhow::anyhow!("Child reservation missing"))?;
+            // Keep denial ordered through this store's creation response.
+            // An uncertain response owns its original intent and cannot start
+            // a replacement registration. Publication and workers follow release.
+            let mut leases = crate::uar::runtime::tool_admission::HostDispatch::leases().await?;
+            entry.pending = Some(expected.clone());
             reservation.begin_persistence();
-            self.inner
-                .persistence
-                .create_agent_child(&self.inner.root.owner_id, &next, &edge)
-                .await
+            for lease in &mut leases { lease.commit(); }
+            let create = self.inner.persistence.create_agent_child(&self.inner.root.owner_id, &next, &edge);
+            let result = if crate::uar::runtime::tool_admission::HostDispatch::tracks_knowledge() {
+                let timeout = std::time::Duration::from_secs(crate::uar::runtime::tool_admission::DEFAULT_EFFECT_AUTHORITY_TTL_SECONDS);
+                tokio::time::timeout(timeout, create).await.unwrap_or_else(|_| {
+                    Err(crate::uar::runtime::tool_admission::DispatchOutcomeUnknown.into())
+                })
+            } else {
+                create.await
+            };
+            drop(leases);
+            if result.as_ref().is_err_and(|error| error.is::<crate::uar::runtime::tool_admission::DispatchOutcomeUnknown>()) {
+                // The pending record and reservation retain the exact write identity for
+                // reconciliation. Another call or an unbounded read cannot establish zero effects.
+                let timeout = std::time::Duration::from_secs(crate::uar::runtime::tool_admission::DEFAULT_EFFECT_AUTHORITY_TTL_SECONDS);
+                let _recorded = tokio::time::timeout(timeout, crate::uar::runtime::tool_admission::HostDispatch::record_unknown()).await;
+                return Err(crate::uar::runtime::tool_admission::DispatchOutcomeUnknown.into());
+            }
+            result
         };
-        match result {
+        let settlement = match result {
             Ok(stored) if stored == expected => self.publish(entry, stored).await,
-            Ok(_) => anyhow::bail!("Thread store returned a different transition"),
+            Ok(_) => Err(anyhow::anyhow!("Thread store returned a different transition")),
             Err(error) => self.confirm(entry).await.map_err(|read_error| {
                 error.context(format!("Thread write remains unresolved: {read_error}"))
             }),
+        };
+        if creating && settlement.is_err() && entry.pending.is_some() {
+            let recorded = crate::uar::runtime::tool_admission::HostDispatch::record_unknown().await;
+            if crate::uar::runtime::tool_admission::HostDispatch::tracks_knowledge() {
+                return Err(crate::uar::runtime::tool_admission::DispatchOutcomeUnknown.into());
+            }
+            recorded?;
         }
+        settlement
     }
 
     async fn spawn_inner(
@@ -723,6 +786,7 @@ impl ThreadService {
             .cancellation
             .clone();
         let entry = Entry {
+            graph: scope.graph.clone(),
             record: PersistedAgentThread {
                 thread: child.clone(),
                 revision: 0,
@@ -823,6 +887,10 @@ impl ThreadService {
             .kernel
             .remote_budget()
             .reserve_remote(&requested_budgets).await?;
+        if let Err(error) = budget_reservation.bind_child(&child.thread_id) {
+            budget_reservation.release_undispatched().await?;
+            return Err(error);
+        }
         let presentation_negotiation = self.inner.kernel.remote_presentation_negotiation(&policy);
         let contract = crate::uar::api::a2a::contract::UarDelegationContract {
             version: crate::uar::api::a2a::contract::UAR_DELEGATION_CONTRACT_VERSION,
@@ -843,21 +911,22 @@ impl ThreadService {
             presentation_negotiation,
         };
         if let Err(error) = contract.validate() {
-            budget_reservation.release_confirmed().await?;
+            budget_reservation.release_undispatched().await?;
             return Err(error);
         }
         let contract_digest = match contract.digest() {
             Ok(digest) => digest,
             Err(error) => {
-                budget_reservation.release_confirmed().await?;
+                budget_reservation.release_undispatched().await?;
                 return Err(error);
             }
         };
         if let Err(error) = budget_reservation.bind_contract(contract_digest).await {
-            budget_reservation.release_confirmed().await?;
+            budget_reservation.release_undispatched().await?;
             return Err(error);
         }
         let entry = Entry {
+            graph: scope.graph.clone(),
             record: PersistedAgentThread {
                 thread: child.clone(),
                 revision: 0,
@@ -882,6 +951,7 @@ impl ThreadService {
                 reservation: budget_reservation,
                 execution: None,
                 execution_admitted: false,
+                active_turn: None,
             }),
             graph_caller_capture: None,
         };
@@ -920,9 +990,24 @@ impl ThreadService {
     ) -> anyhow::Result<()> {
         let service = self.clone();
         let thread_id = entry.record.thread.thread_id.clone();
-        self.track(async move {
-            service.run_child(thread_id, messages, permit).await;
-        })?;
+        // An unconfirmed peer can still be executing after the local worker
+        // returns. Its concurrency slot belongs to the root until settlement.
+        let local_permit = match &mut entry.target {
+            ChildTarget::Local => Some(permit),
+            ChildTarget::Remote(remote) => {
+                anyhow::ensure!(remote.active_turn.is_none(), "Remote child turn remains unresolved");
+                remote.active_turn = Some(permit);
+                None
+            }
+        };
+        if let Err(error) = self.track(async move {
+            service.run_child(thread_id, messages, local_permit).await;
+        }) {
+            if let ChildTarget::Remote(remote) = &mut entry.target {
+                remote.active_turn.take();
+            }
+            return Err(error);
+        }
         entry.worker_running = true;
         Ok(())
     }
@@ -931,7 +1016,7 @@ impl ThreadService {
         &self,
         thread_id: String,
         mut messages: Vec<Message>,
-        _permit: ActiveChildPermit,
+        _local_permit: Option<ActiveChildPermit>,
     ) {
         loop {
             let outcome = self.run_turn(&thread_id, messages).await;
@@ -949,8 +1034,8 @@ impl ThreadService {
                 }
                 if entry.pending.is_none() && !entry.record.thread.status.is_terminal() {
                     let mut next = entry.record.thread.clone();
-                    let result = if entry.cancellation.is_cancelled() {
-                        AgentThreadResult::Cancelled
+                    let result = if entry.cancellation.is_cancelled() || entry.remote_unconfirmed() {
+                        entry.cancel_disposition()
                     } else {
                         AgentThreadResult::Failed {
                             code: "child_turn_rejected".into(),
@@ -966,11 +1051,21 @@ impl ThreadService {
                         tracing::error!(%thread_id, %error, "Child failure transition remains unresolved");
                     }
                 }
+                if let ChildTarget::Remote(remote) = &mut entry.target
+                    && (remote.execution.is_none() || remote.reservation.is_released()) {
+                    remote.active_turn.take();
+                }
+                return;
+            }
+            if matches!(&entry.target, ChildTarget::Remote(remote) if remote.execution.is_some()) {
                 return;
             }
             if entry.cancellation.is_cancelled()
                 || !entry.mailbox.iter().any(|message| message.trigger_turn)
             {
+                if let ChildTarget::Remote(remote) = &mut entry.target {
+                    remote.active_turn.take();
+                }
                 return;
             }
             // Retain the same child slot while draining accepted triggers.
@@ -1052,7 +1147,7 @@ impl ThreadService {
                         "Remote child has an unresolved prior operation"
                     );
                     let message = crate::uar::api::a2a::types::Message::user_text(content);
-                    let execution = match &entry.record.thread.remote {
+                    let mut execution = match &entry.record.thread.remote {
                         Some(binding) => {
                             anyhow::ensure!(
                                 binding.target_instance_id == remote.peer.instance_id
@@ -1076,6 +1171,7 @@ impl ThreadService {
                             &entry.cancellation,
                         )?,
                     };
+                    execution.bind_send_reservation(&remote.reservation);
                     let execution = Arc::new(Mutex::new(execution));
                     remote.execution_admitted = true;
                     remote.execution = Some(Arc::clone(&execution));
@@ -1188,12 +1284,20 @@ impl ThreadService {
                             }
                         }
                     }
-                    Err(crate::uar::api::a2a::task_execution::A2AExecutionError::NotStarted) => {
+                    Err(crate::uar::api::a2a::task_execution::A2AExecutionError::NotStarted)
+                        if execution.lock().await.cleanup_confirmed() => {
+                        reservation.release_undispatched().await?;
                         (AgentThreadResult::Cancelled, true, true)
+                    }
+                    Err(crate::uar::api::a2a::task_execution::A2AExecutionError::NotDispatched)
+                        if execution.lock().await.cleanup_confirmed() => {
+                        reservation.release_undispatched().await?;
+                        (AgentThreadResult::Failed { code: "remote_message_undispatched".into(),
+                            message: "Remote child message was not dispatched".into() }, true, true)
                     }
                     Err(crate::uar::api::a2a::task_execution::A2AExecutionError::UnsupportedPeer(message))
                         if execution.lock().await.cleanup_confirmed() => {
-                        reservation.release_confirmed().await?;
+                        reservation.release_undispatched().await?;
                         (AgentThreadResult::Failed { code: "remote_streaming_unsupported".into(), message }, true, true)
                     }
                     Err(error) => {
@@ -1275,8 +1379,8 @@ impl ThreadService {
             }
             if !entry.record.thread.status.is_terminal() {
                 let mut next = entry.record.thread.clone();
-                next.finish_turn(if entry.cancellation.is_cancelled() {
-                    AgentThreadResult::Cancelled
+                next.finish_turn(if entry.cancellation.is_cancelled() || entry.remote_unconfirmed() {
+                    entry.cancel_disposition()
                 } else {
                     AgentThreadResult::Failed {
                         code: "child_not_started".into(),
@@ -1406,6 +1510,7 @@ impl ThreadService {
         )?;
         let previous_mailbox = entry.mailbox.clone();
         let previous_sequence = entry.sequence;
+        let mut leases = crate::uar::runtime::tool_admission::HostDispatch::leases().await?;
         entry.sequence = sequence;
         entry.mailbox.push_back(message.clone());
         if let Some(permit) = permit {
@@ -1416,6 +1521,7 @@ impl ThreadService {
                 return Err(error);
             }
         }
+        for lease in &mut leases { lease.commit(); }
         Ok(message)
     }
 
@@ -1465,12 +1571,12 @@ impl ThreadService {
                             Ok(usage) => match reservation.record_cumulative(usage).await {
                                 Ok(()) => reservation.release_confirmed().await,
                                 Err(error) => {
-                                    reservation.charge_reserved_capacity().await?;
+                                    reservation.retain_unknown_usage()?;
                                     Err(error)
                                 }
                             },
                             Err(error) => {
-                                reservation.charge_reserved_capacity().await?;
+                                reservation.retain_unknown_usage()?;
                                 Err(anyhow::anyhow!(
                                     "Remote usage receipt was unavailable; unresolved liability retained: {error}"
                                 ))
@@ -1479,11 +1585,12 @@ impl ThreadService {
                     }
                 }
                 Err(crate::uar::api::a2a::task_execution::A2AExecutionError::NotStarted
+                    | crate::uar::api::a2a::task_execution::A2AExecutionError::NotDispatched
                     | crate::uar::api::a2a::task_execution::A2AExecutionError::UnsupportedPeer(_))
                     if execution.cleanup_confirmed() =>
                 {
                     if !reservation.is_released() {
-                        reservation.release_confirmed().await?;
+                        reservation.release_undispatched().await?;
                     }
                     Ok(())
                 }
@@ -1492,7 +1599,8 @@ impl ThreadService {
             }
         };
         let mut entries = self.inner.entries.lock().await;
-        if let Some(entry) = entries.get_mut(thread_id)
+        if usage_status.is_ok() && reservation.is_released()
+            && let Some(entry) = entries.get_mut(thread_id)
             && let ChildTarget::Remote(remote) = &mut entry.target
             && remote
                 .execution
@@ -1500,6 +1608,7 @@ impl ThreadService {
                 .is_some_and(|stored| Arc::ptr_eq(stored, &execution))
         {
             remote.execution = None;
+            remote.active_turn.take();
         }
         usage_status
     }
@@ -1523,7 +1632,7 @@ impl AgentThreadHost for ThreadService {
         request: AgentSpawnRequest,
     ) -> anyhow::Result<AgentThread> {
         let service = self.clone();
-        let scope = scope.clone();
+        let scope = scope.for_spawn();
         self.tracked(async move { service.spawn_inner(scope, request, None).await })
             .await
     }
@@ -1535,7 +1644,7 @@ impl AgentThreadHost for ThreadService {
         capture: GraphCallerTurnCapture,
     ) -> anyhow::Result<AgentThread> {
         let service = self.clone();
-        let scope = scope.clone();
+        let scope = scope.for_spawn();
         self.tracked(async move { service.spawn_inner(scope, request, Some(capture)).await }).await
     }
 
@@ -1545,7 +1654,7 @@ impl AgentThreadHost for ThreadService {
         request: RemoteAgentSpawnRequest,
     ) -> anyhow::Result<AgentThread> {
         let service = self.clone();
-        let scope = scope.clone();
+        let scope = scope.for_spawn();
         self.tracked(async move { service.spawn_remote_inner(scope, request).await })
             .await
     }
@@ -1658,6 +1767,7 @@ impl AgentThreadHost for ThreadService {
         let descendant_prefix = format!("{}/", thread.canonical_path);
         let mut requested = false;
         let mut idle_remote = Vec::new();
+        let mut leases = crate::uar::runtime::tool_admission::HostDispatch::leases().await?;
         for target in entries.values_mut().filter(|entry| {
             entry.record.thread.thread_id == thread_id
                 || entry
@@ -1678,6 +1788,8 @@ impl AgentThreadHost for ThreadService {
                 idle_remote.push(target.record.thread.thread_id.clone());
             }
         }
+        for lease in &mut leases { lease.commit(); }
+        drop(leases);
         drop(entries);
         for remote_thread_id in idle_remote {
             self.close_idle_remote(&remote_thread_id).await?;

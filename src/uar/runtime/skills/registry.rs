@@ -185,6 +185,13 @@ impl SkillRegistry {
         Ok(next)
     }
 
+    pub(crate) async fn load_persisted_skill(&self, id: &str) -> anyhow::Result<Option<Skill>> {
+        match &self.persistence {
+            Some(db) => db.load_skill(id).await,
+            None => Ok(None),
+        }
+    }
+
     /// Read every durable skill, including tombstoned records.
     pub(crate) async fn list_persisted(&self) -> anyhow::Result<Vec<Skill>> {
         match &self.persistence {

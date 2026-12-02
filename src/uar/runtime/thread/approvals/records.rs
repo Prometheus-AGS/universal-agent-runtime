@@ -3,6 +3,7 @@ use crate::uar::persistence::{PersistenceLayer, approval_decisions::{ApprovalRec
 use crate::uar::domain::events::{NormalizedEvent, StatePatchOp};
 use std::{collections::HashMap, sync::{Arc, Mutex}};
 use chrono::Utc;
+use tokio_util::sync::CancellationToken;
 
 pub(super) struct ApprovalLedger {
     pub(super) store: Option<Arc<dyn PersistenceLayer>>,
@@ -26,6 +27,21 @@ impl ApprovalBroker {
         }
     }
 
+    /// Record user cancellation in the owning lane before returning its acknowledgment.
+    pub(crate) async fn cancel_explicit_root(&self, run_id: &str, token: &CancellationToken) -> anyhow::Result<()> {
+        let lane = {
+            let roots = self.roots.lock().map_err(|_| anyhow::anyhow!("Approval index unavailable"))?;
+            let lane = roots.get(run_id).and_then(std::sync::Weak::upgrade);
+            if lane.is_none() { token.cancel(); }
+            lane
+        };
+        let Some(lane) = lane else { return Ok(()); };
+        let _resolution = lane.resolution.lock().await;
+        lane.explicitly_cancelled.store(true, std::sync::atomic::Ordering::Release);
+        lane.cancellation.cancel();
+        lane.settle_cancelled_approvals(false).await
+    }
+
     pub(crate) async fn resolve_record(&self, run_id: &str, approval_id: Option<&str>, approved: bool) -> anyhow::Result<Option<(ApprovalRecord, bool)>> {
         // Legacy root provenance cannot authorize a run-only decision.
         if approval_id.is_none_or(|id| id.trim().is_empty()) { return Ok(None); }
@@ -33,23 +49,39 @@ impl ApprovalBroker {
             .get(run_id).and_then(std::sync::Weak::upgrade);
         let Some(lane) = lane else { return Ok(None); };
         let _resolution = lane.resolution.lock().await;
-        let record = {
+        let (record, action_key) = {
             let pending = lane.pending.lock().map_err(|_| anyhow::anyhow!("Approval request unavailable"))?;
             let Some(request) = pending.as_ref() else { return Ok(None); };
-            if lane.cancellation.is_cancelled() || request.caller_cancellation.is_cancelled() || request.reply.is_closed() || request.record.expires_at <= Utc::now() ||
+            if lane.explicitly_cancelled.load(std::sync::atomic::Ordering::Acquire)
+                || (approved && (lane.cancellation.is_cancelled() || request.caller_cancellation.is_cancelled() || request.reply.is_closed()))
+                || request.record.expires_at <= Utc::now() ||
                 !approval_id.map_or(request.legacy_root_request, |id| id == request.snapshot.approval_id) {
                 return Ok(None);
             }
-            request.record.clone()
+            (request.record.clone(), request.action_key.clone())
         };
         let next = record.finish(if approved { ApprovalState::Approved } else { ApprovalState::Denied }, Some(ApprovalDecision {
             decision_id: uuid::Uuid::new_v4().to_string(), actor: lane.owner_key.clone(), approved, decided_at: Utc::now(),
         }));
+        let slot = lane.action_decisions.slot(&action_key);
+        let mut decision = slot.lock().await;
+        // A dropped or indeterminate denial write keeps this exact action
+        // closed until authoritative readback resolves the challenge.
+        if !approved { decision.unconfirmed_denials.insert(record.challenge_id.clone()); }
         if !self.ledger.transition(&record, &next).await? {
-            if let Some(current) = self.ledger.list(&record.owner_key, run_id).await?.into_iter()
-                .find(|current| current.storage_key() == record.storage_key()) { lane.publish_record(&current).await; }
+            let current = self.ledger.list(&record.owner_key, run_id).await?.into_iter()
+                .find(|current| current.storage_key() == record.storage_key());
+            if let Some(current) = &current {
+                if current.state == ApprovalState::Denied { decision.denied = true; }
+                if current.state != ApprovalState::Pending { decision.unconfirmed_denials.remove(&record.challenge_id); }
+            }
+            drop(decision);
+            if let Some(current) = current { lane.publish_record(&current).await; }
             return Ok(None);
         }
+        if next.state == ApprovalState::Denied { decision.denied = true; }
+        decision.unconfirmed_denials.remove(&record.challenge_id);
+        drop(decision);
         let delivered = {
             let mut pending = lane.pending.lock().map_err(|_| anyhow::anyhow!("Approval request unavailable"))?;
             if pending.as_ref().is_some_and(|request| request.snapshot.approval_id == record.challenge_id) {
@@ -145,28 +177,47 @@ impl RootApprovalChannel {
             }
             self.lane.cleanup.lock().map_err(|_| anyhow::anyhow!("Approval cleanup unavailable"))?.clear();
         }
-        // The run owner may drop the approval future before its async cleanup.
-        // Recover its persisted record after all root-owned execution has drained.
-        let records = self.lane.ledger.list(&self.lane.owner_key, run_id).await?;
-        for record in records {
-            if record.issuer_id != self.lane.ledger.issuer_id || record.state != ApprovalState::Pending {
-                continue;
-            }
-            if record.continuation.is_some() && record.expires_at > Utc::now()
-                && self.lane.recovery.get().is_some_and(|host| host.shutdown.is_cancelled()) {
-                self.lane.publish_record(&record).await;
-                continue;
-            }
-            let next = record.finish(ApprovalState::Cancelled, None);
-            if self.lane.ledger.transition(&record, &next).await? {
-                self.lane.publish_record(&next).await;
-            }
-        }
-        Ok(())
+        self.lane.settle_cancelled_approvals(true).await
     }
 }
 
 impl RootLane {
+    // The root resolution mutex must cover both the cause and the ledger transition.
+    async fn settle_cancelled_approvals(&self, allow_preservation: bool) -> anyhow::Result<()> {
+        let records = self.ledger.list(&self.owner_key, &self.run_id).await?;
+        for record in records {
+            if record.issuer_id != self.ledger.issuer_id || record.state != ApprovalState::Pending {
+                continue;
+            }
+            let now = Utc::now();
+            let next = if record.expires_at <= now {
+                record.expire()
+            } else if allow_preservation && self.preserve_on_shutdown(&record) {
+                if record.shutdown_preserved_at.is_some() { continue; }
+                record.preserve_on_shutdown(now)
+            } else {
+                record.finish(ApprovalState::Cancelled, None)
+            };
+            if self.ledger.transition(&record, &next).await? {
+                self.publish_record(&next).await;
+            } else {
+                let current = self.ledger.list(&self.owner_key, &self.run_id).await?;
+                anyhow::ensure!(current.iter().any(|row| row.storage_key() == record.storage_key()
+                    && (row.state != ApprovalState::Pending || row == &next)),
+                    "Approval cancellation or preservation remains unconfirmed");
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn preserve_on_shutdown(&self, record: &ApprovalRecord) -> bool {
+        record.state == ApprovalState::Pending && record.expires_at > Utc::now()
+            && record.continuation.is_some()
+            && !self.explicitly_cancelled.load(std::sync::atomic::Ordering::Acquire)
+            && self.ledger.store.as_ref().is_some_and(|store| store.supports_durable_approvals())
+            && self.recovery.get().is_some_and(|host| host.shutdown.is_cancelled())
+    }
+
     pub(super) async fn publish_record(&self, record: &ApprovalRecord) {
         if let Ok(value) = serde_json::to_value(record) {
             self.events.emit(NormalizedEvent::StatePatch {

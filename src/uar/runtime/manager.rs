@@ -1,5 +1,7 @@
 use crate::config::{LlmConfig, RunsConfig, SessionsConfig, SkillEvolutionConfig};
 use crate::llm::{LlmDriver, Message, MessageRole};
+use crate::llm::orchestrator::ProviderKnowledge;
+use crate::llm::task_classifier::{HostRoutingPolicy, ModeledAttemptRole, RoutingDestination, TaskClass};
 use crate::mcp::binding_cache::McpBindingEnvironment;
 use crate::mcp::catalog::{McpCatalog, ServerAuthentication, ServerDefinition, ServerSource};
 use crate::mcp::registry::McpRegistry;
@@ -19,8 +21,11 @@ use crate::uar::domain::{
     runs::{Run, RunStatus},
 };
 use crate::uar::rag::{
+    authority::{KnowledgeAuthority, KnowledgeBlocked, KnowledgeLease, KnowledgeLineage},
     citation_stream::CitationStream,
-    pipeline::{RagRetrievalPipeline, RetrievalBackend},
+    pipeline::{DocumentGraphBackend, QueryBackend, RagRetrievalPipeline},
+    retrieval::{DocumentRank, RankedKnowledge, document_neighbors},
+    verification::claims::{ClaimAssessment, ClaimVerdict, MAX_ANSWER_BYTES, assess_claims},
 };
 use crate::uar::runtime::matching::{ClassifierConfig, IntentClassifier, create_classifier};
 use crate::uar::runtime::native_skill::NativeSkillRegistry;
@@ -64,6 +69,16 @@ mod presentation_history_tests;
 /// Graph nodes own their message bodies, so retain those bodies while binding
 /// the same host-reviewed final-wire budget used by ordinary model attempts.
 struct DestinationBudgetDriver {
+    knowledge: Option<ProviderKnowledge>,
+    activation: Arc<Mutex<super::skills::activation::ActivationContext>>,
+    skill_budget: crate::config::SkillReattachmentBudget,
+    context_limit: usize,
+    cost_tracking: bool,
+    scrubber: super::turn::host::RunSecretScrubber,
+    attempts: crate::llm::orchestrator::ModelUsageObservation,
+    bindings: crate::uar::runtime::turn::bindings::RunModelBindings,
+    governed_body: Option<Vec<serde_json::Value>>,
+    typed_failure: Arc<std::sync::OnceLock<(&'static str, String)>>,
     inner: Arc<dyn LlmDriver>,
     contract: Option<crate::uar::runtime::context::budget::RequestBudgetContract>,
     output_token_cap: u32,
@@ -73,44 +88,439 @@ struct DestinationBudgetDriver {
     finite_accounting_requires_proven_image_bound: bool,
 }
 
+/// Observe the already authorized auxiliary driver at its actual call boundary.
+struct AuxiliaryAttemptDriver {
+    knowledge: Option<ProviderKnowledge>,
+    activation: Arc<Mutex<super::skills::activation::ActivationContext>>,
+    inner: Arc<dyn LlmDriver>,
+    attempts: crate::llm::orchestrator::ModelUsageObservation,
+    preparations: Option<Arc<crate::llm::DestinationRequestPreparations>>,
+    model: String,
+    fingerprint: Option<String>,
+    role: &'static str,
+    revision: Option<String>,
+    claim_admission: Option<Arc<crate::llm::router::DestinationAdmission>>,
+}
+
 #[async_trait::async_trait]
-impl LlmDriver for DestinationBudgetDriver {
-    async fn stream(
+impl LlmDriver for AuxiliaryAttemptDriver {
+    async fn stream(&self, mut request: crate::llm::LlmRequest) -> anyhow::Result<crate::llm::ExternalDriverStream> {
+        if let Some(admission) = &self.claim_admission {
+            let requirements = crate::llm::router::requirements_for_final_request_with_explicit_reasoning(&request, false)?;
+            admission.admit(&self.model, &requirements).await?.restrict_output(&mut request);
+        }
+        let mut manifest = crate::llm::orchestrator::destination_attempt_manifest(self.preparations.as_deref(), &self.model, &request);
+        manifest["connection_fingerprint"] = serde_json::json!(self.fingerprint);
+        manifest["auxiliary_revision"] = serde_json::json!(self.revision);
+        let attempt = self.attempts.selected(manifest, self.role);
+        attempt.track(async {
+            crate::llm::orchestrator::bind_provider_skills(&self.activation, None).await?;
+            crate::llm::orchestrator::record_attempt_opening();
+            ProviderKnowledge::open(self.knowledge.as_ref(), self.inner.stream(request)).await
+        }).await
+    }
+}
+
+/// A claim judge can consume only the prepared run's selected answer endpoint and source stamps.
+pub(crate) struct KnowledgeAnswerReview {
+    emitter: RunEventEmitter,
+    authority: KnowledgeAuthority,
+    lineage: KnowledgeLineage,
+    bindings: super::turn::bindings::RunModelBindings,
+    admission: Arc<crate::llm::router::DestinationAdmission>,
+    activation: Arc<Mutex<super::skills::activation::ActivationContext>>,
+    provider_knowledge: Option<ProviderKnowledge>,
+    windows: BTreeMap<String, usize>,
+    output_cap: Option<u32>,
+    timeout: Duration,
+    source_lineage: KnowledgeLineage,
+    citations: Vec<crate::uar::domain::events::RagCitation>,
+    format: Option<crate::llm::response_format::ResponseFormat>,
+    published_graph_answers: std::sync::Mutex<BTreeSet<String>>,
+    thread: Option<(String, String)>,
+    graph_failure: Arc<std::sync::OnceLock<(&'static str, String)>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ReleasedKnowledgeAnswer {
+    output_digest: String,
+    producer_run_id: String,
+    thread: Option<(String, String)>,
+    assessment: serde_json::Value,
+    citations: Vec<crate::uar::domain::events::RagCitation>,
+    origin: String,
+}
+
+impl KnowledgeAnswerReview {
+    pub(super) fn graph_error(&self, event: NormalizedEvent) -> anyhow::Error {
+        let code = match &event {
+            NormalizedEvent::Error { code, .. } if code == "structured_output_invalid" => "structured_output_invalid",
+            NormalizedEvent::Error { code, .. } if code == "budget_root_deadline_exceeded" => "budget_root_deadline_exceeded",
+            NormalizedEvent::Error { code, .. } if code == "TOOL_OUTCOME_UNKNOWN" => "TOOL_OUTCOME_UNKNOWN",
+            NormalizedEvent::Cancelled { .. } => "run_cancelled",
+            _ => KnowledgeBlocked::CODE,
+        };
+        let error = "Graph knowledge answer could not be released";
+        let _ = self.graph_failure.set((code, error.to_owned()));
+        anyhow::anyhow!(error)
+    }
+
+    async fn publish_receipt(&self, receipt: &ReleasedKnowledgeAnswer) -> Result<(), NormalizedEvent> {
+        let emitter = &self.emitter;
+        let lease = self.authority.lease(&self.lineage).await.map_err(|_| emitter.knowledge_refusal())?;
+        if let Some(runs) = emitter.runs.upgrade() && let Some(state) = runs.write().await.get_mut(&emitter.run_id) {
+            state.run.context["knowledge_reviewed_answer"] = serde_json::json!(receipt);
+        }
+        drop(lease);
+        emitter.emit(NormalizedEvent::Artifact {
+            run_id: emitter.run_id.clone(), artifact: ArtifactPayload {
+                artifact_id: format!("knowledge-claims-{}-{}", emitter.run_id, Uuid::new_v4()),
+                artifact_type: "knowledge_claim_assessment".into(), title: "Knowledge claim assessment".into(),
+                language: Some("json".into()), content: receipt.assessment.to_string(),
+                metadata: serde_json::json!({"verdict":receipt.assessment["verdict"], "source_origin":receipt.origin,
+                    "producer_run_id":receipt.producer_run_id}),
+            },
+        }).await;
+        if !receipt.citations.is_empty() {
+            emitter.emit(NormalizedEvent::RagCitations { run_id: emitter.run_id.clone(), citations: receipt.citations.clone() }).await;
+        }
+        Ok(())
+    }
+
+    async fn delegated(&self, manager: &RunManager, owner: Option<&super::actor::messages::ActorOwner>, partition: &str,
+        previous_root: Option<&str>, outcome: Option<&serde_json::Value>, output: &str, route: &str,
+        cancellation: &CancellationToken) -> Result<String, NormalizedEvent> {
+        let absent = || self.emitter.knowledge_refusal();
+        let Some(outcome) = outcome else { return self.project_with_endpoint(output, cancellation, false).await };
+        let child_id = outcome.pointer("/agent/run_id").and_then(|id| id.as_str()).ok_or_else(absent)?;
+        let child = manager.knowledge_owner_run(owner, owner.map_or(crate::session::ANONYMOUS_SESSION_OWNER, |o| o.user_id()), Some(partition), child_id)
+            .await.ok_or_else(absent)?;
+        let actual = outcome.pointer("/result/output").and_then(|v| v.as_str()).ok_or_else(absent)?;
+        if child.status != RunStatus::Done || child.run_id != child_id || outcome.pointer("/agent/artifact_id").and_then(|v| v.as_str()) != Some(child.agent_id.as_str())
+            || child.context["knowledge_parent_handoff_blocked"] == true || outcome.pointer("/result/kind").and_then(|v| v.as_str()) != Some("completed")
+        { return Err(absent()); }
+        let child_lineage = RunManager::run_knowledge_lineage(&child, false).map_err(|_| absent())?;
+        let mut covered = self.lineage.clone();
+        covered.merge(&child_lineage);
+        if covered != self.lineage { return Err(absent()); }
+        let receipt = {
+            let _lease = manager.lease_resident_knowledge(owner, &child).await.map_err(|_| absent())?;
+            child.context.get("knowledge_reviewed_answer").cloned().and_then(|v| serde_json::from_value::<ReleasedKnowledgeAnswer>(v).ok())
+        };
+        let Some(mut receipt) = receipt else { return self.project_with_endpoint(output, cancellation, false).await };
+        let Some((root, thread)) = receipt.thread.as_ref() else { return Err(absent()) };
+        if (root != &self.emitter.run_id && Some(root.as_str()) != previous_root)
+            || outcome.pointer("/agent/thread_id").and_then(|v| v.as_str()) != Some(thread.as_str())
+            || receipt.output_digest != super::checkpoint::raw_digest(&actual)
+            || (output != actual && output.strip_prefix(&format!("[{route}]\n\n")) != Some(actual))
+        { return Err(absent()); }
+        if root != &self.emitter.run_id {
+            receipt.origin = "checkpoint".into();
+            for citation in &mut receipt.citations { citation.relevance_score = None; }
+        }
+        if cancellation.is_cancelled() { return Err(NormalizedEvent::Cancelled { run_id: self.emitter.run_id.clone(), usage: None }); }
+        let text = if let Some(format) = self.format.as_ref().filter(|format| format.is_structured()) {
+            if format.validate_output(actual).is_err() || receipt.assessment["verdict"] != "supported" {
+                return Err(NormalizedEvent::Error { run_id: self.emitter.run_id.clone(), code: "structured_output_invalid".into(),
+                    message: "The reviewed delegated answer does not satisfy the requested format".into() });
+            }
+            actual
+        } else { output };
+        receipt.output_digest = super::checkpoint::raw_digest(&text);
+        receipt.thread.clone_from(&self.thread);
+        self.publish_receipt(&receipt).await?;
+        Ok(text.to_owned())
+    }
+
+    pub(super) fn record_graph_answer(&self, answer: &str) {
+        self.published_graph_answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(super::checkpoint::raw_digest(&answer));
+    }
+
+    fn graph_answer_published(&self, answer: &str) -> bool {
+        self.published_graph_answers.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&super::checkpoint::raw_digest(&answer))
+    }
+
+    fn allowance(&self, model: &str) -> Option<super::context::budget::AuxiliaryRequestAllowance> {
+        use super::context::budget::AuxiliaryRequestAllowance;
+        let allowance = if let Some(contract) = self.bindings.preparations.as_ref().and_then(|p| p.budget_contract(model)) {
+            AuxiliaryRequestAllowance::Exact(contract.clone())
+        } else {
+            let capacity = *self.windows.get(model)?;
+            let cap = self.output_cap.unwrap_or(4096).min(4096) as usize;
+            if cap == 0 || capacity <= cap + 256 { return None; }
+            AuxiliaryRequestAllowance::Estimated {
+                destination_model: model.into(), input_allowance: capacity - cap,
+                output_ceiling: cap as u32, reserve_tokens: 256, counting_revision: "host-plaintext-estimate-v1".into(),
+            }
+        };
+        allowance.bounded_output(self.output_cap.unwrap_or(4096).min(4096) as usize).ok()
+    }
+
+    pub(super) async fn project(&self, draft: &str, cancellation: &CancellationToken) -> Result<String, NormalizedEvent> {
+        self.project_with_endpoint(draft, cancellation, true).await
+    }
+
+    async fn project_with_endpoint(&self, draft: &str, cancellation: &CancellationToken, use_model: bool) -> Result<String, NormalizedEvent> {
+        let emitter = &self.emitter;
+        let authority = &self.authority;
+        let full_lineage = &self.lineage;
+        authority.check(full_lineage).await.map_err(|_| emitter.knowledge_refusal())?;
+        let (lease, mut sources) = authority.claim_sources(&self.source_lineage).await.map_err(|_| emitter.knowledge_refusal())?;
+        drop(lease); // The provider and public frame handoffs reacquire their own live leases.
+        for source in &mut sources {
+            if let Some(citation) = self.citations.iter().find(|item| item.chunk_id == source.chunk_id) {
+                source.marker = citation.marker;
+            }
+        }
+        let answer = if draft.len() > MAX_ANSWER_BYTES { String::new() } else { emitter.secret_scrubber.scrub(draft) };
+        let mut assessment = if sources.is_empty() { ClaimAssessment::no_sources(&answer) } else { ClaimAssessment::insufficient(&answer) };
+        if use_model && !sources.is_empty() && !answer.is_empty() && answer.len() <= MAX_ANSWER_BYTES
+            && sources.iter().all(|s| emitter.secret_scrubber.scrub(&s.content) == s.content)
+            && let Some((model, fingerprint)) = emitter.attempts.completed_answer_endpoint()
+            && self.bindings.routing(&model).is_some_and(|d| d.connection_fingerprint == fingerprint)
+            && let Some(inner) = self.bindings.claim_driver(&model)
+            && let Some(allowance) = self.allowance(&model)
+        {
+            let driver = AuxiliaryAttemptDriver {
+                knowledge: self.provider_knowledge.clone(), activation: self.activation.clone(), inner,
+                attempts: emitter.attempts.clone(), preparations: self.bindings.preparations.clone(),
+                fingerprint: Some(fingerprint),
+                model: model.clone(), role: "knowledge_claims", revision: None, claim_admission: Some(self.admission.clone()),
+            };
+            let judging = assess_claims(&answer, &sources, &driver, &model, &allowance);
+            let result = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Err(NormalizedEvent::Cancelled { run_id: emitter.run_id.clone(), usage: None }),
+                result = tokio::time::timeout(self.timeout, judging) => result,
+            };
+            match result {
+                Ok(Ok(value)) => assessment = value,
+                Ok(Err(error)) if error.is::<KnowledgeBlocked>() => return Err(emitter.knowledge_refusal()),
+                Ok(Err(error)) if matches!(error.downcast_ref::<super::cost_budget::BudgetFailureOrigin>(), Some(super::cost_budget::BudgetFailureOrigin::RootDeadline)) =>
+                    return Err(NormalizedEvent::Error { run_id: emitter.run_id.clone(), code: "budget_root_deadline_exceeded".into(), message: "Run deadline exceeded".into() }),
+                _ => {}
+            }
+        }
+        if cancellation.is_cancelled() { return Err(NormalizedEvent::Cancelled { run_id: emitter.run_id.clone(), usage: None }); }
+        authority.check(full_lineage).await.map_err(|_| emitter.knowledge_refusal())?;
+        let markers = assessment.cited_markers();
+        let mut citations = Vec::new();
+        for marker in markers {
+            let Some(source) = sources.iter().find(|s| s.marker == marker) else { return Err(emitter.knowledge_refusal()) };
+            let Some(quote) = assessment.cited_quote(marker) else { return Err(emitter.knowledge_refusal()) };
+            let mut citation = self.citations.iter().find(|c| c.chunk_id == source.chunk_id).cloned().unwrap_or_else(|| {
+                crate::uar::domain::events::RagCitation {
+                    marker, chunk_id: source.chunk_id.clone(), document_id: source.document_id.clone(),
+                    knowledge_base_id: Some(source.knowledge_base_id.clone()),
+                    document_name: source.document_id.clone().unwrap_or_else(|| source.chunk_id.clone()),
+                    relevance_score: None, snippet: String::new(),
+                }
+            });
+            citation.snippet = quote.to_owned();
+            citation.document_name = emitter.secret_scrubber.scrub(&citation.document_name);
+            citations.push(citation);
+        }
+        let source_labels: Vec<_> = citations.iter().map(|c| format!("[{}] {}", c.marker, c.document_name)).collect();
+        let public = emitter.secret_scrubber.project_value(assessment.public_projection());
+        let text = if self.format.as_ref().is_some_and(|format| format.is_structured()) {
+            if assessment.verdict != ClaimVerdict::Supported || !self.format.as_ref().is_some_and(|format| format.validate_output(&answer).is_ok()) {
+                return Err(NormalizedEvent::Error { run_id: emitter.run_id.clone(), code: "structured_output_invalid".into(),
+                    message: "Current evidence could not verify the requested structured answer".into() });
+            }
+            answer
+        } else {
+            let mut text = assessment.display_answer();
+            if !source_labels.is_empty() { text.push_str(&format!("\n\nSources\n{}", source_labels.join("\n"))); }
+            emitter.secret_scrubber.scrub(&text)
+        };
+        self.publish_receipt(&ReleasedKnowledgeAnswer {
+            output_digest: super::checkpoint::raw_digest(&text), producer_run_id: emitter.run_id.clone(), thread: self.thread.clone(),
+            assessment: public, citations, origin: if self.citations.is_empty() && !sources.is_empty() { "checkpoint" } else { "retrieval" }.into(),
+        }).await?;
+        Ok(text)
+    }
+}
+
+impl DestinationBudgetDriver {
+    async fn open(
         &self,
         mut request: crate::llm::LlmRequest,
     ) -> anyhow::Result<crate::llm::ExternalDriverStream> {
-        if let Some(contract) = &self.contract {
-            if let Some(existing) = &request.budget_contract {
-                anyhow::ensure!(
-                    existing == contract,
-                    "Graph request conflicts with its captured destination budget"
+        let fragments = {
+            let context = self.activation.lock().await;
+            context.revalidate().await?;
+            context.active().into_iter().map(|skill| skill.fragment()).collect::<Vec<_>>()
+        };
+        let mut projected = fragments.clone();
+        self.scrubber.project_fragments(&mut projected);
+        anyhow::ensure!(projected == fragments, super::skills::activation::SkillActivationInvalidated);
+        let exact = self.bindings.initial_ranking.is_none().then(|| self.attempts.selected(self.graph_manifest(&self.destination, &request), "graph_router"));
+        let requirements = (|| -> anyhow::Result<_> {
+            if let Some(body) = &self.governed_body {
+                // The node owns its rendered instruction and routing question. The
+                // host owns the exact original occurrences between those two.
+                anyhow::ensure!(request.messages.first().and_then(|message| message["role"].as_str()) == Some("system"),
+                    "protected_graph_instruction_missing");
+                request.messages.splice(1..1, body.iter().cloned());
+            }
+            let requirements =
+                crate::llm::router::requirements_for_final_request_with_explicit_reasoning(
+                    &request,
+                    self.explicit_reasoning,
+                )
+                .map_err(|_| crate::llm::router::DestinationAdmissionError::InvalidFinalRequest)?;
+            if self.finite_accounting_requires_proven_image_bound && requirements.needs_vision
+                && !self.bindings.initial_ranking.as_ref().map_or_else(
+                    || self.bindings.has_bounded_image_binding(&self.destination),
+                    |ranking| ranking.connections.keys().any(|model| self.bindings.has_bounded_image_binding(model)),
+                )
+            {
+                return Err(
+                    crate::llm::router::DestinationAdmissionError::UnprovenImageBoundForFiniteAccounting
+                        .into(),
                 );
             }
-            request.budget_contract = Some(contract.clone());
+            Ok(requirements)
+        })().inspect_err(|_| { if let Some(attempt) = &exact { attempt.refused(); } })?;
+        let prepare = async |model: &str, cap: u32, contract: Option<&crate::uar::runtime::context::budget::RequestBudgetContract>| -> anyhow::Result<crate::llm::LlmRequest> {
+            let mut packet = request.clone();
+            if let Some(contract) = contract {
+                if let Some(existing) = &packet.budget_contract {
+                    anyhow::ensure!(existing == contract, "Graph request conflicts with its captured destination budget");
+                }
+                packet.budget_contract = Some(contract.clone());
+            }
+            packet.output_token_cap = Some(packet.output_token_cap.map_or(cap, |requested| requested.min(cap)));
+            if !fragments.is_empty() {
+                let options = crate::llm::orchestrator::skill_render_options(model, self.bindings.preparations.as_deref());
+                let rendered = super::skills::retention::render_bounded_bodies(&fragments, model, self.skill_budget, options)?;
+                let at = super::skills::retention::insertion_index(packet.messages.len(),
+                    packet.messages.last().is_some_and(|message| message["role"] == "user"));
+                packet.messages.insert(at, serde_json::json!({"role":"system","content":rendered}));
+                let history: Vec<Message> = serde_json::from_value(serde_json::Value::Array(packet.messages.clone()))?;
+                let limit = contract.map(|budget| crate::uar::runtime::context::budget::input_allowance_for_limits(&budget.limits))
+                    .transpose().map_err(|_| anyhow::anyhow!("graph_input_allowance_invalid"))?.and_then(|value| usize::try_from(value).ok())
+                    .unwrap_or_else(|| self.context_limit.saturating_sub(crate::uar::runtime::context::reduce::RESPONSE_RESERVE_TOKENS));
+                let required = super::context::token_service::TokenService::count_messages(model, &history)
+                    .saturating_add(super::context::reduce::tool_definition_tokens(model, &packet.tools));
+                if required > limit {
+                    return Err(super::skills::retention::SkillBudgetOverflow { scope: "graph_input", required, limit }.into());
+                }
+            }
+            self.admission.admit(model, &requirements).await?.restrict_output(&mut packet);
+            if self.governed_body.is_some() {
+                anyhow::ensure!(packet.budget_contract.is_some(), "protected_history_preparation_unavailable");
+            }
+            if self.finite_accounting_requires_proven_image_bound && requirements.needs_vision {
+                self.bindings.verify_bounded_image(model, &mut packet)
+                    .map_err(|e| crate::llm::liter_driver::skill_budget_failure(e, !fragments.is_empty()))?;
+            } else if packet.budget_contract.is_some() && (!fragments.is_empty() || self.governed_body.is_some() || self.bindings.initial_ranking.is_some() || self.bindings.classifier.is_some()) {
+                self.bindings.verify_final_wire(model, &packet).map_err(|e| crate::llm::liter_driver::skill_budget_failure(e, !fragments.is_empty()))?;
+            }
+            self.bindings.check_prepared(model, &packet).await.map_err(|e| crate::llm::liter_driver::skill_budget_failure(e, !fragments.is_empty()))?;
+            Ok(packet)
+        };
+        if let Some(ranking) = &self.bindings.initial_ranking {
+            let _selection = ranking.graph_choice.lock().await;
+            let mut packets = BTreeMap::new();
+            let mut refusal = None;
+            let mut count_refusal = None;
+            for model in ranking.connections.keys() {
+                if ranking.chosen.get().is_some_and(|chosen| chosen != model) { continue; }
+                let contract = self.bindings.preparations.as_ref().and_then(|profiles| profiles.budget_contract(model));
+                if self.bindings.preparations.is_some() && contract.is_none() { continue; }
+                let cap = ranking.requested_output_cap.or_else(|| contract.and_then(|budget|
+                    u32::try_from(budget.limits.output_tokens).ok())).unwrap_or(self.output_token_cap);
+                let Some(destination) = self.bindings.routing(model) else { continue };
+                let fit = async {
+                    self.bindings.budget().check_modeled(destination, ModeledAttemptRole::Root)?;
+                    prepare(model, cap, contract).await
+                }.await;
+                match fit {
+                    Ok(packet) => { packets.insert(model.clone(), packet); }
+                    Err(error) if crate::llm::router::DestinationAdmissionError::requires_image_bound(&error) => {
+                        count_refusal = Some(error);
+                    }
+                    Err(error) => { refusal = Some(error); }
+                }
+            }
+            if packets.is_empty() {
+                refusal = count_refusal.or(refusal);
+            }
+            loop {
+                self.activation.lock().await.revalidate_projection(&fragments).await?;
+                let (model, packet) = self.bindings.choose_prepared(packets.clone(), refusal.take()).await?;
+                packets.remove(&model);
+                let driver = self.bindings.initial_driver(&model).ok_or(crate::llm::router::DestinationAdmissionError::OutsideCapturedScope)?;
+                let attempt = self.attempts.selected(self.prepared_graph_manifest(&model, &packet, &fragments)?, "graph_router");
+                match attempt.track(self.open_authorized(&model, &fragments, driver.as_ref(), packet)).await {
+                    Err(error) if ranking.chosen.get().is_none() && !packets.is_empty()
+                        && error.downcast_ref::<crate::uar::runtime::cost_budget::UnsentDestinationRefusal>().is_some() => { refusal = Some(error); }
+                    result => {
+                        self.bindings.record_root_selection(&model);
+                        return result;
+                    }
+                }
+            }
         }
-        request.output_token_cap = Some(
-            request
-                .output_token_cap
-                .map_or(self.output_token_cap, |cap| cap.min(self.output_token_cap)),
-        );
-        let requirements =
-            crate::llm::router::requirements_for_final_request_with_explicit_reasoning(
-                &request,
-                self.explicit_reasoning,
-            )
-            .map_err(|_| crate::llm::router::DestinationAdmissionError::InvalidFinalRequest)?;
-        if self.finite_accounting_requires_proven_image_bound && requirements.needs_vision {
-            return Err(
-                crate::llm::router::DestinationAdmissionError::UnprovenImageBoundForFiniteAccounting
-                    .into(),
-            );
+        let selected = exact.ok_or_else(|| anyhow::anyhow!("Missing selected graph destination"))?;
+        let prepared = async {
+            let packet = prepare(&self.destination, self.output_token_cap, self.contract.as_ref()).await?;
+            if self.bindings.classifier.is_some() {
+                let packets = BTreeMap::from([(self.destination.clone(), packet)]);
+                let (_, packet) = self.bindings.choose_prepared(packets, None).await?;
+                return Ok::<_, anyhow::Error>(packet);
+            }
+            Ok(packet)
+        }.await;
+        let packet = prepared.inspect_err(|_| selected.refused())?;
+        selected.prepared(self.prepared_graph_manifest(&self.destination, &packet, &fragments)?);
+        selected.track(self.open_authorized(&self.destination, &fragments, self.inner.as_ref(), packet)).await
+    }
+
+    fn prepared_graph_manifest(&self, model: &str, request: &crate::llm::LlmRequest, fragments: &[super::prompt::PromptFragment])
+        -> anyhow::Result<serde_json::Value> {
+        let mut manifest = self.graph_manifest(model, request);
+        let options = crate::llm::orchestrator::skill_render_options(model, self.bindings.preparations.as_deref());
+        if let Some(receipt) = super::skills::retention::prepared_receipt(&request.messages, fragments, model, self.skill_budget, options)? {
+            manifest["skill_reattachment"] = receipt;
         }
-        self.admission
-            .admit(&self.destination, &requirements)
-            .await
-            .map_err(anyhow::Error::from)?
-            .restrict_output(&mut request);
-        self.inner.stream(request).await
+        Ok(manifest)
+    }
+
+    async fn open_authorized(&self, model: &str, fragments: &[super::prompt::PromptFragment], driver: &dyn LlmDriver,
+        packet: crate::llm::LlmRequest) -> anyhow::Result<crate::llm::ExternalDriverStream> {
+        let usage = super::skills::usage::SkillRequestUsage::new(model.to_owned(),
+            fragments.iter().filter_map(|fragment| fragment.id.strip_prefix("skill.").map(str::to_owned)).collect(), self.cost_tracking);
+        crate::llm::orchestrator::bind_provider_skills(&self.activation, Some(fragments)).await?;
+        crate::llm::orchestrator::record_attempt_opening();
+        Ok(usage.track(ProviderKnowledge::open(self.knowledge.as_ref(), driver.stream(packet)).await?))
+    }
+
+    fn graph_manifest(&self, model: &str, request: &crate::llm::LlmRequest) -> serde_json::Value {
+        let mut manifest = crate::llm::orchestrator::destination_attempt_manifest(self.bindings.preparations.as_deref(), model, request);
+        manifest["connection_fingerprint"] = serde_json::json!(self.bindings.routing(model).map(|destination| &destination.connection_fingerprint));
+        manifest
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmDriver for DestinationBudgetDriver {
+    fn supplies_typed_graph_media(&self) -> bool {
+        self.finite_accounting_requires_proven_image_bound && self.governed_body.is_some()
+    }
+
+    async fn stream(&self, request: crate::llm::LlmRequest) -> anyhow::Result<crate::llm::ExternalDriverStream> {
+        self.open(request).await.inspect_err(|error| {
+            if let Some(failure) = error.downcast_ref::<KnowledgeBlocked>().map(|block| (KnowledgeBlocked::CODE, block.to_string()))
+                .or_else(|| crate::llm::orchestrator::Orchestrator::skill_failure(error))
+                .or_else(|| crate::llm::router::DestinationAdmissionError::count_failure(error))
+                .or_else(|| crate::uar::runtime::cost_budget::client_failure(error)) {
+                let _ = self.typed_failure.set(failure);
+            }
+        })
     }
 }
 
@@ -435,6 +845,14 @@ impl std::fmt::Debug for RunDialogue {
 }
 
 impl RunDialogue {
+    fn record_provider_message(&self, conversation: &crate::session::Session, mut message: Message, defer_knowledge: bool) {
+        self.0.add_message(message.clone());
+        if defer_knowledge && message.role == MessageRole::Assistant && message.tool_calls.is_some() {
+            message.content = crate::llm::MessageContent::text(String::new());
+        }
+        conversation.add_message(message);
+    }
+
     fn record(
         &self,
         conversation: &crate::session::Session,
@@ -446,10 +864,7 @@ impl RunDialogue {
 }
 
 fn redacted_checkpoint_dialogue(session: &crate::session::Session) -> RunDialogue {
-    let mut state = session.to_state();
-    state.messages.clear();
-    state.system_prompt = None;
-    RunDialogue(crate::session::Session::from_state(state))
+    RunDialogue(session.checkpoint_projection())
 }
 
 /// Artifact type, and run-context key, of the per-turn model receipt.
@@ -522,6 +937,7 @@ impl std::fmt::Debug for ActorToolApprovalGate {
 
 #[derive(Debug)]
 struct RunStreamState {
+    attempts: crate::llm::orchestrator::ModelUsageObservation,
     run: Run,
     caller_handoff_confirmation: Arc<Mutex<()>>,
     approval_root_run_id: Option<String>,
@@ -541,6 +957,7 @@ struct RunStreamState {
     >,
     delegation: Option<std::sync::Weak<crate::uar::runtime::turn::bindings::RunDelegationBindings>>,
     tool_admission: Option<Arc<crate::uar::runtime::tool_admission::ToolAdmissionRuntime>>,
+    knowledge_dispatch: Option<Arc<super::tool_admission::KnowledgeDispatchGuard>>,
     actor_spawn_descriptor: Option<Arc<crate::uar::tools::descriptor::ToolDescriptor>>,
     actor_tool_approval: Option<ActorToolApprovalGate>,
     started_at: Instant,
@@ -548,8 +965,67 @@ struct RunStreamState {
     last_detached_at: Option<Instant>,
 }
 
+/// Persisted before any graph frame, even when preflight ends before a node starts.
+pub(crate) const GRAPH_HISTORY_VERSION_KEY: &str = "graph_history_version";
+
+fn initialize_graph_history(run: &mut Run) {
+    run.context[GRAPH_HISTORY_VERSION_KEY] = 1.into();
+    run.context["graph_terminal_cursor"] = serde_json::Value::Null;
+}
+
+impl RunStreamState {
+    fn set_kernel_status(&mut self, status: RunStatus) {
+        if self.run.context.get(GRAPH_HISTORY_VERSION_KEY).is_none() {
+            self.run.status = status;
+        }
+    }
+}
+
+/// A kernel terminal is an intent until its host has settled owned work.
+#[derive(Debug, Default)]
+pub(crate) struct GraphTerminal {
+    state: std::sync::Mutex<GraphTerminalState>,
+    launched: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Debug, Default)]
+struct GraphTerminalState {
+    pending: Option<(NormalizedEvent, bool)>,
+    released: bool,
+}
+
+impl GraphTerminal {
+    fn stage(&self, event: NormalizedEvent, presentation_enabled: bool) {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !state.released && (matches!(&event, NormalizedEvent::Cancelled { .. })
+            || !matches!(&state.pending, Some((NormalizedEvent::Error { .. } | NormalizedEvent::Cancelled { .. }, _))))
+        {
+            state.pending = Some((event, presentation_enabled));
+        }
+    }
+
+    fn take(&self, run_id: &str) -> Option<(NormalizedEvent, bool)> {
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.released {
+            return None;
+        }
+        state.released = true;
+        Some(state.pending.take().unwrap_or_else(|| (NormalizedEvent::Error {
+            run_id: run_id.to_owned(), code: "graph_terminal_unconfirmed".into(),
+            message: "Graph execution ended without a kernel outcome".into(),
+        }, false)))
+    }
+}
+
 #[derive(Clone, Debug)]
 struct RunEventEmitter {
+    knowledge: Arc<std::sync::OnceLock<(KnowledgeAuthority, KnowledgeLineage)>>,
+    knowledge_adjacency: Arc<std::sync::OnceLock<(String, Vec<DocumentRank>)>>,
+    knowledge_dispatch: Arc<super::tool_admission::KnowledgeDispatchGuard>,
+    graph_tool_names: Arc<std::sync::OnceLock<BTreeSet<String>>>,
+    graph_child: Option<Arc<super::thread::control::AgentToolContext>>,
+    graph_terminal: Option<Arc<GraphTerminal>>,
+    attempts: crate::llm::orchestrator::ModelUsageObservation,
     run_id: String,
     presentations: Option<Arc<super::presentations::RunPresentationSnapshot>>,
     sender: broadcast::Sender<StreamEvent>,
@@ -564,10 +1040,35 @@ struct RunEventEmitter {
 }
 
 impl RunEventEmitter {
+    fn knowledge_refusal(&self) -> NormalizedEvent {
+        let (code, message) = if self.knowledge_dispatch.unknown_outcome() {
+            ("TOOL_OUTCOME_UNKNOWN", RunManager::UNKNOWN_TOOL_MESSAGE.to_owned())
+        } else { (KnowledgeBlocked::CODE, KnowledgeBlocked.to_string()) };
+        NormalizedEvent::Error { run_id: self.run_id.clone(), code: code.into(), message }
+    }
+
+
+    fn record_selected_refusal(&self, role: &'static str, code: &str, candidate: &serde_json::Value) {
+        self.attempts
+            .selected(
+                serde_json::json!({
+                    "schema_version": "uar.attempt-manifest.v1",
+                    "destination_model": candidate["destination_model"],
+                    "budgeting": candidate,
+                    "failure_code": code,
+                }),
+                role,
+            )
+            .refused();
+    }
+
     /// A preparation refusal is not a serialized final request or exact fit proof.
     async fn record_budget_refusal(&self, code: &str, candidate: &serde_json::Value) {
         if !matches!(code, "context_overflow" | "protected_history_overflow") {
             return;
+        }
+        if candidate["exact_selection"] == true {
+            self.record_selected_refusal("primary", code, candidate);
         }
         let mut receipt = candidate.clone();
         receipt["outcome"] = serde_json::json!("protected_overflow");
@@ -580,6 +1081,75 @@ impl RunEventEmitter {
         }
     }
 
+    fn scrub_graph_labels(&self, event: &mut NormalizedEvent) {
+        let scrub = |label: &mut String| *label = self.secret_scrubber.scrub(label);
+        match event {
+            NormalizedEvent::RuntimeStep { graph: Some(graph), tool, .. } => {
+                scrub(&mut graph.node_id);
+                if let Some(name) = tool.as_mut().and_then(|tool| tool.name.as_mut()) {
+                    scrub(name);
+                }
+            }
+            NormalizedEvent::AgentThreadStarted { lifecycle, .. }
+            | NormalizedEvent::AgentThreadUpdated { lifecycle, .. }
+            | NormalizedEvent::AgentThreadFinished { lifecycle, .. }
+            | NormalizedEvent::AgentThreadError { lifecycle, .. } => {
+                if let Some(graph) = &mut lifecycle.graph {
+                    scrub(&mut graph.node_id);
+                    scrub(&mut lifecycle.canonical_path);
+                    scrub(&mut lifecycle.artifact_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Mirror only host-observed identities into the containing graph. A
+    /// requested call is not an effect receipt; ToolEnd reports the tool
+    /// host's observed success flag without disclosing output or arguments.
+    async fn publish_graph_tool(&self, event: &NormalizedEvent, presentation_enabled: bool) {
+        let (call, name, kind) = match event {
+            NormalizedEvent::ToolStart { tool_call_id, tool, .. } => (tool_call_id, tool, "tool_requested"),
+            NormalizedEvent::ToolEnd { tool_call_id, tool, ok, .. } =>
+                (tool_call_id, tool, if *ok { "tool_succeeded" } else { "tool_unsuccessful" }),
+            NormalizedEvent::ToolCallDenied { tool_call_id, name, .. } => (tool_call_id, name, "tool_denied"),
+            _ => return,
+        };
+        let active = super::graph::engine::ACTIVE_GRAPH_STEP.try_with(Clone::clone).ok()
+            .filter(|graph| graph.run_id == self.run_id);
+        let child = self.graph_child.as_deref();
+        let Some(graph) = active.or_else(|| child.and_then(|controls| controls.scope().graph.clone())) else {
+            return;
+        };
+        let thread = child.map(|controls| controls.scope().caller());
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(self.run_id.as_bytes());
+        digest.update([0]);
+        digest.update(call.as_bytes());
+        let label = self.graph_tool_names.get().and_then(|names| names.get(name))
+            .filter(|_| kind != "tool_denied").cloned();
+        let mut receipt = NormalizedEvent::RuntimeStep {
+            run_id: thread.map_or(&self.run_id, |thread| &thread.root_run_id).clone(),
+            step: graph.iteration,
+            kind: kind.to_owned(),
+            graph: Some(graph),
+            observed_at: Some(chrono::Utc::now()),
+            tool: Some(crate::uar::domain::events::GraphStepTool {
+                run_id: self.run_id.clone(),
+                call_id: digest.finalize().iter().map(|byte| format!("{byte:02x}")).collect(),
+                name: label,
+                child_thread_id: thread.map(|thread| thread.thread_id.clone()),
+            }),
+        };
+        self.scrub_graph_labels(&mut receipt);
+        if let Some(root) = child.and_then(|controls| controls.graph_events.as_ref()) {
+            root.emit(receipt).await;
+        } else {
+            self.publish(receipt, presentation_enabled).await;
+        }
+    }
+
     async fn emit(&self, mut event: NormalizedEvent) {
         let mut projection = self.admission_projection.lock().await;
         let Some(projected) = projection.project_or_stage(event) else {
@@ -588,6 +1158,117 @@ impl RunEventEmitter {
         let presentation_enabled = !projection.suppresses_presentation();
         drop(projection);
         event = projected;
+        self.scrub_graph_labels(&mut event);
+        self.publish_graph_tool(&event, presentation_enabled).await;
+        let _publication = self.attempts.publication().await;
+        let terminal = match &event {
+            NormalizedEvent::Cancelled { .. } => Some("cancelled"),
+            NormalizedEvent::Error { .. } => Some("failed"),
+            NormalizedEvent::RunDone { .. } | NormalizedEvent::RunDoneWithUsage { .. } => Some("unresolved"),
+            _ => None,
+        };
+        if terminal.is_some() || matches!(event, NormalizedEvent::Artifact { .. }) {
+            self.publish_attempts(terminal, presentation_enabled).await;
+        }
+        if terminal.is_some() && let Some(graph) = &self.graph_terminal {
+            // The mailbox can finish privately. Its owner still has to commit
+            // the root and may replace a kernel success with a cleanup failure.
+            if let Some(capture) = &self.completion {
+                capture.lock().unwrap_or_else(std::sync::PoisonError::into_inner).record(&event);
+            }
+            graph.stage(event, presentation_enabled);
+            return;
+        }
+        self.publish(event, presentation_enabled).await;
+    }
+
+    async fn publish_attempts(&self, terminal: Option<&'static str>, presentation_enabled: bool) {
+        let _lease = match self.knowledge.get() {
+            Some((authority, lineage)) => match authority.lease(lineage).await {
+                Ok(lease) => Some(lease),
+                Err(_) => return,
+            },
+            None => None,
+        };
+        let Some(runs) = self.runs.upgrade() else { return };
+        let mut runs = runs.write().await;
+        let Some(state) = runs.get_mut(&self.run_id) else { return };
+        let Some(context) = state.run.context.as_object_mut() else { return };
+        let mut history = self.history.lock().await;
+        // Once marked published there is no await between context insertion,
+        // broadcast and durable event enqueue. Cancellation cannot split them.
+        let receipts = self.attempts.completed_receipts(terminal);
+        if receipts.is_empty() { return; }
+        for mut receipt in receipts {
+            // Release ranks only for an actual generation submission carrying the
+            // exact captured fragment. The owner/source lease above guards this run projection.
+            let prepared_hash = receipt.as_object_mut().and_then(|object| object.remove("prepared_knowledge_fragment_hash"));
+            if let Some((hash, rows)) = self.knowledge_adjacency.get()
+                && prepared_hash.as_ref().and_then(serde_json::Value::as_str) == Some(hash.as_str())
+                && receipt["submission"] == "submitted"
+                && matches!(receipt["attempt_kind"].as_str(), Some("primary" | "retry" | "fallback"))
+                && receipt["fragments"].as_array().is_some_and(|fragments| fragments.iter().any(|fragment|
+                    fragment["id"] == "retrieved.rag" && fragment["source"] == "host.knowledge"
+                    && fragment["content_hash"].as_str() == Some(hash.as_str()))) {
+                let adjacency = serde_json::json!({
+                    "method": "document_adjacency_rrf", "attempt_id": receipt["attempt_id"],
+                    "prepared_fragment_hash": hash, "results": rows,
+                });
+                receipt["knowledge_document_adjacency"] = adjacency;
+            }
+            receipt["turn_manifest_hash"] = context.get("turn_manifest").and_then(|turn| turn.get("manifest_hash")).cloned().unwrap_or_default();
+            receipt["compaction"] = context.get("context_reduction").map(|reduction| serde_json::json!({
+                "changed":reduction["changed"], "summary_generated":reduction["summary_generated"],
+                "final_messages": reduction["final_messages"], "final_tokens": reduction["final_tokens"],
+                "protected_groups_preserved": reduction["protected_groups_preserved"],
+            })).unwrap_or_default();
+            if let Some(policy) = context.get("effective_run_policy")
+                && let (Some(provider), Some(model)) = (policy.pointer("/model/provider_id").and_then(|id| id.as_str()),
+                    policy.pointer("/model/model_id").and_then(|id| id.as_str()))
+                && receipt["destination_model"].as_str() == Some(format!("{provider}/{model}").as_str()) {
+                receipt["override_origin"] = policy["model_origin"].clone();
+            }
+            receipt["selected_skills"] = context.get("turn_manifest").and_then(|turn| turn.get("selected_skills")).cloned().unwrap_or_default();
+            receipt["predecessor_run_id"] = context.get("attempt_predecessor").cloned().unwrap_or_default();
+            let public = self.secret_scrubber.project_value(receipt);
+            let Some(id) = public["attempt_id"].as_str() else { continue };
+            let artifact_id = format!("attempt-manifest-{}-{id}", self.run_id);
+            if let Some(rows) = context.entry("attempt_manifests").or_insert_with(|| serde_json::json!([])).as_array_mut() { rows.push(public.clone()); }
+            let event = NormalizedEvent::Artifact { run_id:self.run_id.clone(), artifact:ArtifactPayload {
+                artifact_id, artifact_type:"attempt_manifest".into(), title:"Provider attempt manifest".into(),
+                content:public.to_string(), language:Some("json".into()), metadata:serde_json::json!({"attempt_id":public["attempt_id"]}),
+            }};
+            let event = super::a2ui_output::enforce_output_ceiling(event, self.presentations.as_deref());
+            let published = history.record(&self.run_id, event, self.presentations.as_deref(), presentation_enabled,
+                &self.sender, self.completion.as_deref());
+            if let Some(writer) = &self.run_history { writer.write_events(&self.run_id, published); }
+        }
+        if let Some(writer) = &self.run_history { writer.write_record(&state.run, state.verified_owner.as_ref()); }
+    }
+
+    async fn publish(&self, mut event: NormalizedEvent, presentation_enabled: bool) {
+        let _lease = if let Some((authority, pins)) = self.knowledge.get() {
+            match authority.lease(pins).await {
+                Ok(lease) => Some(lease),
+                Err(_) => {
+                    let terminal = matches!(&event, NormalizedEvent::RunDone { .. } | NormalizedEvent::RunDoneWithUsage { .. });
+                    let blocked = self.knowledge_refusal();
+                    if let Some(runs) = self.runs.upgrade()
+                        && let Some(state) = runs.write().await.get_mut(&self.run_id) {
+                        state.set_kernel_status(RunStatus::Error);
+                    }
+                    if terminal {
+                        self.publish_frame(blocked, false).await;
+                        event = NormalizedEvent::RunDone { run_id: self.run_id.clone() };
+                    } else { event = blocked; }
+                    None
+                }
+            }
+        } else { None };
+        self.publish_frame(event, presentation_enabled).await;
+    }
+
+    async fn publish_frame(&self, event: NormalizedEvent, presentation_enabled: bool) {
         let terminal = matches!(
             &event,
             NormalizedEvent::RunDone { .. }
@@ -602,6 +1283,9 @@ impl RunEventEmitter {
             && let Some(state) = runs.write().await.get_mut(&self.run_id)
         {
             state.terminal_at.get_or_insert_with(Instant::now);
+            if self.knowledge_dispatch.unknown_outcome() {
+                state.run.context["knowledge_tool_outcome_unknown"] = serde_json::Value::Bool(true);
+            }
             terminal_record = Some((state.run.clone(), state.verified_owner.clone()));
             self.retention_work.notify_one();
         }
@@ -642,18 +1326,23 @@ struct ChatRagSearchBackend<'a> {
 }
 
 #[async_trait::async_trait]
-impl RetrievalBackend for ChatRagSearchBackend<'_> {
-    async fn search_one(
+impl DocumentGraphBackend for ChatRagSearchBackend<'_> {
+    async fn search_seed(
         &self,
         sub_query: &str,
         limit: usize,
         min_score: f32,
-    ) -> anyhow::Result<Vec<crate::uar::domain::knowledge::KnowledgeMatch>> {
+    ) -> anyhow::Result<(Vec<crate::uar::domain::knowledge::KnowledgeMatch>, Vec<f32>)> {
         // Same backend as ingestion (`llm.embedding`); see the KB search route.
         // Pinned once so a concurrent backend swap cannot interleave.
-        let query_vec = self.embedding.embed_one(sub_query).await?;
+        let opening = self.embedding.embed_one(sub_query);
+        let query_vec = if let Some((_lease, timeout)) = crate::llm::orchestrator::provider_knowledge_lease().await? {
+            tokio::time::timeout(timeout, opening).await.map_err(|_| KnowledgeBlocked)??
+        } else {
+            opening.await?
+        };
         let kb_id_refs = self.kb_ids.iter().map(String::as_str).collect::<Vec<_>>();
-        self.persistence
+        let matches = self.persistence
             .search_knowledge_scoped_in_space(
                 self.owner_id,
                 &kb_id_refs,
@@ -662,7 +1351,14 @@ impl RetrievalBackend for ChatRagSearchBackend<'_> {
                 min_score,
                 &self.embedding.fingerprint(),
             )
-            .await
+            .await?;
+        Ok((matches, query_vec))
+    }
+
+    async fn neighbors(&self, seed: &crate::uar::domain::knowledge::KnowledgeMatch, query: &[f32], min_score: f32)
+        -> anyhow::Result<Vec<crate::uar::domain::knowledge::KnowledgeMatch>> {
+        document_neighbors(self.persistence, self.owner_id, self.kb_ids, &self.embedding.fingerprint(),
+            &seed.chunk, query, min_score).await
     }
 }
 
@@ -674,12 +1370,15 @@ enum CheckpointProducer {
     Actor(crate::uar::runtime::thread::actor_host::ActorRootBinding),
 }
 
-/// Private authority minted only after the exact durable CAS acknowledgment.
+/// Private request binding. Ordinary continuations already hold the exact CAS.
+/// A graph proposal remains inert until current root controls admit its saved child.
 struct CheckpointResumePermit {
     claim: crate::uar::persistence::checkpoint_resume::CheckpointContinuationClaim,
     envelope: crate::uar::persistence::checkpoint_resume::CheckpointResumeEnvelope,
     owner: crate::uar::runtime::actor::messages::ActorOwner,
+    skill_servers: BTreeMap<String, BTreeMap<String, String>>,
     request_identity: serde_json::Value,
+    graph_claim_result: Option<Arc<std::sync::Mutex<Option<anyhow::Result<()>>>>>,
     approval: Option<crate::uar::persistence::approval_decisions::ApprovalRecord>,
 }
 
@@ -700,6 +1399,7 @@ fn checkpoint_request_identity(
             .as_ref()
             .map(crate::uar::runtime::checkpoint::raw_digest)
             .unwrap_or_else(|| "none".into()),
+        "skill_attachments": request.skill_attachments,
         "response_format": request.response_format,
         "state": serde_json::to_value(&resume.state)?,
         "history": serde_json::to_value(&resume.history)?,
@@ -725,6 +1425,18 @@ fn checkpoint_request_identity(
 }
 
 impl CheckpointResumePermit {
+    async fn claim(&self, store: &dyn crate::uar::persistence::PersistenceLayer) -> anyhow::Result<()> {
+        use crate::uar::persistence::checkpoint_resume::{CheckpointClaimOutcome, CheckpointResumeError};
+        super::checkpoint_host::verify_resume_effects(store, &self.envelope, self.approval.as_ref()).await?;
+        let winner = match store.claim_checkpoint_resume(&self.envelope, &self.claim).await? {
+            CheckpointClaimOutcome::Acquired(claim) => claim,
+            CheckpointClaimOutcome::Existing(_) => return Err(CheckpointResumeError::Conflict.into()),
+        };
+        anyhow::ensure!(winner == self.claim, CheckpointResumeError::Invalid);
+        winner.validate(&self.envelope)?;
+        super::checkpoint_host::verify_resume_effects(store, &self.envelope, self.approval.as_ref()).await
+    }
+
     fn accepts(
         &self,
         request: &crate::uar::runtime::turn::RunExecutionRequest,
@@ -807,30 +1519,6 @@ fn agent_cost_limit_from_extensions(
         .and_then(serde_json::Value::as_f64)
 }
 
-/// Correlate matched-skill activation against actually-invoked tools (CH-08).
-///
-/// `skill_servers` maps each matched skill's id to the MCP server name(s) its
-/// `mcp_config` introduced (captured before registries are merged, since the
-/// merged registry no longer distinguishes which skill contributed which
-/// server). `invoked_tool_servers` is the set of server names the run's
-/// actually-invoked tools resolved back to. A skill is "used" if any of its
-/// servers appears in that set. Returns one entry per key in `skill_servers`
-/// including prompt-only skills (an empty server list), whose outcome follows
-/// the terminal run status rather than a nonexistent tool-use signal.
-fn correlate_skill_activation_outcomes(
-    skill_servers: &HashMap<String, Vec<String>>,
-    invoked_tool_servers: &HashSet<String>,
-) -> Vec<(String, bool)> {
-    skill_servers
-        .iter()
-        .map(|(skill_id, servers)| {
-            let used =
-                servers.is_empty() || servers.iter().any(|s| invoked_tool_servers.contains(s));
-            (skill_id.clone(), used)
-        })
-        .collect()
-}
-
 #[derive(Clone)]
 pub struct RunManager {
     // Map run_id -> (Run metadata, broadcast sender)
@@ -859,6 +1547,7 @@ pub struct RunManager {
     /// Classifier configuration
     classifier_config: ClassifierConfig,
     harness_config: crate::config::HarnessConfig,
+    scoped_skill_definitions: HashMap<String, crate::config::OwnerSkillDefinitions>,
     project_instructions_config:
         crate::uar::runtime::project_instructions::ProjectInstructionsConfig,
     world_state_config: crate::uar::runtime::world_state::sections::WorldStateConfig,
@@ -901,6 +1590,8 @@ pub struct RunManager {
     primary_driver: Option<Arc<dyn LlmDriver>>,
     /// Exact host-reviewed per-destination preparation contracts. Configured
     /// runtimes fail closed when a selected primary or fallback has no profile.
+    routing_policy: Option<Arc<HostRoutingPolicy>>,
+    prompt_cache: Option<Arc<dyn crate::uar::prompt_cache::PromptCacheProvider>>,
     destination_preparations: Option<Arc<crate::llm::DestinationRequestPreparations>>,
     /// Serialized root approval channels, shared with hosted descendants.
     /// Only the authenticated host resolver can deliver a decision.
@@ -1003,6 +1694,10 @@ async fn resolve_credential_binding(
             )
             .await?
     };
+    anyhow::ensure!(
+        decision.provider_id() == provider_id && decision.endpoint() == endpoint,
+        "credential decision does not match the selected connection"
+    );
     let cfg = crate::uar::runtime::turn::bindings::apply_credential_decision(cfg, &decision)?;
     Ok((cfg, decision))
 }
@@ -1013,6 +1708,23 @@ async fn resolve_credential_binding(
 /// log, but only after the run's secret scrubber has projected it; every other
 /// category is logged by code, stage, and category alone.
 fn run_binding_failure(error: &anyhow::Error) -> (&'static str, &'static str) {
+    use crate::uar::security::credentials::CredentialPolicyError;
+
+    if let Some(cause) = error.downcast_ref::<CredentialPolicyError>() {
+        let category = match cause {
+            CredentialPolicyError::SourceDenied => "credential_source_denied",
+            CredentialPolicyError::IdentityRequired => "credential_identity_required",
+            CredentialPolicyError::InstallationIdRequired => "credential_installation_id_required",
+            CredentialPolicyError::MigrationRequired => "credential_migration_required",
+        };
+        return ("credential_binding", category);
+    }
+    if error
+        .downcast_ref::<crate::llm::router::DestinationAdmissionError>()
+        .is_some()
+    {
+        return ("destination_admission", "destination_unavailable");
+    }
     if let Some(origin) =
         error.downcast_ref::<crate::uar::runtime::cost_budget::BudgetFailureOrigin>()
     {
@@ -1042,10 +1754,6 @@ fn run_binding_failure(error: &anyhow::Error) -> (&'static str, &'static str) {
         "Fallback model lacks credential decision" | "credential binding unavailable" => {
             ("credential_binding", "credential_binding_missing")
         }
-        "credential_source_denied"
-        | "credential_identity_required"
-        | "credential_installation_id_required"
-        | "credential_migration_required" => ("credential_binding", "credential_source_denied"),
         _ => ("client_construction", "client_capture_failed"),
     }
 }
@@ -1329,14 +2037,8 @@ impl RunManager {
             .await?
             .ok_or_else(|| anyhow::anyhow!("Direct tool execution was not admitted"))?;
         runtime.claim(&admitted).await?;
-        let result = self
-            .global_mcp
-            .call_namespaced_tool_with_meta(
-                tool_name,
-                arguments,
-                admitted.host_receipt.mcp_request_meta(),
-            )
-            .await;
+        let result = runtime.dispatch(&admitted, self.global_mcp.call_namespaced_tool_with_meta(
+            tool_name, arguments, admitted.host_receipt.mcp_request_meta())).await?;
         runtime.finish(&admitted, result.is_ok()).await?;
         result
     }
@@ -1448,6 +2150,7 @@ impl RunManager {
             classifier_config,
             skill_required_roles: BTreeMap::new(),
             harness_config: crate::config::HarnessConfig::default(),
+            scoped_skill_definitions: HashMap::new(),
             project_instructions_config: Default::default(),
             world_state_config: Default::default(),
             world_state_clock: Arc::new(crate::uar::runtime::world_state::sections::SystemClock),
@@ -1468,6 +2171,8 @@ impl RunManager {
             ),
             a2ui_backbone: crate::uar::a2ui::realtime::InMemoryReplayBackbone::new(),
             primary_driver: None,
+            routing_policy: None,
+            prompt_cache: None,
             destination_preparations: None,
             approvals,
             root_cancellation,
@@ -1846,6 +2551,164 @@ impl RunManager {
             })
     }
 
+    fn current_skill_authority(
+        &self, artifact: &AgentArtifact, owner: Option<&crate::uar::runtime::actor::messages::ActorOwner>,
+        owner_id: &str, conversation: &str, require_registered: bool, ceiling: &EffectiveRunPolicy,
+    ) -> super::skills::current_authority::CurrentSkillAuthority {
+        super::skills::current_authority::CurrentSkillAuthority {
+            registry: Arc::clone(self.skill_service.as_ref().map_or(&self.skills, |service| service.registry())),
+            persistence: self.persistence.clone(), settings: self.settings_manager.clone(),
+            owner: owner.cloned(), owner_id: owner_id.to_owned(), conversation_id: conversation.to_owned(),
+            artifact: artifact.clone(), require_registered, ceiling: ceiling.clone(),
+            required_roles: self.skill_required_roles.clone(),
+        }
+    }
+
+    pub(crate) const UNKNOWN_TOOL_MESSAGE: &'static str = "Tool outcome is unknown; reconcile before retrying";
+
+    pub(crate) async fn run_has_unknown_tool_outcome(&self, user: &crate::uar::security::claims::UserContext,
+        run_id: &str) -> bool {
+        self.get_run_for_context(user, run_id).await.is_some_and(|run| run.context["knowledge_tool_outcome_unknown"] == true)
+    }
+
+    pub(crate) fn knowledge_handoff_timeout(&self) -> Duration {
+        Duration::from_millis(self.resilience_policy.request_timeout_ms)
+    }
+
+    async fn block_knowledge_run(&self, emitter: &RunEventEmitter) {
+        emitter.admission_projection.lock().await.begin_reduced_failure(emitter.secret_scrubber.clone());
+        if let Some(state) = self.active_runs.write().await.get_mut(&emitter.run_id) {
+            state.set_kernel_status(RunStatus::Error);
+        }
+        emitter.emit(NormalizedEvent::Error { run_id: emitter.run_id.clone(),
+            code: KnowledgeBlocked::CODE.into(), message: KnowledgeBlocked.to_string() }).await;
+        emitter.emit(NormalizedEvent::RunDone { run_id: emitter.run_id.clone() }).await;
+        self.run_cancellations.write().await.remove(&emitter.run_id);
+    }
+
+    fn run_knowledge_lineage(run: &Run, checkpoint: bool) -> Result<KnowledgeLineage, KnowledgeBlocked> {
+        if let Some(value) = run.context.get("knowledge_lineage") {
+            return serde_json::from_value(value.clone()).map_err(|_| KnowledgeBlocked);
+        }
+        let retrieved = run.context.pointer("/turn_manifest/fragments").and_then(serde_json::Value::as_array)
+            .is_some_and(|parts| parts.iter().any(|part| part["id"] == "retrieved.rag"));
+        let uncertain_checkpoint = checkpoint && run.context.pointer("/effective_run_policy/knowledge_bases/ids")
+            .and_then(serde_json::Value::as_array).is_none_or(|ids| !ids.is_empty());
+        if retrieved || uncertain_checkpoint { return Err(KnowledgeBlocked); }
+        Ok(KnowledgeLineage::default())
+    }
+
+    async fn lease_resident_knowledge(&self, owner: Option<&super::actor::messages::ActorOwner>,
+        run: &Run) -> Result<Option<KnowledgeLease>, KnowledgeBlocked> {
+        let lineage = Self::run_knowledge_lineage(run, false)?;
+        if lineage.is_empty() { return Ok(None); }
+        let partition = run.context["knowledge_owner"].as_str().ok_or(KnowledgeBlocked)?;
+        self.retained_knowledge_authority(owner, partition, run)?.lease(&lineage).await.map(Some)
+    }
+
+    fn historical_message_lineage(run: &Run) -> Result<KnowledgeLineage, KnowledgeBlocked> {
+        if run.context.get("knowledge_lineage").is_none()
+            && run.context.pointer("/turn_manifest/fragments").and_then(serde_json::Value::as_array).is_none() {
+            return Err(KnowledgeBlocked);
+        }
+        Self::run_knowledge_lineage(run, false)
+    }
+
+    pub(crate) fn run_uses_knowledge(run: &Run) -> bool {
+        Self::run_knowledge_lineage(run, false).map_or(true, |lineage| !lineage.is_empty())
+    }
+
+    fn retained_knowledge_authority(&self, owner: Option<&super::actor::messages::ActorOwner>,
+        partition: &str, run: &Run) -> Result<KnowledgeAuthority, KnowledgeBlocked> {
+        let snapshot = crate::uar::domain::artifact::AgentArtifactSnapshot::from_run_context(&run.context)
+            .map_err(|_| KnowledgeBlocked)?;
+        let ceiling = serde_json::from_value(run.context.get("effective_run_policy").cloned().ok_or(KnowledgeBlocked)?)
+            .map_err(|_| KnowledgeBlocked)?;
+        let conversation = run.conversation_id.as_deref().ok_or(KnowledgeBlocked)?;
+        let registered = run.context.pointer("/host_resources/artifact_inline").and_then(serde_json::Value::as_bool) != Some(true)
+            && run.context.get("effective_collaboration_binding").is_none_or(serde_json::Value::is_null)
+            && !matches!(snapshot.source.kind.as_str(), "inline" | "embedded");
+        Ok(KnowledgeAuthority::new(self.current_skill_authority(&snapshot.artifact, owner,
+            partition, conversation, registered, &ceiling), Arc::clone(&self.vector_matcher),
+            self.knowledge_handoff_timeout()))
+    }
+
+    pub(crate) async fn authorize_knowledge_batch_item(&self, user: &crate::uar::security::claims::UserContext,
+        run: &Run, checkpoint: bool, lease: &mut Option<KnowledgeLease>) -> Result<(), KnowledgeBlocked> {
+        let lineage = Self::run_knowledge_lineage(run, checkpoint)?;
+        if lineage.is_empty() { return Ok(()); }
+        let partition = user.session_owner_key().map_err(|_| KnowledgeBlocked)?;
+        if run.context["knowledge_owner"].as_str() != Some(partition.as_str()) { return Err(KnowledgeBlocked); }
+        let owner = (partition != crate::session::ANONYMOUS_SESSION_OWNER)
+            .then(|| super::actor::messages::ActorOwner::from_verified_context(user))
+            .transpose().map_err(|_| KnowledgeBlocked)?;
+        let authority = self.retained_knowledge_authority(owner.as_ref(), &partition, run)?;
+        if lease.is_some() {
+            authority.check(&lineage).await?;
+        } else {
+            *lease = Some(authority.lease(&lineage).await?);
+        }
+        Ok(())
+    }
+
+    async fn lease_retained_knowledge(&self, user: &crate::uar::security::claims::UserContext,
+        run: &Run, checkpoint: bool) -> Result<Option<KnowledgeLease>, KnowledgeBlocked> {
+        let mut lease = None;
+        self.authorize_knowledge_batch_item(user, run, checkpoint, &mut lease).await?;
+        Ok(lease)
+    }
+
+    pub(crate) async fn authorize_run_knowledge(&self, user: &crate::uar::security::claims::UserContext,
+        run: &Run) -> Result<Option<KnowledgeLease>, KnowledgeBlocked> {
+        self.lease_retained_knowledge(user, run, false).await
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) async fn lease_client_knowledge_runs(&self, user: &crate::uar::security::claims::UserContext,
+        runs: &BTreeSet<String>) -> Result<Option<KnowledgeLease>, KnowledgeBlocked> {
+        tokio::time::timeout(self.knowledge_handoff_timeout(), async {
+            // Load owner-bound records before acquiring a release permit.
+            let mut sources = Vec::with_capacity(runs.len());
+            for id in runs { sources.push(self.get_run_for_context(user, id).await.ok_or(KnowledgeBlocked)?); }
+            let mut lease = None;
+            for run in sources {
+                self.authorize_knowledge_batch_item(user, &run, true, &mut lease).await?;
+            }
+            Ok(lease)
+        }).await.map_err(|_| KnowledgeBlocked)?
+    }
+
+    pub(crate) async fn blocked_session_knowledge_under_lease(&self, user: &crate::uar::security::claims::UserContext,
+        session: &crate::session::Session, lease: &mut Option<KnowledgeLease>) -> BTreeSet<String> {
+        let deadline = tokio::time::Instant::now() + self.knowledge_handoff_timeout();
+        let mut blocked = BTreeSet::new();
+        let mut states = BTreeMap::new();
+        let mut unknown_prefix = false;
+        for entry in session.knowledge_messages() {
+            if entry.known_source_free() { continue; }
+            let Some(id) = entry.knowledge_run_id.as_ref().or(entry.run_id.as_ref()) else {
+                unknown_prefix = true;
+                blocked.insert(entry.message_id);
+                continue;
+            };
+            if !states.contains_key(id) {
+                let pins = tokio::time::timeout_at(deadline, async {
+                    let run = self.get_run_for_context(user, id).await?;
+                    if run.conversation_id.as_deref() != Some(session.id()) { return None; }
+                    self.authorize_knowledge_batch_item(user, &run, false, lease).await.ok()?;
+                    Self::historical_message_lineage(&run).ok()
+                }).await.ok().flatten();
+                states.insert(id.clone(), pins);
+            }
+            if (unknown_prefix && entry.knowledge.is_empty())
+                || states.get(id).and_then(Option::as_ref) != Some(&entry.knowledge) {
+                unknown_prefix = true;
+                blocked.insert(entry.message_id);
+            }
+        }
+        blocked
+    }
+
     /// Warm continuation cannot retain protected eligibility after credential-role removal.
     pub(crate) async fn authorize_run_skill_roles(
         &self,
@@ -1916,6 +2779,12 @@ impl RunManager {
             config,
         ));
         self
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn with_direct_a2a_graph_peer(mut self, endpoint: &str) -> anyhow::Result<Self> {
+        Arc::make_mut(&mut self.a2a_peers).require_direct_transport(endpoint)?;
+        Ok(self)
     }
 
     pub(crate) fn trusted_a2a_peer(
@@ -2002,8 +2871,9 @@ impl RunManager {
         self
     }
 
-    /// Set the skill service for coordinated skill management.
-    pub fn with_harness_config(mut self, config: crate::config::HarnessConfig) -> Self {
+    /// Install host definitions separately from the settings inherited by runs.
+    pub fn with_harness_config(mut self, mut config: crate::config::HarnessConfig) -> Self {
+        self.scoped_skill_definitions = std::mem::take(&mut config.scoped_skill_definitions);
         self.harness_config = config;
         self
     }
@@ -2292,6 +3162,155 @@ impl RunManager {
     #[must_use]
     pub fn with_llm_driver(mut self, driver: Arc<dyn LlmDriver>) -> Self {
         self.primary_driver = Some(driver);
+        self
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn with_prompt_cache_provider(mut self, provider: Arc<dyn crate::uar::prompt_cache::PromptCacheProvider>) -> Self {
+        self.prompt_cache = Some(provider);
+        self
+    }
+
+    pub(crate) fn is_terminal_graph_node(&self, node: &str) -> bool {
+        self.agent_graph.as_ref().is_some_and(|graph| graph.is_terminal_node(node))
+    }
+
+    async fn govern_session_history(
+        &self, retained: &crate::session::Session, staged: &crate::session::Session, dialogue: &crate::session::Session,
+        owner: Option<&crate::uar::runtime::actor::messages::ActorOwner>,
+        registered_revision: Option<&str>, grant: Option<&crate::llm::task_classifier::HistoryProsePolicy>,
+        supplied_history: Option<&[Message]>, existing_partition: bool,
+        current_input: Option<(&Message, &crate::session::SessionMessageMetadata)>,
+    ) -> anyhow::Result<Option<BTreeMap<usize, String>>> {
+        use crate::uar::runtime::checkpoint::ProtectedHistoryProvenance;
+        let prior = retained.protected_history_provenance();
+        let ordinary = prior.is_none() && grant.is_none();
+        if ordinary && (!existing_partition || self.persistence.is_none() || owner.is_none()) { return Ok(None); }
+        let owner = owner.ok_or_else(|| anyhow::anyhow!("protected_history_owner_missing"))?.session_owner_key()?;
+        let store = self.persistence.as_ref().ok_or_else(|| anyhow::anyhow!("protected_history_storage_missing"))?;
+        let loaded = store.load_session(&owner, retained.id()).await?;
+        if ordinary && loaded.as_ref().is_none_or(|saved| saved.protected_history_provenance().is_none()) {
+            return Ok(None);
+        }
+        let saved = loaded.ok_or_else(|| anyhow::anyhow!("protected_history_session_missing"))?;
+        anyhow::ensure!(saved.id() == retained.id() && saved.owner_id() == owner && retained.owner_id() == owner,
+            "protected_history_partition_mismatch");
+        let live = grant.zip(registered_revision);
+        let stored = saved.protected_history_provenance();
+        anyhow::ensure!(prior.is_none() || prior == stored, "protected_history_provenance_mismatch");
+        let new = match (&stored, live) {
+            (None, Some((grant, revision))) => Some(ProtectedHistoryProvenance::for_session(&saved, revision, grant.provenance())?),
+            _ => None,
+        };
+        let seal = stored.as_ref().or(new.as_ref()).ok_or_else(|| anyhow::anyhow!("protected_history_provenance_missing"))?;
+        anyhow::ensure!(seal.owner_id == owner && seal.session_id == retained.id(), "protected_history_partition_mismatch");
+        saved.verify_protected_prefix(seal)?;
+        retained.verify_protected_prefix(seal)?;
+        let state = saved.to_state();
+        let retained_state = retained.to_state();
+        anyhow::ensure!(retained_state.messages.len() == state.messages.len()
+            && serde_json::to_vec(&retained_state.messages)? == serde_json::to_vec(&state.messages)?
+            && retained_state.message_metadata.iter().map(|(i, m)| (i, &m.message_id)).eq(
+                state.message_metadata.iter().map(|(i, m)| (i, &m.message_id))),
+            "protected_history_partition_changed");
+        if let Some(supplied) = supplied_history {
+            let prefix = supplied.get(..state.messages.len()).ok_or_else(|| anyhow::anyhow!("protected_history_partition_changed"))?;
+            anyhow::ensure!(serde_json::to_vec(prefix)? == serde_json::to_vec(&state.messages)?, "protected_history_partition_changed");
+            // Restore original durable identities. A supplied extension has no
+            // prose grant. Assign each new occurrence an identity only once.
+            let restored = saved.detached_copy();
+            for message in &supplied[state.messages.len()..] {
+                let mut appended = message.clone();
+                if appended.role == MessageRole::System { appended.role = MessageRole::User; }
+                restored.add_message(appended);
+            }
+            if let Some((message, metadata)) = current_input {
+                restored.add_message_with_metadata(message.clone(), metadata.clone());
+            }
+            staged.replace_message_history_from(&restored)?;
+        } else {
+            let staged_state = staged.to_state();
+            let prefix = staged_state.messages.get(..state.messages.len()).ok_or_else(|| anyhow::anyhow!("protected_history_partition_changed"))?;
+            anyhow::ensure!(serde_json::to_vec(prefix)? == serde_json::to_vec(&state.messages)?, "protected_history_partition_changed");
+        }
+        let eligible = if supplied_history.is_none() && live.is_some_and(|(grant, revision)|
+            revision == seal.agent_revision && grant.provenance() == seal.grant_sha256) {
+            grant.map(|grant| grant.eligible_indices(&owner, retained.id(), &state.messages, &state.message_metadata))
+                .unwrap_or_default().into_iter().filter_map(|index| state.messages.get(index)
+                    .map(|record| (index, crate::uar::runtime::checkpoint::raw_digest(record)))).collect()
+        } else { BTreeMap::new() };
+        if stored.is_none() {
+            let enrollment = saved.detached_copy();
+            enrollment.enroll_protected_history(seal)?;
+            match store.save_session(&enrollment).await {
+                Ok(()) => retained.publish_protected_enrollment(&enrollment)?,
+                Err(error) => {
+                    let Some(committed) = store.load_session(&owner, retained.id()).await? else { return Err(error) };
+                    anyhow::ensure!(committed.protected_history_provenance().as_ref() == Some(seal), "protected_history_enrollment_conflict");
+                    let committed_state = committed.to_state();
+                    let expected = enrollment.to_state();
+                    expected.validate_save_over(Some(&committed_state))?;
+                    anyhow::ensure!(expected.messages.len() == committed_state.messages.len(), "protected_history_enrollment_conflict");
+                    retained.publish_protected_enrollment(&committed)?;
+                }
+            }
+        } else {
+            retained.publish_protected_enrollment(&saved)?;
+        }
+        staged.carry_protected_history(seal)?;
+        dialogue.carry_protected_history(seal)?;
+        Ok(Some(eligible))
+    }
+
+    async fn claimed_terminal_child_result(
+        &self, client: Option<&crate::uar::runtime::turn::client_tools::ClientToolInput>,
+        owner: Option<&crate::uar::runtime::actor::messages::ActorOwner>,
+        agent: &str, session: &str, exact: Option<&ModelRoute>,
+        registration_revision: Option<&str>, target_digest: Option<&str>,
+    ) -> anyhow::Result<Option<String>> {
+        let Some(client) = client else { return Ok(None) };
+        let Some(graph) = &client.graph_state else { return Ok(None) };
+        let Some(mark) = graph.pointer("/data/_uar_delegated_caller_batch") else { return Ok(None) };
+        if client.delegation.is_some() { return Ok(None); }
+        let exact = exact.ok_or_else(|| anyhow::anyhow!("delegated_result_exact_route_missing"))?;
+        let target = format!("{}/{}", exact.provider_id, exact.model_id);
+        anyhow::ensure!(graph.pointer("/data/_uar_modeled_root_destination").and_then(serde_json::Value::as_str)
+            == Some(target.as_str()), "delegated_result_exact_route_mismatch");
+        anyhow::ensure!(client.visible_history.is_some() && client.budget_snapshot.is_some(), "delegated_result_claim_missing");
+        let node = graph.pointer("/data/_client_tool_resume_node").and_then(serde_json::Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("delegated_result_node_missing"))?;
+        anyhow::ensure!(self.is_terminal_graph_node(node), "delegated_result_node_changed");
+        let pin: crate::uar::runtime::graph::delegation::ModeledRootPin = serde_json::from_value(
+            graph.pointer("/data/_uar_modeled_root_pin").cloned().unwrap_or_default()
+        )?;
+        anyhow::ensure!(pin.model == target && Some(pin.registration_revision.as_str()) == registration_revision
+            && Some(pin.target_digest.as_str()) == target_digest && !pin.connection_fingerprint.is_empty(),
+            "delegated_result_exact_route_mismatch");
+        let owner = owner.ok_or_else(|| anyhow::anyhow!("delegated_result_owner_missing"))?;
+        let store = self.persistence.as_ref().ok_or_else(|| anyhow::anyhow!("delegated_result_store_missing"))?;
+        let batch = mark["batch"].as_str().ok_or_else(|| anyhow::anyhow!("delegated_result_batch_missing"))?;
+        let row = store.load_client_tool_continuation(&owner.session_owner_key()?, owner.tenant_id(), agent, batch).await?
+            .ok_or_else(|| anyhow::anyhow!("delegated_result_batch_missing"))?;
+        row.validate()?;
+        let source = row.execution_source.as_ref().ok_or_else(|| anyhow::anyhow!("delegated_result_source_missing"))?;
+        anyhow::ensure!(row.source_settled && row.state == crate::uar::persistence::client_tools::ClientToolContinuationState::Claimed
+            && row.graph_state.as_ref() == Some(graph) && row.budget_snapshot == client.budget_snapshot
+            && row.session_id.as_deref() == Some(session) && mark["root"].as_str() == Some(row.source_run_id.as_str())
+            && mark["source"] == serde_json::to_value(source)?, "delegated_result_claim_mismatch");
+        let mut expected = row.canonical_transcript.as_array().cloned().ok_or_else(|| anyhow::anyhow!("delegated_result_history_missing"))?;
+        let results = row.result_batch.as_ref().ok_or_else(|| anyhow::anyhow!("delegated_result_batch_missing"))?;
+        let suffix = client.history.get(expected.len()..).ok_or_else(|| anyhow::anyhow!("delegated_result_history_missing"))?;
+        anyhow::ensure!(suffix.len() == results.len() && suffix.iter().all(|message| message["role"] == "tool"
+            && message["tool_call_id"].as_str().is_some_and(|id| results.get(id) == Some(&message["content"]))),
+            "delegated_result_payload_mismatch");
+        expected.extend_from_slice(suffix);
+        anyhow::ensure!(client.history == expected, "delegated_result_history_mismatch");
+        Ok(Some(pin.connection_fingerprint))
+    }
+
+    #[cfg(feature = "server")]
+    pub(crate) fn with_routing_policy(mut self, policy: Arc<HostRoutingPolicy>) -> Self {
+        self.routing_policy = Some(policy);
         self
     }
 
@@ -2747,6 +3766,7 @@ impl RunManager {
             HashMap::<String, crate::uar::persistence::tool_admission::ToolAdmissionEvidence>::new(
             );
         for record in &records {
+            record.validate()?;
             latest.insert(record.invocation_id.clone(), record.clone());
         }
         for stale in latest.into_values().filter(|record| {
@@ -2772,21 +3792,51 @@ impl RunManager {
     /// Cancels the run's cancellation token (which aborts the in-flight LLM
     /// stream and tool execution at the next await point) and resolves any
     /// pending tool approval as aborted so a run parked on the approval gate
-    /// unblocks promptly. Returns `true` if a live run was found and cancelled,
-    /// `false` for an unknown or already-terminal run (idempotent).
+    /// unblocks promptly. Returns `true` when the live cancellation request
+    /// was accepted and its pending approval cancellation was confirmed.
     pub async fn cancel_run(&self, run_id: &str) -> bool {
+        self.cancel_registered_run(run_id).await.unwrap_or(false)
+    }
+
+    async fn cancel_registered_run(&self, run_id: &str) -> Option<bool> {
         let token = {
             let cancels = self.run_cancellations.read().await;
             cancels.get(run_id).cloned()
-        };
-        let Some(token) = token else {
-            return false;
-        };
+        }?;
         // The approval queue observes the same token and drops only its own
         // pending request. A child cancellation cannot clear a sibling's slot.
-        token.cancel();
+        let approval_cancellation = self.approvals.cancel_explicit_root(run_id, &token).await;
+        self.cost_budget.acknowledge_cancel(run_id, &token);
+        self.publish_pending_graph_cleanup(run_id).await;
+        if let Err(error) = approval_cancellation {
+            tracing::error!(%run_id, %error, "Approval cancellation could not be confirmed");
+            return Some(false);
+        }
         tracing::info!(run_id = %run_id, "Run cancellation requested");
-        true
+        Some(true)
+    }
+
+    /// The peer can hold the accepted SendMessage indefinitely before its first
+    /// receipt. Owner observers must see the outstanding work while join waits.
+    async fn publish_pending_graph_cleanup(&self, run_id: &str) {
+        let mut runs = self.active_runs.write().await;
+        let Some(state) = runs.get_mut(run_id) else { return; };
+        if state.run.context.get(GRAPH_HISTORY_VERSION_KEY).is_none()
+            || state.run.context["graph_terminal_cursor"].is_u64() { return; }
+        let (mut usage, held) = self.cost_budget.graph_usage(run_id);
+        if !held { return; }
+        usage["cancellation_cleanup_pending"] = true.into();
+        if state.run.context["graph_usage"] == usage { return; }
+        let mut history = state.history.lock().await;
+        state.run.context["graph_usage"] = usage.clone();
+        let events = history.record(run_id, NormalizedEvent::StatePatch {
+            run_id: run_id.to_owned(),
+            patch: vec![StatePatchOp { op: "add".into(), path: "/graph_usage".into(), value: Some(usage) }],
+        }, None, false, &state.sender, None);
+        if let Some(writer) = &self.run_history {
+            writer.write_events(run_id, events);
+            writer.write_record(&state.run, state.verified_owner.as_ref());
+        }
     }
 
     /// Subscribe before inspecting an admitted attempt's local run binding.
@@ -2809,8 +3859,10 @@ impl RunManager {
             if cancellation.is_cancelled() {
                 return false;
             }
-            if self.cancel_run_for_user(user_id, run_id).await {
-                return true;
+            if self.get_run_for_user(user_id, run_id).await.is_some()
+                && let Some(accepted) = self.cancel_registered_run(run_id).await
+            {
+                return accepted;
             }
             tokio::select! {
                 _ = cancellation.cancelled() => return false,
@@ -3137,6 +4189,37 @@ impl RunManager {
         .await
     }
 
+    pub(crate) async fn normalize_knowledge_denials(&self, partition: Option<&str>, policy: &mut RunPolicy) {
+        if policy.knowledge_bases.denied_ids.is_empty() { return; }
+        let resolved = async {
+            let (db, owner) = self.persistence.as_ref().zip(partition).ok_or(KnowledgeBlocked)?;
+            let mut aliases: BTreeSet<String> = policy.knowledge_bases.denied_ids.iter().cloned().collect();
+            for selector in &policy.knowledge_bases.denied_ids {
+                let kb = match db.get_knowledge_base(owner, selector).await? {
+                    Some(kb) => Some(kb),
+                    None => db.get_knowledge_base_by_name(owner, selector).await?,
+                };
+                if let Some(kb) = kb {
+                    aliases.insert(kb.id.clone());
+                    // A literal ID shadows the same string used as another KB's name.
+                    let named = match db.get_knowledge_base(owner, &kb.name).await? {
+                        Some(by_id) => Some(by_id),
+                        None => db.get_knowledge_base_by_name(owner, &kb.name).await?,
+                    };
+                    if named.is_some_and(|target| target.id == kb.id) { aliases.insert(kb.name); }
+                }
+            }
+            Ok::<_, anyhow::Error>(aliases)
+        }.await;
+        match resolved {
+            Ok(aliases) => policy.knowledge_bases.denied_ids = aliases.into_iter().collect(),
+            Err(_) => {
+                policy.knowledge_bases.mode = SelectionMode::None;
+                policy.knowledge_bases.ids.clear();
+            }
+        }
+    }
+
     async fn resolve_effective_policy_with_catalog(
         &self,
         artifact: &AgentArtifact,
@@ -3148,6 +4231,13 @@ impl RunManager {
         additional_tools: Option<&BTreeSet<String>>,
         verified_owner: Option<&crate::uar::runtime::actor::messages::ActorOwner>,
     ) -> EffectiveRunPolicy {
+        let mut turn = turn;
+        if let Some(policy) = turn.as_mut() {
+            let verified_partition = verified_owner.and_then(|owner| owner.session_owner_key().ok());
+            let partition = verified_partition.as_deref().or_else(|| (owner_id == crate::session::ANONYMOUS_SESSION_OWNER)
+                .then_some(crate::session::ANONYMOUS_SESSION_OWNER));
+            self.normalize_knowledge_denials(partition, policy).await;
+        }
         let Some(settings_manager) = self.settings_manager.as_ref() else {
             return self
                 .resolve_legacy_run_policy(
@@ -3647,6 +4737,20 @@ impl RunManager {
         Ok(self.execute_request_with_run_id(request, run_id).await)
     }
 
+    /// A protected definition must match the graph actually installed in
+    /// this process. Historical opaque graphs and replaced drivers stay inert.
+    pub(crate) fn require_installed_checkpoint_execution(
+        &self, envelope: &crate::uar::persistence::checkpoint_resume::CheckpointResumeEnvelope,
+    ) -> anyhow::Result<()> {
+        use crate::uar::persistence::checkpoint_resume::CheckpointResumeError;
+        let source = envelope.source_run()?;
+        let graph = self.uses_agent_graph_for(&source.agent_id);
+        anyhow::ensure!(self.primary_driver.is_none() && graph == envelope.graph_cut()?.is_some()
+            && (!graph || self.agent_graph.as_ref().is_some_and(|graph| graph.delivery_graph())),
+            CheckpointResumeError::ExecutionUnavailable);
+        Ok(())
+    }
+
     pub(crate) async fn execute_checkpoint_approval(
         &self,
         request: crate::uar::runtime::turn::RunExecutionRequest,
@@ -3681,7 +4785,7 @@ impl RunManager {
 
     async fn execute_checkpoint_admitted(
         &self,
-        request: crate::uar::runtime::turn::RunExecutionRequest,
+        mut request: crate::uar::runtime::turn::RunExecutionRequest,
         envelope: &crate::uar::persistence::checkpoint_resume::CheckpointResumeEnvelope,
         bound: bool,
         approval: Option<crate::uar::persistence::approval_decisions::ApprovalRecord>,
@@ -3689,7 +4793,7 @@ impl RunManager {
         actor_root: bool,
     ) -> anyhow::Result<String> {
         use crate::uar::persistence::checkpoint_resume::{
-            CheckpointClaimOutcome, CheckpointContinuationClaim, CheckpointResumeError,
+            CheckpointContinuationClaim, CheckpointResumeError,
         };
         anyhow::ensure!(
             !self.root_cancellation.is_cancelled(),
@@ -3701,8 +4805,11 @@ impl RunManager {
         } else {
             envelope.require_restorable_execution()?;
         }
-        if self.uses_agent_graph(&request.artifact) || self.primary_driver.is_some() {
-            return Err(CheckpointResumeError::ExecutionUnavailable.into());
+        self.require_installed_checkpoint_execution(envelope)?;
+        let graph_target = self.uses_agent_graph(&request.artifact);
+        if graph_target && (request.client_tools.is_some() || approval.is_some() || request.a2a_delegation.is_some()
+            || request.input.as_deref().is_some_and(|input| !input.is_empty()) || request.current_user_content.is_some()) {
+            return Err(CheckpointResumeError::AdmissionDenied.into());
         }
         let principal = request
             .verified_owner
@@ -3737,10 +4844,58 @@ impl RunManager {
         {
             return Err(CheckpointResumeError::Invalid.into());
         }
+        let lineage = Self::run_knowledge_lineage(&source, true)?;
+        if !lineage.is_empty() {
+            anyhow::ensure!(source.context["knowledge_owner"].as_str() == Some(envelope.owner_key.as_str()), KnowledgeBlocked);
+            self.retained_knowledge_authority(request.verified_owner.as_ref(), &envelope.owner_key, &source)?
+                .check(&lineage).await?;
+        }
+        let pins = envelope.skill_activations()?;
+        let mut skill_servers = BTreeMap::new();
+        if !pins.is_empty() {
+            let ceiling: EffectiveRunPolicy = serde_json::from_value(source.context.get("effective_run_policy")
+                .cloned().ok_or(CheckpointResumeError::Invalid)?).map_err(|_| CheckpointResumeError::Invalid)?;
+            let inline = source.context.pointer("/host_resources/artifact_inline")
+                .and_then(serde_json::Value::as_bool) == Some(true);
+            let registered = !inline && request.collaboration_binding.is_none()
+                && !matches!(source_artifact.source.kind.as_str(), "inline" | "embedded");
+            let authority = self.current_skill_authority(&request.artifact, request.verified_owner.as_ref(),
+                &envelope.owner_key, &checkpoint.thread_id, registered, &ceiling);
+            let definitions = self.scoped_skill_definitions.get(&envelope.owner_key);
+            for pin in &pins {
+                let base = authority.definition(&pin.skill_id).await.map_err(|_| CheckpointResumeError::AdmissionDenied)?;
+                let scoped = definitions.and_then(|defs| defs.body_for(&pin.skill_id, &checkpoint.thread_id,
+                    (!inline).then_some(request.artifact.id.as_str())));
+                let binding = request.collaboration_binding.as_ref().and_then(|binding| binding.receipt.resolved_skills
+                    .iter().find(|entry| entry.skill.id == pin.skill_id).map(|entry| &entry.skill.config));
+                let mut admitted = super::skills::activation::ActivatedSkill::from_definition(base, scoped, binding,
+                    super::skills::activation::InvokeType::Attachment, 0).map_err(|_| CheckpointResumeError::AdmissionDenied)?;
+                for name in admitted.skill.required_tools.clone() {
+                    let tool = self.native_skills.descriptor(&name).await.or_else(|| self.global_mcp.descriptor(&name))
+                        .ok_or(CheckpointResumeError::AdmissionDenied)?;
+                    admitted.bind_required_tool(&tool).map_err(|_| CheckpointResumeError::AdmissionDenied)?;
+                }
+                let servers = admitted.required_server_ids();
+                if !servers.is_empty() {
+                    authority.definition_with_servers(&pin.skill_id, &servers).await.map_err(|_| CheckpointResumeError::AdmissionDenied)?;
+                }
+                anyhow::ensure!(&admitted.identity() == pin, CheckpointResumeError::AdmissionDenied);
+                skill_servers.insert(pin.skill_id.clone(), admitted.required_servers);
+            }
+        }
+        request.skill_attachments = pins.into_iter().map(|pin| pin.skill_id).collect();
         let persistence = self
             .persistence
             .as_ref()
             .ok_or(CheckpointResumeError::Unsupported)?;
+        if let Some(provenance) = crate::uar::runtime::checkpoint::ProtectedHistoryProvenance::from_checkpoint_context(&source.context)? {
+            anyhow::ensure!(provenance.owner_id == envelope.owner_key && provenance.session_id == checkpoint.thread_id,
+                CheckpointResumeError::Invalid);
+            let saved = persistence.load_session(&envelope.owner_key, &checkpoint.thread_id).await?
+                .ok_or(CheckpointResumeError::Invalid)?;
+            anyhow::ensure!(saved.protected_history_provenance().as_ref() == Some(&provenance), CheckpointResumeError::Invalid);
+            saved.verify_protected_prefix(&provenance)?;
+        }
         let has_pending = restoration
             .state
             .data
@@ -3755,6 +4910,28 @@ impl RunManager {
         } else if has_pending {
             return Err(CheckpointResumeError::Invalid.into());
         }
+        if graph_target && source.context.pointer("/host_resources/artifact_inline")
+            .and_then(serde_json::Value::as_bool) != Some(true)
+        {
+            let current = self.resolve_registered_agent(&source.agent_id).await
+                .map_err(|_| CheckpointResumeError::AdmissionDenied)?;
+            anyhow::ensure!(current.definition_revision() == source_artifact.artifact.definition_revision(),
+                CheckpointResumeError::AdmissionDenied);
+        }
+        if persistence.supports_durable_a2a_bindings() && checkpoint.thread_id.starts_with("a2a-context-") {
+            for row in persistence.list_a2a_bindings(&envelope.owner_key, &source.agent_id).await? {
+                let session = format!("a2a-context-{}", crate::uar::api::a2a::durable::A2aBinding::storage_key_for(
+                    &envelope.owner_key, &source.agent_id, &row.context_id));
+                if session != checkpoint.thread_id { continue; }
+                let current = persistence.load_a2a_context_binding(&envelope.owner_key, &source.agent_id, &row.context_id)
+                    .await?.ok_or(CheckpointResumeError::PredecessorUncertain)?;
+                anyhow::ensure!(actor_root && current.owner_key == envelope.owner_key && current.agent_id == source.agent_id
+                    && current.context_id == row.context_id && !current.cancellation_requested && current.run_id == continuation_run_id,
+                    CheckpointResumeError::Conflict);
+                break;
+            }
+        }
+        super::checkpoint_host::verify_resume_effects(persistence.as_ref(), envelope, approval.as_ref()).await?;
         let claim = CheckpointContinuationClaim {
             schema_version: 1,
             owner_key: envelope.owner_key.clone(),
@@ -3765,31 +4942,17 @@ impl RunManager {
             executor_runtime_epoch: self.tool_runtime_epoch.clone(),
             continuation_run_id,
         };
-        let claim = match persistence
-            .claim_checkpoint_resume(envelope, &claim)
-            .await?
-        {
-            CheckpointClaimOutcome::Acquired(claim) => claim,
-            CheckpointClaimOutcome::Existing(_) => {
-                return Err(CheckpointResumeError::Conflict.into());
-            }
-        };
         claim.validate(envelope)?;
-        anyhow::ensure!(
-            !self.root_cancellation.is_cancelled(),
-            "checkpoint executor is shutting down"
-        );
+        let graph_claim_result = graph_target.then(|| Arc::new(std::sync::Mutex::new(None)));
         let continuation_run_id = claim.continuation_run_id.clone();
         let permit = CheckpointResumePermit {
-            claim,
-            envelope: envelope.clone(),
-            owner: request
-                .verified_owner
-                .clone()
-                .ok_or(CheckpointResumeError::Invalid)?,
+            skill_servers, claim, envelope: envelope.clone(),
+            owner: request.verified_owner.clone().ok_or(CheckpointResumeError::Invalid)?,
             request_identity: checkpoint_request_identity(&request)?,
-            approval,
+            graph_claim_result: graph_claim_result.clone(), approval,
         };
+        if !graph_target { permit.claim(persistence.as_ref()).await?; }
+        anyhow::ensure!(!self.root_cancellation.is_cancelled(), CheckpointResumeError::ExecutorClosed);
         self.checkpoint_resume_admitted
             .lock()
             .await
@@ -3853,6 +5016,10 @@ impl RunManager {
             .lock()
             .await
             .remove(&continuation_run_id);
+        if let Some(outcome) = graph_claim_result {
+            outcome.lock().map_err(|_| CheckpointResumeError::Invalid)?.take()
+                .ok_or(CheckpointResumeError::AdmissionDenied)??;
+        }
         let current = self.get_run(&run_id).await;
         if current.as_ref().is_some_and(|run| {
             run.context
@@ -3868,6 +5035,70 @@ impl RunManager {
         Ok(run_id)
     }
 
+    /// Publish once from the owned host after its final result is known. The
+    /// history writer archives the very same cursor asynchronously.
+    pub(crate) async fn release_graph_terminal(
+        &self,
+        run_id: &str,
+        terminal: &GraphTerminal,
+        result: Option<&super::thread::AgentThreadResult>,
+        finalization_failed: bool,
+    ) {
+        use super::thread::AgentThreadResult;
+        let mut runs = self.active_runs.write().await;
+        let Some(state) = runs.get_mut(run_id) else { return; };
+        if state.run.context["graph_terminal_cursor"].is_u64() {
+            return;
+        }
+        let mut history = state.history.lock().await;
+        // Consuming the intent and assigning its cursor share one publication
+        // boundary. Dropping a waiter before either lock cannot lose the result.
+        let Some((candidate, presentation_enabled)) = terminal.take(run_id) else { return; };
+        let failure = |code: &str| NormalizedEvent::Error {
+            run_id: run_id.to_owned(),
+            code: code.to_owned(),
+            message: "Graph execution could not complete".to_owned(),
+        };
+        let (usage, held_remote) = self.cost_budget.graph_usage(run_id);
+        let event = match result {
+            Some(AgentThreadResult::Failed { code, .. }) => match &candidate {
+                NormalizedEvent::Error { code: observed, message, .. }
+                    if observed == code
+                        && (message == super::graph::nodes::agent_node::DELEGATED_ANSWER_REASONING_ONLY
+                            || (observed == crate::llm::router::DestinationAdmissionError::UNSUPPORTED_COUNT
+                                && message == crate::llm::router::DestinationAdmissionError::UNSUPPORTED_COUNT_MESSAGE)) => candidate,
+                _ => failure(code),
+            },
+            _ if held_remote => failure("thread_cleanup_unconfirmed"),
+            _ if finalization_failed => failure("graph_finalization_unconfirmed"),
+            Some(AgentThreadResult::Cancelled) => NormalizedEvent::Cancelled { run_id: run_id.to_owned(), usage: None },
+            _ => candidate,
+        };
+        let status = match &event {
+            NormalizedEvent::Error { .. } => RunStatus::Error,
+            NormalizedEvent::Cancelled { .. } => RunStatus::Cancelled,
+            _ => RunStatus::Done,
+        };
+        state.run.status = status;
+        state.terminal_at.get_or_insert_with(Instant::now);
+        state.run.context["graph_usage"] = usage.clone();
+        let mut published = history.record(run_id, NormalizedEvent::StatePatch {
+            run_id: run_id.to_owned(),
+            patch: vec![StatePatchOp { op: "add".into(), path: "/graph_usage".into(), value: Some(usage) }],
+        }, state.presentations.as_deref(), presentation_enabled, &state.sender, None);
+        published.extend(history.record(
+            run_id, event, state.presentations.as_deref(), presentation_enabled, &state.sender, None,
+        ));
+        if let Some(last) = published.last() {
+            state.run.context["graph_terminal_cursor"] = last.id.into();
+        }
+        if let Some(writer) = &self.run_history {
+            writer.write_events(run_id, published);
+            writer.write_record(&state.run, state.verified_owner.as_ref());
+        }
+        self.notify_retention_work();
+    }
+
     /// Preserve an observable failure even when root persistence fails before
     /// kernel assembly creates its ordinary event stream. Never rerun the input.
     pub(crate) async fn record_graph_root_failure(
@@ -3875,13 +5106,14 @@ impl RunManager {
         request: &crate::uar::runtime::turn::RunExecutionRequest,
         run_id: &str,
     ) {
-        self.record_host_admission_failure(
-            request,
-            run_id,
-            "graph_root_failed",
+        let graph = self.uses_agent_graph(&request.artifact).then(|| Arc::new(GraphTerminal::default()));
+        if self.record_host_admission_failure(
+            request, run_id, "graph_root_failed",
             "Graph root could not complete its owned execution and persistence",
-        )
-        .await;
+            graph.clone(), None,
+        ).await && let Some(graph) = graph {
+            self.release_graph_terminal(run_id, &graph, None, false).await;
+        }
     }
 
     async fn record_host_admission_failure(
@@ -3890,7 +5122,9 @@ impl RunManager {
         run_id: &str,
         code: &str,
         message: &str,
-    ) {
+        graph_terminal: Option<Arc<GraphTerminal>>,
+        completion: Option<Arc<std::sync::Mutex<super::thread::execution::RunCompletionCapture>>>,
+    ) -> bool {
         let emitter = {
             let mut runs = self.active_runs.write().await;
             let state = runs.entry(run_id.to_owned()).or_insert_with(|| {
@@ -3904,12 +5138,13 @@ impl RunManager {
                     client_handoff_failed: false,
                 }));
                 RunStreamState {
+                    attempts: Default::default(),
                     run: Run {
                         run_id: run_id.to_owned(),
                         agent_id: request.artifact.id.clone(),
                         conversation_id: request.session_id.clone(),
                         user_id: request.user_id.clone(),
-                        status: RunStatus::Error,
+                        status: if graph_terminal.is_some() { RunStatus::Running } else { RunStatus::Error },
                         context: serde_json::json!({ "agent_snapshot": null }),
                     },
                     verified_owner: request.verified_owner.clone(),
@@ -3929,33 +5164,48 @@ impl RunManager {
                     caller_handoff_confirmation: Arc::new(Mutex::new(())),
                     completion: None,
                     delegation: None,
-                    tool_admission: None,
+                    tool_admission: None, knowledge_dispatch: None,
                     actor_spawn_descriptor: None,
                     actor_tool_approval: None,
                     started_at: Instant::now(),
-                    terminal_at: Some(Instant::now()),
+                    terminal_at: graph_terminal.is_none().then(Instant::now),
                     last_detached_at: None,
                 }
             });
             // Worker and preparation waiter can observe the same failed start.
             // Emit its receipt once without converting an error into a retry.
-            if state
-                .run
-                .context
-                .get("graph_root_failed")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-            {
-                return;
+            let failed_start = state.run.context["graph_root_failed"].as_bool() == Some(true);
+            let worker_fallback = code == "graph_root_failed" && graph_terminal.is_some();
+            if state.run.context["graph_terminal_cursor"].is_u64() || (failed_start && !worker_fallback) {
+                return false;
             }
-            state.run.status = RunStatus::Error;
+            if code == "graph_root_failed" && state.history.lock().await.buffer.iter().any(|item|
+                matches!(&item.event, NormalizedEvent::Error { .. } | NormalizedEvent::RunDone { .. }
+                    | NormalizedEvent::RunDoneWithUsage { .. } | NormalizedEvent::Cancelled { .. }))
+            {
+                return false;
+            }
+            if graph_terminal.is_some() {
+                initialize_graph_history(&mut state.run);
+                if let Some(writer) = &self.run_history {
+                    writer.write_record(&state.run, state.verified_owner.as_ref());
+                }
+            } else {
+                state.run.status = RunStatus::Error;
+            }
             state.run.context["graph_root_failed"] = serde_json::Value::Bool(true);
             RunEventEmitter {
+                knowledge: Default::default(), knowledge_dispatch: Default::default(),
+                knowledge_adjacency: Default::default(),
+                graph_tool_names: Default::default(),
+                graph_child: None,
+                graph_terminal,
+                attempts: state.attempts.clone(),
                 run_id: run_id.to_owned(),
                 presentations: state.presentations.clone(),
                 sender: state.sender.clone(),
                 history: Arc::clone(&state.history),
-                completion: None,
+                completion,
                 runs: Arc::downgrade(&self.active_runs),
                 secret_scrubber: request.host_secret_scrubber.clone(),
                 admission_projection: Default::default(),
@@ -3970,11 +5220,15 @@ impl RunManager {
                 message: message.into(),
             })
             .await;
+        if code == "graph_root_failed" {
+            return true;
+        }
         emitter
             .emit(NormalizedEvent::RunDone {
                 run_id: run_id.to_owned(),
             })
             .await;
+        true
     }
 
     /// Enter the same kernel for a host-owned actor turn. The supplied identity
@@ -4131,7 +5385,7 @@ impl RunManager {
             .await?
             .ok_or_else(|| anyhow::anyhow!("Actor delegation is denied by the admission host"))?;
         tool_admission.claim(&admitted).await?;
-        let result = service.collaborate_from_user(owner, request).await;
+        let result = tool_admission.dispatch(&admitted, service.collaborate_from_user(owner, request)).await?;
         tool_admission.finish(&admitted, result.is_ok()).await?;
         tracing::info!(root_run_id = %root.record.thread.root_run_id, success = result.is_ok(),
             "Authenticated actor delegation settled");
@@ -4203,6 +5457,12 @@ impl RunManager {
             .get(run_id)
             .filter(|state| state.run.user_id.as_deref() == Some(owner_id))
             .ok_or_else(|| anyhow::anyhow!("Thread kernel history is unavailable"))?;
+        anyhow::ensure!(state.run.context["knowledge_parent_handoff_blocked"] != true, KnowledgeBlocked);
+        let lineage = Self::run_knowledge_lineage(&state.run, false)?;
+        if !lineage.is_empty() {
+            let partition = state.run.context["knowledge_owner"].as_str().ok_or(KnowledgeBlocked)?;
+            self.retained_knowledge_authority(state.verified_owner.as_ref(), partition, &state.run)?.check(&lineage).await?;
+        }
         let session_id = state
             .run
             .conversation_id
@@ -4224,6 +5484,43 @@ impl RunManager {
         inherited: Option<crate::uar::runtime::turn::bindings::InheritedRunBindings>,
         actor_root: Option<crate::uar::runtime::thread::actor_host::ActorRootBinding>,
     ) -> String {
+        let graph_owned = self.uses_agent_graph(&request.artifact)
+            || inherited.as_ref().is_some_and(|binding| binding.controls.scope().graph.is_some());
+        let graph = graph_owned.then(|| Arc::new(GraphTerminal::default()));
+        if let (Some(root), Some(graph)) = (&actor_root, &graph) {
+            let _ = root.graph_terminal.get_or_init(|| Arc::clone(graph));
+        }
+        let host_root = actor_root.is_some();
+        let failure_request = graph.as_ref().map(|_| request.clone());
+        let id = Box::pin(self.assemble_request(
+            request, run_id, completion, host_cancellation, inherited, actor_root, graph.clone(),
+        )).await;
+        if let Some(graph) = graph
+            && !graph.launched.load(std::sync::atomic::Ordering::Acquire)
+        {
+            if self.get_run(&id).await.is_none() && let Some(request) = &failure_request {
+                self.record_host_admission_failure(request, &id, "graph_admission_unconfirmed",
+                    "Graph execution ended before registration", Some(Arc::clone(&graph)), None).await;
+            }
+            if !host_root {
+                self.release_graph_terminal(&id, &graph, None, false).await;
+            }
+        }
+        id
+    }
+
+    async fn assemble_request(
+        &self,
+        request: crate::uar::runtime::turn::RunExecutionRequest,
+        run_id: String,
+        completion: Option<crate::uar::runtime::thread::execution::RunCompletionCapture>,
+        host_cancellation: Option<CancellationToken>,
+        inherited: Option<crate::uar::runtime::turn::bindings::InheritedRunBindings>,
+        actor_root: Option<crate::uar::runtime::thread::actor_host::ActorRootBinding>,
+        graph_terminal: Option<Arc<GraphTerminal>>,
+    ) -> String {
+        let completion = completion.map(|capture| Arc::new(std::sync::Mutex::new(capture)));
+        let completion_guard = crate::uar::runtime::thread::execution::RunCompletionGuard::new(completion.clone());
         let _assembly = tokio::select! {
             biased;
             () = self.root_cancellation.cancelled() => return run_id,
@@ -4238,17 +5535,23 @@ impl RunManager {
                     &request,
                     &run_id,
                     "invalid_response_format",
-                    "The requested response format is invalid or unsupported",
+                    "The requested response format is invalid or unsupported", graph_terminal.clone(), completion.clone(),
                 )
                 .await;
                 return run_id;
             }
             if format.is_structured() && self.uses_agent_graph(&request.artifact) {
                 self.record_host_admission_failure(&request, &run_id, "structured_graph_unsupported",
-                    "Structured output requires a direct agent target; graph delegation does not inherit output contracts").await;
+                    "Structured output requires a direct agent target; graph delegation does not inherit output contracts", graph_terminal.clone(), completion.clone()).await;
                 return run_id;
             }
         }
+        let mut receipt_predecessor = None;
+        let mut restored_lineage = KnowledgeLineage::default();
+        let mut restored_skill_pins = Vec::new();
+        let mut restored_skill_servers = BTreeMap::new();
+        let mut graph_resume_cut = None;
+        let mut graph_claim_proposal = None;
         let recovered_approval = if request.checkpoint_resume.is_some() {
             let permit = self.checkpoint_resume_admitted.lock().await.remove(&run_id);
             if permit
@@ -4259,12 +5562,46 @@ impl RunManager {
                     &request,
                     &run_id,
                     "checkpoint_admission_required",
-                    "Checkpoint execution requires its exact durable continuation claim",
+                    "Checkpoint execution requires its exact durable continuation claim", graph_terminal.clone(), completion.clone(),
                 )
                 .await;
                 return run_id;
             }
-            permit.and_then(|permit| permit.approval)
+            // accepts() validated the same envelope and immutable request
+            // that won the store claim; caller state cannot choose a node.
+            if let Some(permit) = &permit {
+                match permit.envelope.source_run().ok().and_then(|source| Self::run_knowledge_lineage(&source, true).ok()) {
+                    Some(lineage) => restored_lineage = lineage,
+                    None => {
+                        self.record_host_admission_failure(&request, &run_id, KnowledgeBlocked::CODE,
+                            &KnowledgeBlocked.to_string(), graph_terminal.clone(), completion.clone()).await;
+                        return run_id;
+                    }
+                }
+                match permit.envelope.skill_activations() {
+                    Ok(pins) => { restored_skill_pins = pins; restored_skill_servers.clone_from(&permit.skill_servers); }
+                    Err(_) => {
+                        self.record_host_admission_failure(&request, &run_id, "skill_activation_invalidated",
+                            "The checkpoint skill selection is unavailable", graph_terminal.clone(), completion.clone()).await;
+                        return run_id;
+                    }
+                }
+                match permit.envelope.graph_cut() {
+                    Ok(cut) => graph_resume_cut = cut,
+                    Err(_) => {
+                        self.record_host_admission_failure(&request, &run_id, "graph_checkpoint_invalid",
+                            "The protected graph position is unavailable", graph_terminal.clone(), completion.clone()).await;
+                        return run_id;
+                    }
+                }
+                receipt_predecessor = Some(permit.claim.source_run_id.clone());
+            }
+            if graph_resume_cut.is_some() {
+                graph_claim_proposal = permit;
+                None
+            } else {
+                permit.and_then(|permit| permit.approval)
+            }
         } else {
             None
         };
@@ -4284,6 +5621,7 @@ impl RunManager {
         // host-resource bound: it then refuses cold restoration instead of
         // continuing without the instructions it was admitted with.
         let checkpoint_has_host_resources = request.host_tool_admission.is_some()
+            || request.client_tools.is_some()
             || !request.host_instructions.is_empty()
             || (!checkpoint_a2a_renewable
                 && (request.host_usage_grant.is_some()
@@ -4437,20 +5775,23 @@ impl RunManager {
             client_handoff_failed: false,
         }));
         let mut emitter = RunEventEmitter {
+            knowledge: Default::default(), knowledge_dispatch: Default::default(),
+            knowledge_adjacency: Default::default(),
+            graph_tool_names: Default::default(),
+            graph_child: None,
+            graph_terminal: graph_terminal.clone(),
+            attempts: crate::llm::orchestrator::ModelUsageObservation::managed(),
             run_id: run_id.clone(),
             presentations: None,
             sender: tx.clone(),
             history: Arc::clone(&history),
-            completion: completion.map(|capture| Arc::new(std::sync::Mutex::new(capture))),
+            completion,
             runs: Arc::downgrade(&self.active_runs),
             secret_scrubber: host_secret_scrubber,
             admission_projection: Default::default(),
             run_history: self.run_history.clone(),
             retention_work: Arc::clone(&self.retention_work),
         };
-        let completion_guard = crate::uar::runtime::thread::execution::RunCompletionGuard::new(
-            emitter.completion.clone(),
-        );
 
         if client_tools
             .as_ref()
@@ -4517,6 +5858,10 @@ impl RunManager {
                     && root.record.thread.root_run_id == run_id
                     && root.record.thread.run_id.as_ref() == Some(&run_id)
                     && root.record.thread.artifact_id == artifact.id
+                    && root.a2a_session.as_ref().is_none_or(|saved| {
+                        Some(saved.id()) == session_id.as_deref()
+                            && owner.session_owner_key().is_ok_and(|key| key == saved.owner_id())
+                    })
                     && !root.record.thread.status.is_terminal()
             });
             let committed = if valid {
@@ -4668,6 +6013,9 @@ impl RunManager {
                 return run_id;
             }
         }
+        emitter.graph_child = inherited.as_ref()
+            .filter(|bindings| bindings.controls.scope().graph.is_some())
+            .map(|bindings| Arc::clone(&bindings.controls));
         let artifact = inherited
             .as_ref()
             .map_or(artifact, |bindings| bindings.policy.artifact().clone());
@@ -4793,10 +6141,13 @@ impl RunManager {
                 return run_id;
             }
         };
+        let existing_partition = session_id.is_some();
+        let a2a_snapshot = actor_root.as_ref().and_then(|root| root.a2a_session.as_ref())
+            .filter(|_| supplied_history.is_none());
         let retained_session = if let Some(id) = session_id {
             // A process restart clears the local cache, not the conversation.
             // Load through the same owner partition before staging this turn.
-            let saved = if self.sessions.get_for_user(&id, &session_owner).is_none() {
+            let saved = if a2a_snapshot.is_none() && self.sessions.get_for_user(&id, &session_owner).is_none() {
                 if let Some(db) = &self.persistence {
                     match db.load_session(&session_owner, &id).await {
                         Ok(saved) => saved,
@@ -4848,7 +6199,10 @@ impl RunManager {
         };
         // Routing reads a private staged view. Admission has not yet captured
         // the selected provider corpus, so shared history must remain untouched.
-        let session = crate::session::Session::from_state(retained_session.to_state());
+        // The current context owner can have advanced the durable conversation
+        // on another host while this process retained its earlier cached turn.
+        let history_base = a2a_snapshot.unwrap_or(&retained_session);
+        let session = history_base.detached_copy();
         // SessionState excludes host-only world-state records. Restore those
         // records on the detached view without publishing shared history.
         if let Some(instructions) = retained_session.project_instructions() {
@@ -4861,7 +6215,7 @@ impl RunManager {
                 instructions,
             );
         }
-        let staged_replaces_history = supplied_history.is_some();
+        let staged_replaces_history = supplied_history.is_some() || a2a_snapshot.is_some();
         let mut staged_seed: Option<Vec<Message>> = None;
 
         // 1b. Seed prior turns atomically. A checkpoint or inherited child
@@ -4869,7 +6223,7 @@ impl RunManager {
         // outranks request-supplied history.
         let mut history_status = crate::uar::runtime::turn::host::HistorySeedStatus::None;
         let mut seeded_messages = 0usize;
-        if supplied_history.is_none() {
+        if supplied_history.is_none() && a2a_snapshot.is_none() {
             let embedded_history = (!seed_history.is_empty()).then(|| {
                 seed_history
                     .iter()
@@ -4892,7 +6246,7 @@ impl RunManager {
             let candidate = host_history.as_ref().or(embedded_history.as_ref());
             if let Some(candidate) = candidate {
                 staged_seed = Some(candidate.clone());
-                match session.seed_if_empty(candidate) {
+                match session.seed_caller_history_if_empty(candidate) {
                     crate::session::SeedOutcome::Seeded { messages } => {
                         history_status = crate::uar::runtime::turn::host::HistorySeedStatus::Seeded;
                         seeded_messages = messages;
@@ -5138,9 +6492,44 @@ impl RunManager {
             effective_policy.tools.mode = SelectionMode::Selected;
         }
 
-        if inherited.is_none() {
-            self.backfill_effective_model(&mut effective_policy).await;
-        }
+        // A named request connection can own its default model. Resolve that
+        // identity before the registry is allowed to backfill a missing route.
+        let agent_default = &artifact.policy.provider.default;
+        let request_default_provider = match &effective_policy.model {
+            Some(route) if route.model_id.trim().is_empty() => Some(route.provider_id.as_str()),
+            None if agent_default.model.trim().is_empty() => Some(agent_default.provider.as_str()),
+            _ => None,
+        };
+        let request_default_error = if inherited.is_none()
+            && collaboration_binding.is_none()
+            && target_selection.is_none()
+            && let Some(credentials) = &run_credentials
+            && let Some(provider) = request_default_provider.filter(|provider| !provider.is_empty())
+        {
+            match credentials.config_for(provider, None, self.llm_config.clone()) {
+                Ok(config) => {
+                    let (provider_id, model_id) =
+                        crate::llm::registry::split_model_string_pub(&config.qualified_model_name());
+                    effective_policy.model = Some(ModelRoute { provider_id, model_id });
+                    effective_policy.model_origin = None;
+                    effective_policy.model_origin_since = None;
+                    None
+                }
+                Err(error) if error.code == "run_credential_invalid" => {
+                    // With no requested model, this means the request connection
+                    // did not provide an optional default. Preserve the existing
+                    // registry backfill and later exact connection checks.
+                    self.backfill_effective_model(&mut effective_policy).await;
+                    None
+                }
+                Err(error) => Some(error),
+            }
+        } else {
+            if inherited.is_none() {
+                self.backfill_effective_model(&mut effective_policy).await;
+            }
+            None
+        };
 
         let checkpoint_authorization_valid = match checkpoint_authorization_digest.as_deref() {
             Some(expected) => {
@@ -5173,7 +6562,7 @@ impl RunManager {
                 "Checkpoint authorization is no longer valid"
             };
             let dialogue = redacted_checkpoint_dialogue(&session);
-            let run = Run {
+            let mut run = Run {
                 run_id: run_id.clone(),
                 agent_id: artifact.id.clone(),
                 conversation_id: Some(session.id().to_string()),
@@ -5184,11 +6573,16 @@ impl RunManager {
                     "agent_snapshot": null,
                 }),
             };
+            if graph_terminal.is_some() {
+                run.status = RunStatus::Running;
+                initialize_graph_history(&mut run);
+            }
             {
                 let mut runs = self.active_runs.write().await;
                 runs.insert(
                     run_id.clone(),
                     RunStreamState {
+                        attempts: emitter.attempts.clone(),
                         run: run.clone(),
                         approval_root_run_id: None,
                         verified_owner: verified_owner.clone(),
@@ -5199,11 +6593,11 @@ impl RunManager {
                         caller_handoff_confirmation: Arc::new(Mutex::new(())),
                         completion: emitter.completion.as_ref().map(Arc::downgrade),
                         delegation: None,
-                        tool_admission: None,
+                        tool_admission: None, knowledge_dispatch: None,
                         actor_spawn_descriptor: None,
                         actor_tool_approval: None,
                         started_at: Instant::now(),
-                        terminal_at: Some(Instant::now()),
+                        terminal_at: graph_terminal.is_none().then(Instant::now),
                         last_detached_at: None,
                     },
                 );
@@ -5227,7 +6621,7 @@ impl RunManager {
             return run_id;
         }
 
-        if let Some(history) = supplied_history {
+        if graph_resume_cut.is_none() && let Some(history) = supplied_history && session.protected_history_provenance().is_none() {
             // Authorization has been re-established. Only now may the branch
             // replace a warm session with the checkpoint's protected history.
             session.clear();
@@ -5250,7 +6644,14 @@ impl RunManager {
             // Checkpoints carry canonical content, not original presentation
             // metadata. Restore explicit legacy provenance rather than inventing
             // new message timestamps/identities for historical rows.
-            session.seed_if_empty(&restored);
+            if receipt_predecessor.is_some() || inherited_history.is_some() {
+                session.seed_if_empty(&restored);
+            } else {
+                session.seed_caller_history_if_empty(&restored);
+            }
+            if let Some(predecessor) = &receipt_predecessor {
+                session.bind_restored_knowledge(history_base, predecessor, &restored_lineage);
+            }
         }
 
         // Allocate the original presentation identity once; staging and retained
@@ -5265,7 +6666,8 @@ impl RunManager {
                 crate::session::SessionMessageStatus::Running,
             )
         });
-        if let Some(metadata) = &current_user_metadata {
+        if let Some(metadata) = &current_user_metadata
+            && (supplied_history.is_none() || session.protected_history_provenance().is_none()) {
             session.add_message_with_metadata(admitted_current_message.clone(), metadata.clone());
         }
 
@@ -5298,7 +6700,7 @@ impl RunManager {
         });
         let mut retained_policy = effective_policy.clone();
         retained_policy.warnings.clear();
-        let run = Run {
+        let mut run = Run {
             run_id: run_id.clone(),
             agent_id: artifact.id.clone(),
             conversation_id: Some(session.id().to_string()),
@@ -5323,14 +6725,21 @@ impl RunManager {
                 },
                 "history": history_status,
                 "seeded_messages": seeded_messages,
+                "attempt_predecessor": receipt_predecessor.clone().or_else(|| client_tools.as_ref()
+                    .and_then(|client| client.budget_snapshot.as_ref())
+                    .and_then(|snapshot| serde_json::to_value(snapshot).ok()?["source_usage_id"].as_str().map(str::to_owned))),
             }),
         };
 
+        if graph_terminal.is_some() {
+            initialize_graph_history(&mut run);
+        }
         {
             let mut runs = self.active_runs.write().await;
             runs.insert(
                 run_id.clone(),
                 RunStreamState {
+                    attempts: emitter.attempts.clone(),
                     run: run.clone(),
                     approval_root_run_id: None,
                     verified_owner: verified_owner.clone(),
@@ -5341,7 +6750,7 @@ impl RunManager {
                     caller_handoff_confirmation: Arc::new(Mutex::new(())),
                     completion: emitter.completion.as_ref().map(Arc::downgrade),
                     delegation: None,
-                    tool_admission: None,
+                    tool_admission: None, knowledge_dispatch: None,
                     actor_spawn_descriptor: None,
                     actor_tool_approval: None,
                     started_at: Instant::now(),
@@ -5352,6 +6761,12 @@ impl RunManager {
         }
         if let Some(writer) = &self.run_history {
             writer.write_record(&run, verified_owner.as_ref());
+        }
+
+        if effective_policy.required_knowledge_unavailable || (self.persistence.is_none()
+            && effective_policy.knowledge_bases.mode == SelectionMode::Selected && !effective_policy.knowledge_bases.ids.is_empty()) {
+            self.block_knowledge_run(&emitter).await;
+            return run_id;
         }
 
         emitter
@@ -5414,7 +6829,7 @@ impl RunManager {
         });
         if run_cancellation.is_cancelled() {
             if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                state.run.status = RunStatus::Cancelled;
+                state.set_kernel_status(RunStatus::Cancelled);
             }
             emitter
                 .emit(NormalizedEvent::Cancelled {
@@ -5426,6 +6841,113 @@ impl RunManager {
             return run_id;
         }
 
+        if let Some(error) = request_default_error {
+            if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
+                state.set_kernel_status(RunStatus::Error);
+            }
+            emitter.emit(NormalizedEvent::Error {
+                run_id: run_id.clone(), code: error.code.into(), message: error.message.into(),
+            }).await;
+            emitter.emit(NormalizedEvent::RunDone { run_id: run_id.clone() }).await;
+            self.run_cancellations.write().await.remove(&run_id);
+            return run_id;
+        }
+
+        // Auxiliary ranking precedes skill model preferences. Its client has its
+        // own credential capture, while every role shares this root accounting.
+        // Verify the actual registered revision: embedded calls can supply an
+        // artifact directly even when the HTTP inline marker is absent.
+        let verified_model_target = target_selection.as_ref().filter(|receipt| {
+            exact_target && receipt["version"] == 1 && receipt["kind"] == "model"
+                && receipt["agent_id"].as_str() == Some(artifact.id.as_str())
+                && receipt["configuration_digest"].as_str().is_some_and(|digest| !digest.is_empty())
+                && receipt["verified_at"].as_str().is_some_and(|time| !time.is_empty())
+                && effective_policy.model.as_ref().is_some_and(|route| {
+                    receipt["provider_id"].as_str() == Some(route.provider_id.as_str())
+                        && receipt["model_id"].as_str() == Some(route.model_id.as_str())
+                        && artifact.policy.provider.default.provider == route.provider_id
+                        && artifact.policy.provider.default.model == route.model_id
+                })
+        });
+        let target_digest = target_selection.as_ref().filter(|_| exact_target).map(|receipt| {
+            use sha2::{Digest, Sha256};
+            let mut binding = receipt.clone();
+            if let Some(fields) = binding.as_object_mut() {
+                fields.remove("verified_at");
+            }
+            Sha256::digest(binding.to_string().as_bytes()).iter()
+                .map(|byte| format!("{byte:02x}")).collect::<String>()
+        });
+        let mut routing_registration_unavailable = false;
+        let mut registration_revision = None;
+        let routing_row = if inherited.is_none() && collaboration_binding.is_none()
+            && !host_resources_marker.artifact_inline && let Some(policy) = &self.routing_policy
+        {
+            match self.resolve_registered_agent(&artifact.id).await {
+                Ok(mut registered) => {
+                    let revision = registered.content_revision();
+                    if verified_model_target.is_some() {
+                        registered.policy.provider.default = artifact.policy.provider.default.clone();
+                    }
+                    if registered.content_revision() == agent_snapshot.revision {
+                        let row = policy.for_agent(&artifact.id, &revision);
+                        registration_revision = Some(revision);
+                        row
+                    } else { None }
+                }
+                Err(crate::uar::domain::agent_store::AgentStoreError::NotFound(_)) => None,
+                Err(_) => {
+                    routing_registration_unavailable = policy.has_modeled_agent(&artifact.id);
+                    None
+                }
+            }
+        } else { None };
+        let current_history_grant = routing_row.and_then(|row| row.history_prose_for(&session_owner, session.id()));
+        let graph_history_admitted = graph_claim_proposal.as_ref().is_none_or(|proposal| {
+            let captured = proposal.envelope.source_run().and_then(|source|
+                crate::uar::runtime::checkpoint::ProtectedHistoryProvenance::from_checkpoint_context(&source.context));
+            captured.is_ok_and(|captured| captured == history_base.protected_history_provenance() && match captured {
+                Some(seal) => registration_revision.as_deref() == Some(seal.agent_revision.as_str())
+                    && current_history_grant.is_some_and(|grant| grant.provenance() == seal.grant_sha256),
+                None => current_history_grant.is_none(),
+            })
+        });
+        let governed = if graph_history_admitted { self.govern_session_history(
+            history_base, &session, &dialogue.0, verified_owner.as_ref(), registration_revision.as_deref(),
+            current_history_grant, supplied_history.map(Vec::as_slice),
+            existing_partition, current_user_metadata.as_ref().map(|metadata| (&admitted_current_message, metadata)),
+        ).await } else { Err(anyhow::anyhow!("protected_history_authority_changed")) };
+        let governed_positions = match governed {
+            Ok(positions) => positions,
+            Err(_) => {
+                emitter.admission_projection.lock().await.begin_reduced_failure(emitter.secret_scrubber.clone());
+                if let Some(state) = self.active_runs.write().await.get_mut(&run_id) { state.set_kernel_status(RunStatus::Error); }
+                emitter.emit(NormalizedEvent::Error { run_id: run_id.clone(), code: "protected_history_unavailable".into(),
+                    message: "The stored conversation or its protected record identities could not be verified".into() }).await;
+                emitter.emit(NormalizedEvent::RunDone { run_id: run_id.clone() }).await;
+                self.run_cancellations.write().await.remove(&run_id);
+                return run_id;
+            }
+        };
+        let terminal_child_result = self.claimed_terminal_child_result(
+            client_tools.as_ref(), verified_owner.as_ref(), &artifact.id, session.id(),
+            effective_policy.model.as_ref().filter(|_| exact_target),
+            registration_revision.as_deref(), target_digest.as_deref(),
+        ).await;
+        let terminal_child_fingerprint = match terminal_child_result {
+            Ok(value) => value,
+            Err(_) => {
+                emitter.admission_projection.lock().await.begin_reduced_failure(emitter.secret_scrubber.clone());
+                if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
+                    state.set_kernel_status(RunStatus::Error);
+                }
+                emitter.emit(NormalizedEvent::Error { run_id: run_id.clone(), code: "delegated_result_claim_mismatch".into(),
+                    message: "The settled child result could not be matched to this run".into() }).await;
+                emitter.emit(NormalizedEvent::RunDone { run_id: run_id.clone() }).await;
+                self.run_cancellations.write().await.remove(&run_id);
+                return run_id;
+            }
+        };
         // Register before assembly so the root host can capture this channel
         // alongside its resolved resources. Children inherit it, never the
         // broker's human-resolution capability.
@@ -5450,7 +6972,7 @@ impl RunManager {
                 Err(error) => {
                     tracing::error!(%error, "Root approval channel registration failed");
                     if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     emitter
                         .emit(NormalizedEvent::Error {
@@ -5509,7 +7031,7 @@ impl RunManager {
             Ok(world_state) => world_state,
             Err(error) => {
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = RunStatus::Error;
+                    state.set_kernel_status(RunStatus::Error);
                 }
                 emitter
                     .emit(NormalizedEvent::Error {
@@ -5537,6 +7059,8 @@ impl RunManager {
             Some(engine) => engine.policy_revision().await,
             None => "cedar:unavailable".to_string(),
         };
+        let knowledge_dispatch_guard = Arc::clone(&emitter.knowledge_dispatch);
+        let skill_dispatch_guard = Arc::new(super::tool_admission::SkillDispatchGuard::default());
         let tool_admission = match (|| {
             // Team host effects use the admitted tenant/subject partition,
             // while ordinary session and thread ownership retain the subject.
@@ -5584,6 +7108,7 @@ impl RunManager {
             )
         }) {
             Ok(admission) => {
+                let admission = admission.with_claim_revalidator(approval_channel.claim_guard());
                 let admission = if let Some(binding) = &collaboration_binding {
                     admission.with_claim_revalidator(Arc::new(binding.clone()))
                 } else {
@@ -5594,11 +7119,12 @@ impl RunManager {
                 } else {
                     admission
                 };
-                Arc::new(admission)
+                Arc::new(admission.with_claim_revalidator(skill_dispatch_guard.clone())
+                    .with_claim_revalidator(knowledge_dispatch_guard.clone()))
             }
             Err(error) => {
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = RunStatus::Error;
+                    state.set_kernel_status(RunStatus::Error);
                 }
                 emitter
                     .emit(NormalizedEvent::Error {
@@ -5618,6 +7144,7 @@ impl RunManager {
         };
         if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
             state.tool_admission = Some(Arc::clone(&tool_admission));
+            state.knowledge_dispatch = Some(Arc::clone(&knowledge_dispatch_guard));
         }
 
         if !effective_policy.memory_enabled {
@@ -5662,11 +7189,78 @@ impl RunManager {
             &memory_hits,
         ));
 
+        let registered = !host_resources_marker.artifact_inline && collaboration_binding.is_none()
+            && artifact.catalog_metadata().is_some_and(|meta| !matches!(meta.source.kind.as_str(), "inline" | "embedded"));
+        let knowledge_authority = KnowledgeAuthority::new(self.current_skill_authority(&artifact,
+            verified_owner.as_ref(), &session_owner, session.id(), registered, &effective_policy), Arc::clone(&self.vector_matcher),
+            Duration::from_millis(turn_resilience_policy.request_timeout_ms));
+        let mut knowledge_lineage = restored_lineage.clone();
+        let subject = verified_owner.as_ref().map_or(crate::session::ANONYMOUS_SESSION_OWNER, |owner| owner.user_id());
+        let inherited_evidence = async {
+            let mut originals = BTreeMap::new();
+            for entry in session.knowledge_messages() {
+                if entry.known_source_free() { continue; }
+                // A newly staged child-history suffix is tied to the live parent below.
+                if entry.run_id.is_none() && entry.knowledge_run_id.is_none() && inherited_history.is_some()
+                    && session.protected_history_provenance().is_none() { continue; }
+                let id = entry.knowledge_run_id.or(entry.run_id).ok_or(KnowledgeBlocked)?;
+                if !originals.contains_key(&id) {
+                    let pins = match self.knowledge_owner_run(verified_owner.as_ref(), subject, Some(&session_owner), &id).await {
+                        Some(run) if run.conversation_id.as_deref() == Some(session.id()) => {
+                            let pins = Self::historical_message_lineage(&run)?;
+                            if !pins.is_empty() {
+                                self.retained_knowledge_authority(verified_owner.as_ref(), &session_owner, &run)?.check(&pins).await?;
+                            }
+                            pins
+                        }
+                        _ => return Err(KnowledgeBlocked),
+                    };
+                    originals.insert(id.clone(), pins);
+                }
+                if originals.get(&id) != Some(&entry.knowledge) { return Err(KnowledgeBlocked); }
+                knowledge_lineage.merge(&entry.knowledge);
+            }
+            #[cfg(feature = "server")]
+            if let (Some(client), Some(db), Some(owner)) = (&client_tools, &self.persistence, &verified_owner) {
+                let agent = client.delegation.as_ref().map_or(artifact.id.as_str(), |binding| binding.root_agent_id.as_str());
+                let original_runs = crate::uar::api::client_tools::history_knowledge_runs(db.as_ref(), &session_owner,
+                    owner.tenant_id(), agent, client).await.map_err(|_| KnowledgeBlocked)?;
+                for id in original_runs {
+                    let run = self.knowledge_owner_run(Some(owner), subject, Some(&session_owner), &id).await.ok_or(KnowledgeBlocked)?;
+                    let pins = Self::run_knowledge_lineage(&run, true)?;
+                    if !pins.is_empty() {
+                        self.retained_knowledge_authority(Some(owner), &session_owner, &run)?.check(&pins).await?;
+                        knowledge_lineage.merge(&pins);
+                    }
+                }
+            }
+            let mut parent_pins = KnowledgeLineage::default();
+            if let Some(binding) = &inherited {
+                let root = self.knowledge_owner_run(verified_owner.as_ref(), subject, Some(&session_owner), &binding.thread.root_run_id)
+                    .await.ok_or(KnowledgeBlocked)?;
+                parent_pins = Self::run_knowledge_lineage(&root, false)?;
+                knowledge_lineage.merge(&parent_pins);
+            }
+            knowledge_authority.check(&knowledge_lineage).await?;
+            Ok(parent_pins)
+        }.await;
+        let parent_lineage = match inherited_evidence {
+            Ok(pins) => pins,
+            Err(_) => { self.block_knowledge_run(&emitter).await; return run_id; }
+        };
+        let input_knowledge = (inherited.is_some() && !parent_lineage.is_empty())
+            .then(|| ProviderKnowledge::new(knowledge_authority.clone(), parent_lineage.clone())
+                .with_open_timeout(Duration::from_millis(turn_resilience_policy.stream_start_timeout_ms)));
+        let source_bound_seed = supplied_history.is_some() && !is_checkpoint_resume
+            && (inherited_history.is_some() || !knowledge_lineage.is_empty());
+        let mut claim_citations = Vec::new();
+        let mut claim_lineage = KnowledgeLineage::default();
+        let mut retrieved_fragment = None;
         // RAG Retrieval - scoped to agent's configured knowledge bases
         // Routing precedes generation-client resolution. Project with only the
         // auth/host/MCP corpus captured now; later keys cannot protect this call.
         let routing_input = emitter.secret_scrubber.scrub(&input);
-        if !effective_policy.knowledge_bases.ids.is_empty()
+        if graph_resume_cut.is_none() && !effective_policy.knowledge_bases.ids.is_empty()
             && let Some(db) = &self.persistence
         {
             let mut kb_ids = Vec::new();
@@ -5676,18 +7270,18 @@ impl RunManager {
             let mut space_mismatches: Vec<crate::uar::domain::knowledge::EmbeddingSpaceMismatch> =
                 Vec::new();
             for id_or_name in &effective_policy.knowledge_bases.ids {
-                let resolved = db
-                    .get_knowledge_base(&session_owner, id_or_name)
-                    .await
-                    .ok()
-                    .flatten();
+                let resolved = match db.get_knowledge_base(&session_owner, id_or_name).await {
+                    Ok(Some(kb)) => Ok(Some(kb)),
+                    Ok(None) => db.get_knowledge_base_by_name(&session_owner, id_or_name).await,
+                    Err(error) => Err(error),
+                };
                 let resolved = match resolved {
-                    Some(kb) => Some(kb),
-                    None => db
-                        .get_knowledge_base_by_name(&session_owner, id_or_name)
-                        .await
-                        .ok()
-                        .flatten(),
+                    Ok(Some(kb)) => Some(kb),
+                    _ if effective_policy.knowledge_bases.mode == SelectionMode::Selected => {
+                        self.block_knowledge_run(&emitter).await;
+                        return run_id;
+                    }
+                    _ => None,
                 };
                 if let Some(kb) = resolved
                     && !kb_ids.contains(&kb.id)
@@ -5735,7 +7329,7 @@ impl RunManager {
             // A configured selection that resolves to nothing is a safe empty
             // result, never an implicit search-all.
             let search_result = if kb_ids.is_empty() {
-                Ok(Vec::new())
+                Ok(RankedKnowledge::default())
             } else {
                 let backend = ChatRagSearchBackend {
                     persistence: db.as_ref(),
@@ -5747,59 +7341,114 @@ impl RunManager {
                     kb_configs.iter().collect();
                 let (top_k, min_score) =
                     crate::uar::domain::knowledge::retrieval_params(&kb_config_refs);
-                RagRetrievalPipeline::new()
-                    .retrieve(
-                        &backend,
+                ProviderKnowledge::open(input_knowledge.as_ref(), RagRetrievalPipeline::new().retrieve_ranked(
+                        QueryBackend::DocumentGraph(&backend),
                         &kb_ids.join(","),
                         &routing_input,
                         top_k,
                         min_score,
-                    )
-                    .await
+                    )).await
             };
 
             match search_result {
-                Ok(matches) => {
+                Ok(RankedKnowledge { mut matches, mut adjacency }) => {
                     if !matches.is_empty() {
-                        // Resolve document names for the citation panel
-                        // (best-effort; falls back to the document/chunk id
-                        // when a document record can't be found or has none).
-                        let mut document_names: HashMap<String, String> = HashMap::new();
-                        let mut seen_document_ids: HashSet<String> = HashSet::new();
-                        for m in &matches {
-                            if let Some(did) = &m.chunk.document_id
-                                && seen_document_ids.insert(did.clone())
-                                && let Ok(Some(doc)) = db.get_document(&session_owner, did).await
-                            {
-                                document_names.insert(did.clone(), doc.filename);
+                        let (retrieved, document_names) = match knowledge_authority.capture(&matches, &kb_ids, &active_space).await {
+                            Ok(captured) => captured,
+                            Err(_) => {
+                                self.block_knowledge_run(&emitter).await;
+                                return run_id;
                             }
-                        }
-
-                        // Assign [1], [2], ... markers matching retrieval
-                        // order, inject the numbered block, and emit the same
-                        // provenance on the SSE stream for the chat UI.
-                        let citation_stream =
-                            CitationStream::from_matches(&matches, &document_names);
-                        prompt_fragments.push(PromptFragment::new(
-                            "retrieved.rag",
-                            PromptSection::MemoryAndRetrieval,
-                            format!(
-                                "knowledge_bases:{}",
-                                effective_policy.knowledge_bases.ids.join(",")
-                            ),
-                            Authority::Retrieved,
-                            PromptRole::System,
-                            Retention::Turn,
-                            citation_stream.prompt_block().trim().to_string(),
-                        ));
-                        if let Some(event) = citation_stream.to_normalized_event(run_id.clone()) {
-                            emitter.emit(event).await;
+                        };
+                        knowledge_lineage.merge(&retrieved);
+                        // Superseded bytes remain owner-readable for historical assessment.
+                        // Only current evidence enters the answer-generation prompt.
+                        matches.sort_by_key(|hit| retrieved.is_superseded(hit.chunk.id));
+                        claim_citations.extend_from_slice(CitationStream::from_matches(&matches, &document_names).markers());
+                        claim_lineage = retrieved.clone();
+                        matches.retain(|hit| !retrieved.is_superseded(hit.chunk.id));
+                        let citation_stream = CitationStream::from_matches(&matches, &document_names);
+                        if !citation_stream.is_empty() {
+                            let fragment = PromptFragment::new(
+                                "retrieved.rag", PromptSection::MemoryAndRetrieval,
+                                format!("knowledge_bases:{}", effective_policy.knowledge_bases.ids.join(",")),
+                                Authority::Retrieved, PromptRole::System, Retention::Turn,
+                                citation_stream.prompt_block().trim().to_string(),
+                            );
+                            prompt_fragments.push(fragment.clone());
+                            if !adjacency.is_empty() {
+                                let mut projected = fragment.clone();
+                                emitter.secret_scrubber.project_fragments(std::slice::from_mut(&mut projected));
+                                // A redacted source snippet cannot attest to its original evidence.
+                                // A projected display name can still accompany an intact numbered snippet.
+                                let visible: HashSet<_> = matches.iter().zip(citation_stream.markers())
+                                    .filter(|(_, marker)| !marker.snippet.trim().is_empty()
+                                        && emitter.secret_scrubber.scrub(&marker.snippet) == marker.snippet
+                                        && projected.content.contains(&format!("[{}] ({}) {}", marker.marker,
+                                            emitter.secret_scrubber.scrub(&marker.document_name), marker.snippet)))
+                                    .map(|(hit, _)| hit.chunk.id).collect();
+                                adjacency.retain(|row| visible.contains(&row.chunk_id)
+                                    && row.seed_chunk_id.is_none_or(|id| visible.contains(&id)));
+                                if adjacency.iter().any(|row| row.seed_chunk_id.is_some()) {
+                                    let _ = emitter.knowledge_adjacency.set((projected.content_hash, adjacency));
+                                }
+                            }
+                            retrieved_fragment = Some((fragment, retrieved));
                         }
                     }
+                }
+                Err(error) if error.is::<KnowledgeBlocked>() || effective_policy.knowledge_bases.mode == SelectionMode::Selected => {
+                    self.block_knowledge_run(&emitter).await;
+                    return run_id;
                 }
                 Err(_) => tracing::error!("RAG retrieval pipeline failed during private admission"),
             }
         }
+
+        if source_bound_seed && session.protected_history_provenance().is_none() {
+            session.bind_restored_knowledge(history_base, &run_id, &knowledge_lineage);
+        }
+        let mut deny_untracked_parent_effect = false;
+        if inherited.is_some() && let Some(recipient) = &emitter.completion {
+            // The parent captures its dispatch and checkpoint dependencies before launching
+            // the child. Its result channel cannot carry a source introduced only by this child.
+            let mut parent_with_child = parent_lineage.clone();
+            parent_with_child.merge(&knowledge_lineage);
+            if parent_with_child != parent_lineage {
+                deny_untracked_parent_effect = true;
+                if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
+                    state.run.context["knowledge_parent_handoff_blocked"] = serde_json::Value::Bool(true);
+                }
+                recipient.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record(&NormalizedEvent::Error { run_id: run_id.clone(), code: KnowledgeBlocked::CODE.into(),
+                        message: KnowledgeBlocked.to_string() });
+            }
+        }
+        if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
+            state.run.context["knowledge_lineage"] = serde_json::json!(&knowledge_lineage);
+            if !knowledge_lineage.is_empty() {
+                state.run.context["knowledge_owner"] = serde_json::json!(&session_owner);
+            }
+            if let Some(writer) = &self.run_history { writer.write_record(&state.run, verified_owner.as_ref()); }
+        }
+        if knowledge_dispatch_guard.bind(knowledge_authority.clone(), knowledge_lineage.clone(), deny_untracked_parent_effect).is_err() {
+            self.block_knowledge_run(&emitter).await;
+            return run_id;
+        }
+        if !knowledge_lineage.is_empty() {
+            let _ = emitter.knowledge.set((knowledge_authority.clone(), knowledge_lineage.clone()));
+        }
+        let provider_knowledge = (!knowledge_lineage.is_empty()).then(|| {
+            let source = ProviderKnowledge::new(knowledge_authority.clone(), knowledge_lineage.clone())
+                .with_open_timeout(Duration::from_millis(turn_resilience_policy.stream_start_timeout_ms));
+            match retrieved_fragment {
+                Some((fragment, lineage)) => source.with_retrieval(fragment, lineage),
+                None => source,
+            }
+        });
+        let assess_knowledge_answer = !knowledge_lineage.is_empty()
+            || (effective_policy.knowledge_bases.mode == SelectionMode::Selected && !effective_policy.knowledge_bases.ids.is_empty());
+        let dialogue = RunDialogue(dialogue.0.with_knowledge(&knowledge_lineage));
 
         use crate::uar::domain::skills::{SkillCandidate, SkillMatchResult};
         let skill_bindings = match &inherited {
@@ -5818,7 +7467,7 @@ impl RunManager {
                         "skill selection snapshot is unavailable"
                     );
                     if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     emitter
                         .emit(NormalizedEvent::Error {
@@ -5840,9 +7489,9 @@ impl RunManager {
         let is_team_attempt = collaboration_binding
             .as_ref()
             .is_some_and(|binding| binding.team_attempt.is_some());
-        // Auxiliary ranking precedes skill model preferences. Its client has its
-        // own credential capture, while every role shares this root accounting.
-        let shared_model_budget_result = if let Some(bindings) = &inherited {
+        let shared_model_budget_result = if routing_registration_unavailable {
+            Err(crate::uar::runtime::cost_budget::BudgetFailureOrigin::ModeledUnavailable.into())
+        } else if let Some(bindings) = &inherited {
             Ok(bindings.models.budget().clone())
         } else {
             // This artifact's session ceiling belongs to the captured root session,
@@ -5865,6 +7514,12 @@ impl RunManager {
                     )
                 });
 
+            let model_budget = model_budget.and_then(|budget| {
+                if graph_terminal.is_some() {
+                    budget.bind_graph()?;
+                }
+                budget.with_modeled_profile(routing_row.and_then(|row| row.modeled_latency.as_ref()))
+            });
             let model_budget = match model_budget {
                 Ok(budget)
                     if self.llm_config.cost_tracking
@@ -5904,15 +7559,18 @@ impl RunManager {
         };
         let shared_model_budget = match shared_model_budget_result {
             Ok(budget) => budget,
-            Err(_) => {
+            Err(error) => {
+                let (code, message) = crate::uar::runtime::cost_budget::client_failure(&error)
+                    .unwrap_or(("budget_admission_failed", "Run accounting unavailable".into()));
+                emitter.admission_projection.lock().await.begin_reduced_failure(emitter.secret_scrubber.clone());
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = RunStatus::Error;
+                    state.set_kernel_status(RunStatus::Error);
                 }
                 emitter
                     .emit(NormalizedEvent::Error {
                         run_id: run_id.clone(),
-                        code: "budget_admission_failed".into(),
-                        message: "Run accounting unavailable".into(),
+                        code: code.into(),
+                        message: message.into(),
                     })
                     .await;
                 emitter
@@ -5924,9 +7582,19 @@ impl RunManager {
                 return run_id;
             }
         };
+        let terminal_child_result = terminal_child_fingerprint.is_some();
+        let mut ranking_status = "ranked";
         let matching_result = async {
             use crate::uar::runtime::skills::service::{SkillMatchingAlgorithm, SkillMatchingEngine};
             use crate::uar::runtime::matching::intent::ClassifierBackend;
+            if graph_resume_cut.is_some() {
+                ranking_status = "skipped_protected_graph_delivery";
+                return Ok((Vec::new(), "protected_graph_delivery".into(), 0.0, 0.0, 0, None, None));
+            }
+            if terminal_child_result {
+                ranking_status = "skipped_settled_caller_result";
+                return Ok((Vec::new(), "settled_caller_result".into(), 0.0, 0.0, 0, None, None));
+            }
             let engine = match &self.settings_manager {
                 Some(settings) => settings.skill_matching_engine_for_admission().await?,
                 None => skill_bindings.matching.as_ref().map_or(
@@ -5948,6 +7616,17 @@ impl RunManager {
                 service_config.and_then(|config| config.model_name.clone())
                     .filter(|model| !model.trim().is_empty())
             } else { None };
+            if needs_llm && !skill_attachments.is_empty() {
+                ranking_status = "skipped_llm_for_explicit_attachment";
+                let method = match engine {
+                    SkillMatchingEngine::Service => "skill_service.llm",
+                    SkillMatchingEngine::IntentClassifier => "legacy_classifier.llm",
+                };
+                return Ok((Vec::new(), method.into(), 0.0, 0.0, 0, requested_model, None));
+            }
+            if needs_llm && shared_model_budget.has_modeled_limit() {
+                return Err(crate::uar::runtime::cost_budget::BudgetFailureOrigin::ModeledUnavailable.into());
+            }
             let auxiliary = if needs_llm {
                 let bindings = if let Some(inherited) = &inherited {
                     inherited.models.for_policy(&inherited.policy)?
@@ -6021,7 +7700,7 @@ impl RunManager {
                     Some(model) => bindings.auxiliary_model(model)?,
                     None => bindings.primary_model().to_owned(),
                 };
-                let driver = bindings.auxiliary(&model)?;
+                let driver = bindings.auxiliary(&model, None)?;
                 let exact = self.destination_preparations.as_ref()
                     .and_then(|preparations| preparations.budget_contract(&model)).cloned();
                 let (provider, model_id) = crate::llm::registry::split_model_string_pub(&model);
@@ -6095,7 +7774,17 @@ impl RunManager {
                 }
             };
             Ok::<_, anyhow::Error>((candidates, method, threshold, margin, top_k, requested_model, effective_model))
-        }.await;
+        };
+        let matching_result = if input_knowledge.is_some() {
+            match knowledge_authority.lease(&parent_lineage).await {
+                Ok(_lease) => tokio::time::timeout(Duration::from_millis(turn_resilience_policy.stream_start_timeout_ms),
+                    matching_result).await.unwrap_or_else(|_| Err(KnowledgeBlocked.into())),
+                Err(error) => {
+                    drop(matching_result);
+                    Err(error.into())
+                }
+            }
+        } else { matching_result.await };
         let (
             candidates,
             skill_selection_method,
@@ -6106,19 +7795,30 @@ impl RunManager {
             matching_effective_model,
         ) = match matching_result {
             Ok(result) => result,
+            Err(error) if error.is::<KnowledgeBlocked>() => { self.block_knowledge_run(&emitter).await; return run_id; }
+            Err(error) if !skill_attachments.is_empty() => {
+                tracing::warn!(run_id = %run_id, %error, "Ranking unavailable for explicit attachment");
+                ranking_status = "unavailable_for_explicit_attachment";
+                (Vec::new(), String::new(), 0.0, 0.0, 0, None, None)
+            }
             Err(error) => {
-                // The client sees a generic code; the server log keeps the internal cause.
                 tracing::warn!(run_id = %run_id, error = %error, "Skill matching failed before admission");
+                let modeled = error.downcast_ref::<crate::uar::runtime::cost_budget::BudgetFailureOrigin>()
+                    .is_some_and(|origin| matches!(origin, crate::uar::runtime::cost_budget::BudgetFailureOrigin::ModeledUnavailable));
+                let (code, message) = if modeled {
+                    emitter.admission_projection.lock().await.begin_reduced_failure(emitter.secret_scrubber.clone());
+                    ("modeled_latency_accounting_unavailable", "The modeled policy has no charge for LLM skill matching")
+                } else {
+                    ("skill_matching_unavailable", "Selected skill matching method or governed resource is unavailable")
+                };
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = RunStatus::Error;
+                    state.set_kernel_status(RunStatus::Error);
                 }
                 emitter
                     .emit(NormalizedEvent::Error {
                         run_id: run_id.clone(),
-                        code: "skill_matching_unavailable".into(),
-                        message:
-                            "Selected skill matching method or governed resource is unavailable"
-                                .into(),
+                        code: code.into(),
+                        message: message.into(),
                     })
                     .await;
                 emitter
@@ -6161,10 +7861,16 @@ impl RunManager {
         if let Some(state) = self.active_runs.write().await.get_mut(&run_id)
             && let Some(context) = state.run.context.as_object_mut()
         {
+            let has_method = !matches!(
+                ranking_status,
+                "skipped_llm_for_explicit_attachment" | "unavailable_for_explicit_attachment"
+            );
             context.insert("skill_matching".into(), serde_json::json!({
-                "requested_method": skill_selection_method, "effective_method": skill_selection_method,
+                "ranking_status": ranking_status,
+                "requested_method": (!skill_selection_method.is_empty()).then_some(&skill_selection_method),
+                "effective_method": has_method.then_some(&skill_selection_method),
                 "requested_model": matching_requested_model, "effective_model": matching_effective_model,
-                "threshold": threshold, "margin": margin, "top_k": top_k,
+                "threshold": has_method.then_some(threshold), "margin": has_method.then_some(margin), "top_k": has_method.then_some(top_k),
                 "candidates": skill_match_result.candidates.iter().map(|candidate| serde_json::json!({
                     "skill_id": candidate.skill.skill_id, "score": candidate.score,
                     "accepted": suggested_skill_ids.contains(&candidate.skill.skill_id),
@@ -6186,10 +7892,11 @@ impl RunManager {
             );
         }
         let mut matched_skills = match harness_config.skill_activation_mode {
-            crate::config::SkillActivationMode::LegacyOverlay => {
+            crate::config::SkillActivationMode::LegacyOverlay if skill_attachments.is_empty() => {
                 skill_match_result.accepted_skills()
             }
-            crate::config::SkillActivationMode::Catalog => Vec::new(),
+            crate::config::SkillActivationMode::LegacyOverlay
+            | crate::config::SkillActivationMode::Catalog => Vec::new(),
         };
         matched_skills.truncate(artifact.policy.skills.max_active as usize);
 
@@ -6277,7 +7984,7 @@ impl RunManager {
                 }
                 Err(error) => {
                     if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     emitter
                         .emit(NormalizedEvent::Error {
@@ -6333,16 +8040,20 @@ impl RunManager {
                 ),
             )
         };
-        let activation_context = match activation_result {
-            Ok(context) => Arc::new(Mutex::new(context)),
+        let activation_context = match activation_result.and_then(|context| {
+            let context = Arc::new(Mutex::new(context));
+            skill_dispatch_guard.bind(&context)?;
+            Ok(context)
+        }) {
+            Ok(context) => context,
             Err(error) => {
                 let cancelled = run_cancellation.is_cancelled();
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = if cancelled {
+                    state.set_kernel_status(if cancelled {
                         RunStatus::Cancelled
                     } else {
                         RunStatus::Error
-                    };
+                    });
                 }
                 if cancelled {
                     emitter
@@ -6369,6 +8080,23 @@ impl RunManager {
                 return run_id;
             }
         };
+        {
+            let mut context = activation_context.lock().await;
+            let registered = !host_resources_marker.artifact_inline && collaboration_binding.is_none()
+                && artifact.catalog_metadata().is_some_and(|meta| !matches!(meta.source.kind.as_str(), "inline" | "embedded"));
+            context.current_authority = Some(self.current_skill_authority(&artifact, verified_owner.as_ref(),
+                &session_owner, session.id(), registered, &effective_policy));
+            context.restored_pins = restored_skill_pins.iter().map(|pin| (pin.skill_id.clone(),
+                (pin.clone(), restored_skill_servers.remove(&pin.skill_id).unwrap_or_default()))).collect();
+        }
+        if verified_owner.is_some()
+            && let Some(definitions) = self.scoped_skill_definitions.get(&session_owner)
+        {
+            activation_context.lock().await.bind_scoped_bodies(
+                definitions,
+                !host_resources_marker.artifact_inline,
+            );
+        }
         if let Some(binding) = &collaboration_binding {
             activation_context.lock().await.set_binding_configs(
                 binding
@@ -6453,7 +8181,7 @@ impl RunManager {
         };
         if let Err(error) = register_turn_tools.await {
             if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                state.run.status = RunStatus::Error;
+                state.set_kernel_status(RunStatus::Error);
             }
             emitter
                 .emit(NormalizedEvent::Error {
@@ -6511,13 +8239,15 @@ impl RunManager {
             .lock()
             .await
             .set_native_descriptors(native_skills.descriptors().await);
-        activation_context.lock().await.set_shadow_candidates(
-            skill_selection_method.clone(),
-            skill_match_result
-                .candidates
-                .iter()
-                .map(|candidate| candidate.skill.skill_id.clone()),
-        );
+        if ranking_status == "ranked" {
+            activation_context.lock().await.set_shadow_candidates(
+                skill_selection_method,
+                skill_match_result
+                    .candidates
+                    .iter()
+                    .map(|candidate| candidate.skill.skill_id.clone()),
+            );
+        }
         let mut attachment_failures = Vec::new();
         for skill_id in &skill_attachments {
             let mut context = activation_context.lock().await;
@@ -6530,6 +8260,20 @@ impl RunManager {
             {
                 attachment_failures.push(failure);
             }
+        }
+        if !restored_skill_pins.is_empty() && (!attachment_failures.is_empty() ||
+            activation_context.lock().await.active().iter().map(|entry| entry.identity()).ne(restored_skill_pins.iter().cloned())) {
+            if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
+                state.set_kernel_status(RunStatus::Error);
+            }
+            emitter.emit(NormalizedEvent::Error { run_id: run_id.clone(), code: "skill_activation_invalidated".into(),
+                message: "A checkpoint skill is no longer authorized".into() }).await;
+            emitter.emit(NormalizedEvent::RunDone { run_id: run_id.clone() }).await;
+            self.run_cancellations.write().await.remove(&run_id);
+            return run_id;
+        }
+        if !attachment_failures.is_empty() {
+            activation_context.lock().await.retain_requested_after_refusal(&skill_attachments);
         }
         if let Some(state) = self.active_runs.write().await.get_mut(&run_id)
             && let Some(context) = state.run.context.as_object_mut()
@@ -6577,14 +8321,17 @@ impl RunManager {
             .messages()
             .iter()
             .any(|message| message.content.has_images());
-        let preselection_needs_tools = client_tools.as_ref().is_some_and(|tools| {
+        let caller_suppresses_tools = client_tools.as_ref().is_some_and(|tools| {
+            matches!(tools.tool_choice.as_ref(), Some(crate::llm::ToolChoice::None))
+        });
+        let preselection_needs_tools = !caller_suppresses_tools && (client_tools.as_ref().is_some_and(|tools| {
             !tools.tools.is_empty()
                 || matches!(
                     tools.tool_choice.as_ref(),
                     Some(crate::llm::ToolChoice::Required | crate::llm::ToolChoice::Named(_))
                 )
         }) || preselection_needs_native_tools
-            || preselection_needs_mcp_tools;
+            || preselection_needs_mcp_tools);
         let preselection_needs_structured_output = response_format
             .as_ref()
             .is_some_and(crate::llm::response_format::ResponseFormat::is_structured);
@@ -6632,7 +8379,7 @@ impl RunManager {
                         "Catalog provider/model assignment is unavailable"
                     );
                     if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     emitter
                         .emit(NormalizedEvent::Error {
@@ -6657,13 +8404,104 @@ impl RunManager {
         } else {
             None
         };
-        // Resolve the model that will actually receive this run before applying
-        // any model-keyed context budget. This includes provider-registry and
-        // first-matched-skill overrides.
-        let model_bindings_result = if let Some(bindings) = &inherited {
-            bindings.models.for_policy(&bindings.policy)
-        } else {
-            let mut hard_route_no_match = self.provider_registry.is_none()
+        // Capture the chosen connection before applying a model-keyed context budget.
+        let mut initial_ranking = None;
+        let mut routing_classifier = None;
+        let model_bindings_result = 'capture: {
+            if let Some(bindings) = &inherited {
+                break 'capture bindings.models.for_policy(&bindings.policy);
+            }
+            let mut selected_decision = None;
+            let mut policy_fallback_bindings = None;
+            let resolve_source = async |config: LlmConfig| {
+                use crate::uar::security::credentials::CredentialPolicyError;
+                let destination = config.qualified_model_name();
+                let result = resolve_credential_binding(
+                    config,
+                    self.credential_policy.as_ref(),
+                    self.provider_service.as_ref(),
+                    principal_for_creds.as_ref(),
+                    session_id_for_creds.as_deref(),
+                    Some(artifact.id.as_str()),
+                    run_credentials.is_some(),
+                )
+                .await;
+                if let Err(error) = &result
+                    && matches!(
+                        error.downcast_ref::<CredentialPolicyError>(),
+                        Some(CredentialPolicyError::SourceDenied)
+                    )
+                {
+                    tracing::info!(%run_id, %destination, policy_revision = self.credential_policy.revision(),
+                        agent_revision = %agent_snapshot.revision, category = "credential_source_denied",
+                        "Credential policy excluded an exact run destination");
+                }
+                result
+            };
+            let classifier_attempts = emitter.attempts.clone();
+            let capture_classifier = async |scrubber: &mut crate::uar::runtime::turn::host::RunSecretScrubber| -> Option<crate::uar::runtime::turn::bindings::RoutingClassifier> {
+                if graph_resume_cut.is_some() { return None; }
+                let classifier = routing_row?.classifier.as_ref()?;
+                if client_tools.as_ref().is_some_and(|input| input.budget_snapshot.is_some()) {
+                    return None;
+                }
+                let run_classifier = async {
+                    let registry = self.provider_registry.as_ref()
+                        .ok_or_else(|| anyhow::anyhow!("classifier_registry_unavailable"))?;
+                    let model = &classifier.destination.model;
+                    let (provider, alias) = crate::llm::registry::split_model_string_pub(model);
+                    let config = registry.resolve_to_llm_config(&provider, &alias).await
+                        .ok_or_else(|| anyhow::anyhow!("classifier_connection_unavailable"))?;
+                    let config = match &run_credentials {
+                        Some(credentials) => credentials.config_for(&provider, Some(&alias), config)?,
+                        None => config,
+                    };
+                    let (config, decision) = resolve_source(config).await?;
+                    let destination = RoutingDestination::captured(&config, &decision);
+                    anyhow::ensure!(destination == classifier.destination, "classifier_connection_mismatch");
+                    let transport = crate::uar::runtime::turn::bindings::RunModelBindings::transport_config(&config, &shared_model_budget);
+                    let driver = crate::llm::orchestrator::build_driver_captured(&transport, scrubber)?;
+                    let classifier_text: std::borrow::Cow<'_, str> = if let Some(client) = &client_tools {
+                        if client.visible_history.is_some() || client.delegation.is_some() {
+                            return Ok(None);
+                        }
+                        let Some(current) = client_history.as_ref().and_then(|history| history.last())
+                            .filter(|message| message.role == MessageRole::User)
+                        else { return Ok(None); };
+                        match &current.content {
+                            crate::llm::MessageContent::Text { content } => content.as_str().into(),
+                            crate::llm::MessageContent::Parts { content } => content.iter().filter_map(|part| match part {
+                                crate::llm::ContentPart::Text { text } => Some(text.as_str()),
+                                crate::llm::ContentPart::ImageUrl { .. } => None,
+                            }).collect::<Vec<_>>().join("\n").into(),
+                        }
+                    } else { input.as_str().into() };
+                    let preparations = if let Some(row) = routing_row && row.destination_preparations.is_some() {
+                        anyhow::ensure!(row.preparation_destination(model) == Some(&destination), "classifier_preparation_unavailable");
+                        row.destination_preparations.as_ref()
+                    } else { self.destination_preparations.as_ref() };
+                    let contract = preparations.and_then(|preparations| preparations.budget_contract(model)).cloned();
+                    let mut request = crate::llm::task_classifier::classifier_request(&scrubber.scrub(&classifier_text), contract)
+                        .ok_or_else(|| anyhow::anyhow!("classifier_input_unavailable"))?;
+                    let requirements = crate::llm::router::requirements_for_final_request_with_explicit_reasoning(&request, false)?;
+                    let admission = crate::llm::ModelRouter::new(Arc::clone(registry))
+                        .evaluate_connection(model, &requirements, false).await?;
+                    admission.restrict_output(&mut request);
+                    shared_model_budget.check_modeled(&destination, ModeledAttemptRole::Classifier)?;
+                    let price = config.catalog_pricing_model.clone().unwrap_or_else(|| model.clone());
+                    shared_model_budget.check_prepared_charge(&price, driver.as_ref(), &request).await?;
+                    let driver = shared_model_budget.bind_destination(price, destination, Some(ModeledAttemptRole::Classifier), driver);
+                    let driver = Arc::new(AuxiliaryAttemptDriver { knowledge: input_knowledge.clone(), activation: Arc::clone(&activation_context), inner: driver, attempts: classifier_attempts.clone(),
+                        preparations: preparations.cloned(), model: model.clone(), fingerprint: Some(classifier.destination.connection_fingerprint.clone()),
+                        role: "classifier", revision: Some(classifier.revision.clone()), claim_admission: None });
+                    Ok::<_, anyhow::Error>(Some(crate::uar::runtime::turn::bindings::RoutingClassifier::new(
+                        request, driver, shared_model_budget.clone(), classifier.revision.clone(),
+                        classifier.destination.connection_fingerprint.clone(),
+                    )))
+                };
+                run_classifier.await.ok().flatten()
+            };
+            let hard_route_no_match = self.provider_registry.is_none()
                 && (preselection_needs_tools
                     || preselection_needs_vision
                     || preselection_needs_structured_output
@@ -6691,36 +8529,41 @@ impl RunManager {
             {
                 preferred_llm_config = apply_routed_connection(preferred_llm_config, configured);
             }
+            let requested_local_model = run_credentials.is_some()
+                && (effective_policy.model.as_ref().is_some_and(|route| !route.model_id.is_empty())
+                    || !artifact.policy.provider.default.model.is_empty());
             let run_llm_config = if is_team_attempt
                 || target_selection.is_some()
-                || (preferred_llm_config.model.trim().is_empty() && skill_preferred_model.is_none())
+                || (preferred_llm_config.model.trim().is_empty()
+                    && skill_preferred_model.is_none()
+                    && !requested_local_model)
             {
                 // Admission selected an exact route. Availability routing may not
                 // replace it, or turn missing operator selection into a model choice.
                 preferred_llm_config
             } else if let Some(ref registry) = self.provider_registry {
-                let policy_preferred_model = preferred_llm_config.qualified_model_name();
-                let (policy_provider, _) =
-                    crate::llm::registry::split_model_string_pub(&policy_preferred_model);
-                let preferred_model = match skill_preferred_model {
-                    Some((skill_id, model)) => {
-                        let qualified = if model.contains('/') {
-                            model.to_string()
-                        } else {
-                            format!("{policy_provider}/{model}")
-                        };
-                        tracing::info!(
-                            skill_id,
-                            model = %qualified,
-                            "Skill supplies the preferred model candidate"
-                        );
-                        qualified
+                use crate::llm::router::DestinationAdmissionError;
+                use crate::uar::security::credentials::CredentialPolicyError;
+
+                let default = &artifact.policy.provider.default;
+                let policy_model = match &effective_policy.model {
+                    Some(route) if !route.model_id.is_empty() => {
+                        format!("{}/{}", route.provider_id, route.model_id)
                     }
-                    None => policy_preferred_model,
+                    None if !default.provider.is_empty() && !default.model.is_empty() => {
+                        format!("{}/{}", default.provider, default.model)
+                    }
+                    _ => preferred_llm_config.qualified_model_name(),
+                };
+                let (policy_provider, _) =
+                    crate::llm::registry::split_model_string_pub(&policy_model);
+                let preferred_model = match skill_preferred_model {
+                    Some((_, model)) if model.contains('/') => model.to_owned(),
+                    Some((_, model)) => format!("{policy_provider}/{model}"),
+                    None => policy_model.clone(),
                 };
                 let (preferred_provider, _) =
                     crate::llm::registry::split_model_string_pub(&preferred_model);
-                let router = crate::llm::ModelRouter::new(Arc::clone(registry));
                 let requirements = crate::llm::router::RouteRequirements {
                     preferred_provider: Some(preferred_provider),
                     needs_tools: preselection_needs_tools,
@@ -6729,98 +8572,239 @@ impl RunManager {
                     needs_reasoning: preselection_needs_reasoning,
                     ..crate::llm::router::RouteRequirements::default()
                 };
-                match router
-                    .route_with_preferred_model(&requirements, Some(&preferred_model))
-                    .await
-                {
-                    Some(selected_model) => {
-                        let (provider_id, model_id) =
-                            crate::llm::registry::split_model_string_pub(&selected_model);
-                        match registry
-                            .resolve_to_llm_config(&provider_id, &model_id)
-                            .await
-                        {
-                            Some(routed) => {
-                                tracing::info!(
-                                    preferred_model = %preferred_model,
-                                    selected_model = %selected_model,
-                                    "Selected healthy run model"
-                                );
-                                apply_routed_connection(preferred_llm_config, routed)
-                            }
-                            None => {
-                                hard_route_no_match =
-                                    requirements.has_hard_capability_requirement();
-                                tracing::warn!(
-                                    selected_model = %selected_model,
-                                    "Routed model became unavailable during resolution"
-                                );
-                                preferred_llm_config
-                            }
-                        }
-                    }
-                    None => {
-                        hard_route_no_match = requirements.has_hard_capability_requirement();
-                        tracing::warn!(
-                            preferred_model = %preferred_model,
-                            "No healthy registered model matched the run"
-                        );
-                        preferred_llm_config
-                    }
+                let router = crate::llm::ModelRouter::new(Arc::clone(registry));
+                let mut candidates = vec![policy_model];
+                // The inline payload and a skill preference cannot grant another
+                // house connection. An opaque primary driver is bound to one model.
+                let registered_alternatives = !host_resources_marker.artifact_inline
+                    && collaboration_binding.is_none()
+                    && (self.primary_driver.is_none() || run_credentials.is_some());
+                if registered_alternatives {
+                    candidates.extend(
+                        artifact.policy.provider.fallbacks.iter()
+                            .filter(|route| !route.model.is_empty())
+                            .map(|route| format!("{}/{}", route.provider, route.model)),
+                    );
                 }
-            } else {
-                let mut config = preferred_llm_config;
-                if let Some((skill_id, model)) = skill_preferred_model {
-                    tracing::info!(skill_id, model, "Skill overrides LLM model");
-                    if config.model != model {
-                        config.catalog_pricing_model = None;
-                        config.resolved_model_id = None;
+                let mut examined = BTreeSet::new();
+                let mut bindings = BTreeMap::new();
+                let mut root_candidates = BTreeSet::new();
+                let mut unavailable = None;
+                let mut local_plaintext = Vec::new();
+                for destination in candidates {
+                    if !examined.insert(destination.clone()) {
+                        continue;
                     }
-                    config.model = model.to_string();
-                }
-                config
-            };
-            let mut run_llm_config = run_llm_config;
-            if let Some(credentials) = &run_credentials {
-                let policy_route = effective_policy.model.as_ref();
-                let mut provider_id = policy_route
-                    .map(|route| route.provider_id.as_str())
-                    .unwrap_or(artifact.policy.provider.default.provider.as_str());
-                let mut model_id = policy_route
-                    .map(|route| route.model_id.as_str())
-                    .unwrap_or(artifact.policy.provider.default.model.as_str());
-                if let Some((_skill_id, preferred)) = skill_preferred_model {
-                    if let Some((provider, model)) = preferred.split_once('/') {
-                        provider_id = provider;
-                        model_id = model;
-                    } else {
-                        model_id = preferred;
+                    let (provider, model) =
+                        crate::llm::registry::split_model_string_pub(&destination);
+                    let request_connection = run_credentials
+                        .as_ref()
+                        .filter(|credentials| credentials.contains(&provider));
+                    if run_credentials.is_some() && request_connection.is_none() {
+                        continue;
                     }
-                }
-                run_llm_config =
-                    match credentials.config_for(provider_id, Some(model_id), run_llm_config) {
-                        Ok(config) => config,
-                        Err(error) => {
-                            tracing::warn!(code = error.code, "Run provider binding refused");
-                            if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                                state.run.status = RunStatus::Error;
-                            }
-                            emitter
-                                .emit(NormalizedEvent::Error {
-                                    run_id: run_id.clone(),
-                                    code: error.code.into(),
-                                    message: error.message.into(),
-                                })
-                                .await;
-                            emitter
-                                .emit(NormalizedEvent::RunDone {
-                                    run_id: run_id.clone(),
-                                })
-                                .await;
-                            self.run_cancellations.write().await.remove(&run_id);
-                            return run_id;
+                    let config = match registry.resolve_to_llm_config(&provider, &model).await {
+                        Some(config) => apply_routed_connection(preferred_llm_config.clone(), config),
+                        None if request_connection.is_some() => preferred_llm_config.clone(),
+                        None => {
+                            let reason = router.evaluate_connection(&destination, &requirements, false)
+                                .await.err().unwrap_or(DestinationAdmissionError::RuntimeMetadataUnavailable);
+                            tracing::info!(%run_id, %destination, %reason, "No registered run connection");
+                            unavailable.get_or_insert(reason.into());
+                            continue;
                         }
                     };
+                    let config = match request_connection {
+                        Some(credentials) => {
+                            match credentials.config_for(&provider, Some(&model), config) {
+                                Ok(config) => config,
+                                Err(error) => break 'capture Err(error.into()),
+                            }
+                        }
+                        None => config,
+                    };
+                    if config.qualified_model_name() != destination {
+                        break 'capture Err(anyhow::anyhow!(
+                            "run route changed during connection capture"
+                        ));
+                    }
+                    let binding = match resolve_source(config).await {
+                        Ok(binding) => binding,
+                        Err(error) if matches!(
+                            error.downcast_ref::<CredentialPolicyError>(),
+                            Some(CredentialPolicyError::SourceDenied)
+                        ) => {
+                            unavailable.get_or_insert(error);
+                            continue;
+                        }
+                        Err(error) => break 'capture Err(error),
+                    };
+                    let request_local = binding.1.source()
+                        == crate::uar::security::credentials::CredentialSource::ExplicitRequest;
+                    match router
+                        .evaluate_connection(&destination, &requirements, request_local)
+                        .await
+                    {
+                        Ok(admission) => {
+                            match shared_model_budget.check_modeled(
+                                &RoutingDestination::captured(&binding.0, &binding.1), ModeledAttemptRole::Root,
+                            ) {
+                                Ok(()) => { root_candidates.insert(destination.clone()); }
+                                Err(error) => { unavailable = Some(error); }
+                            }
+                            if !admission.has_registry_metadata {
+                                local_plaintext.push(destination.clone());
+                            }
+                            bindings.insert(destination, binding);
+                        }
+                        Err(error) => {
+                            tracing::info!(%run_id, %destination, %error, "Excluded unavailable run destination");
+                            unavailable.get_or_insert(error.into());
+                        }
+                    }
+                }
+                if !root_candidates.is_empty() {
+                    routing_classifier = capture_classifier(&mut emitter.secret_scrubber).await;
+                }
+                let class = routing_row.and_then(|row| row.classifier.as_ref()).and_then(|classifier|
+                    shared_model_budget.restored_classification(&classifier.revision, &classifier.destination.connection_fingerprint));
+                root_candidates.retain(|destination| {
+                    let (config, decision) = &bindings[destination];
+                    match shared_model_budget.check_modeled(&RoutingDestination::captured(config, decision), ModeledAttemptRole::Root) {
+                        Ok(()) => true,
+                        Err(error) => {
+                            tracing::info!(%run_id, %destination, %error, "Excluded unaffordable modeled destination");
+                            unavailable = Some(error);
+                            false
+                        }
+                    }
+                });
+                local_plaintext.retain(|destination| root_candidates.contains(destination));
+                let fixture = routing_row.and_then(|row| row.fixture_benchmark.as_ref());
+                let fixture_scores = fixture.zip(class.and_then(TaskClass::benchmark_dimension)).map(|(fixture, dimension)| {
+                    root_candidates.iter().filter_map(|model| {
+                        let (config, decision) = bindings.get(model)?;
+                        let destination = RoutingDestination::captured(config, decision);
+                        fixture.score_for(&destination, dimension).map(|score| (model.clone(), score))
+                    }).collect::<BTreeMap<_, _>>()
+                });
+                let preparations = routing_row.and_then(|row| row.destination_preparations.as_ref())
+                    .or(self.destination_preparations.as_ref());
+                let choice_needed = root_candidates.len() > 1 && local_plaintext.is_empty()
+                    && (preparations.is_some() || shared_model_budget.has_durable_accounting() || routing_classifier.is_some());
+                let mut ranking_requirements = requirements.clone();
+                let mut assembly_anchor = if preparations.is_none()
+                    && root_candidates.len() > 1 && local_plaintext.is_empty()
+                {
+                    // Assembly requires a known positive window. An unknown preferred
+                    // route must not prevent an eligible alternative from being prepared.
+                    ranking_requirements.min_context = Some(1);
+                    let known = router.route_within(&ranking_requirements, &preferred_model,
+                        &root_candidates, class, fixture_scores.as_ref()).await;
+                    if known.is_none() {
+                        ranking_requirements = requirements.clone();
+                    }
+                    known
+                } else { None };
+                if choice_needed {
+                    let connections = bindings.iter().filter(|(model, _)| root_candidates.contains(*model))
+                        .map(|(model, binding)| (model.clone(), binding.clone())).collect::<BTreeMap<_, _>>();
+                    if let Some(preparations) = preparations {
+                        assembly_anchor = connections.iter().filter_map(|(model, (config, decision))| {
+                            if let Some(row) = routing_row && row.destination_preparations.is_some()
+                                && row.preparation_destination(model) != Some(&RoutingDestination::captured(config, decision))
+                            { return None; }
+                            let contract = preparations.budget_contract(model)?;
+                            let allowance = crate::uar::runtime::context::budget::input_allowance_for_limits(&contract.limits).ok()?;
+                            Some((allowance, model == &preferred_model, model))
+                        }).max().map(|(_, _, model)| model.clone());
+                    }
+                    initial_ranking = Some(crate::uar::runtime::turn::bindings::InitialRootRanking {
+                        registry: Arc::clone(registry), requirements: ranking_requirements, preferred: preferred_model.clone(),
+                        class, fixture: fixture.cloned(), requested_output_cap: output_token_cap,
+                        fallback_order: artifact.policy.provider.fallbacks.iter().map(|route| format!("{}/{}", route.provider, route.model)).collect(),
+                        chosen: Arc::default(), graph_choice: Arc::default(), connections,
+                    });
+                }
+                let selected = if assembly_anchor.is_some() {
+                    assembly_anchor
+                } else if local_plaintext.contains(&preferred_model) {
+                    Some(preferred_model.clone())
+                } else {
+                    router
+                        .route_within(&requirements, &preferred_model, &root_candidates, class, fixture_scores.as_ref())
+                        .await
+                        .or_else(|| local_plaintext.into_iter().next())
+                };
+                let Some((selected, (config, decision))) = selected.and_then(|selected| {
+                    bindings.remove(&selected).map(|binding| (selected, binding))
+                }) else {
+                    break 'capture Err(unavailable.unwrap_or_else(|| {
+                        DestinationAdmissionError::RuntimeMetadataUnavailable.into()
+                    }));
+                };
+                tracing::info!(%run_id, %selected, %preferred_model, source = ?decision.source(),
+                    benchmark_revision = fixture.filter(|_| fixture_scores.as_ref().is_some_and(|scores| scores.len() == root_candidates.len()))
+                        .map(|fixture| fixture.revision.as_str()),
+                    endpoint_fingerprint = %crate::uar::runtime::context::budget::endpoint_fingerprint(decision.endpoint()),
+                    policy_revision = decision.policy_revision(), agent_revision = %agent_snapshot.revision,
+                    "Captured assembly connection");
+                selected_decision = Some(decision);
+                if registered_alternatives {
+                    policy_fallback_bindings = Some(bindings);
+                }
+                config
+            } else if run_credentials.is_none()
+                && let Some((skill_id, model)) = skill_preferred_model
+            {
+                tracing::info!(skill_id, model, "Skill overrides LLM model");
+                if preferred_llm_config.model != model {
+                    preferred_llm_config.catalog_pricing_model = None;
+                    preferred_llm_config.resolved_model_id = None;
+                }
+                preferred_llm_config.model = model.to_owned();
+                preferred_llm_config
+            } else {
+                preferred_llm_config
+            };
+            let mut run_llm_config = run_llm_config;
+            if selected_decision.is_none() && let Some(credentials) = &run_credentials {
+                let route = effective_policy.model.as_ref();
+                let default = &artifact.policy.provider.default;
+                let mut provider = route.map_or(default.provider.as_str(), |route| route.provider_id.as_str());
+                let mut model = route.map_or(default.model.as_str(), |route| route.model_id.as_str());
+                // A host without registry metadata can bind an explicitly supplied
+                // plaintext connection. A skill can prefer a registered alternative
+                // only in the exact route set the host already granted.
+                if self.provider_registry.is_none()
+                    && !host_resources_marker.artifact_inline
+                    && let Some((_, preferred)) = skill_preferred_model
+                {
+                    let (candidate_provider, candidate_model) =
+                        preferred.split_once('/').unwrap_or((provider, preferred));
+                    if artifact.policy.provider.fallbacks.iter().any(|fallback| {
+                        fallback.provider == candidate_provider && fallback.model == candidate_model
+                    }) && credentials.contains(candidate_provider)
+                    {
+                        provider = candidate_provider;
+                        model = candidate_model;
+                    }
+                }
+                run_llm_config = match credentials.config_for(provider, Some(model), run_llm_config) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        tracing::warn!(code = error.code, "Run provider binding refused");
+                        if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
+                            state.set_kernel_status(RunStatus::Error);
+                        }
+                        emitter.emit(NormalizedEvent::Error {
+                            run_id: run_id.clone(), code: error.code.into(), message: error.message.into(),
+                        }).await;
+                        emitter.emit(NormalizedEvent::RunDone { run_id: run_id.clone() }).await;
+                        self.run_cancellations.write().await.remove(&run_id);
+                        return run_id;
+                    }
+                };
             }
             if let Some(effort) = reasoning_effort {
                 run_llm_config.reasoning_effort = Some(effort);
@@ -6936,18 +8920,10 @@ impl RunManager {
             // profile remains its established public refusal; it does not trigger a
             // separate credential lookup.
             let primary_credential_binding = if team_profiles.is_ok() {
-                Some(
-                    resolve_credential_binding(
-                        run_llm_config.clone(),
-                        self.credential_policy.as_ref(),
-                        self.provider_service.as_ref(),
-                        principal_for_creds.as_ref(),
-                        session_id_for_creds.as_deref(),
-                        Some(artifact.id.as_str()),
-                        run_credentials.is_some(),
-                    )
-                    .await,
-                )
+                Some(match selected_decision {
+                    Some(decision) => Ok((run_llm_config.clone(), decision)),
+                    None => resolve_source(run_llm_config.clone()).await,
+                })
             } else {
                 None
             };
@@ -6961,6 +8937,18 @@ impl RunManager {
                 }
                 let mut retained_fallbacks = Vec::new();
                 for fallback in &run_failover_config.fallback_models {
+                    if fallback.model == run_llm_config.qualified_model_name() {
+                        continue;
+                    }
+                    if !artifact.policy.provider.fallbacks.is_empty()
+                        && let Some(candidates) = &policy_fallback_bindings
+                    {
+                        if let Some(binding) = candidates.get(&fallback.model) {
+                            bindings.insert(fallback.model.clone(), binding.clone());
+                            retained_fallbacks.push(fallback.clone());
+                        }
+                        continue;
+                    }
                     let (fallback_provider, fallback_model) =
                         crate::llm::registry::split_model_string_pub(&fallback.model);
                     let fallback_config = if run_credentials.is_none()
@@ -7040,16 +9028,14 @@ impl RunManager {
                             .map_err(anyhow::Error::from)?,
                         None => fallback_config,
                     };
-                    let (fallback_config, decision) = resolve_credential_binding(
-                        fallback_config,
-                        self.credential_policy.as_ref(),
-                        self.provider_service.as_ref(),
-                        principal_for_creds.as_ref(),
-                        session_id_for_creds.as_deref(),
-                        Some(artifact.id.as_str()),
-                        run_credentials.is_some(),
-                    )
-                    .await?;
+                    let (fallback_config, decision) = match resolve_source(fallback_config).await {
+                        Ok(binding) => binding,
+                        Err(error) if !is_team_attempt && matches!(
+                            error.downcast_ref::<crate::uar::security::credentials::CredentialPolicyError>(),
+                            Some(crate::uar::security::credentials::CredentialPolicyError::SourceDenied)
+                        ) => continue,
+                        Err(error) => return Err(error),
+                    };
                     bindings.insert(fallback.model.clone(), (fallback_config, decision));
                     retained_fallbacks.push(fallback.clone());
                 }
@@ -7079,6 +9065,31 @@ impl RunManager {
                         Some(Ok((bound_config, primary_credential_decision))),
                         Ok(fallback_credential_bindings),
                     ) => {
+                        let destination = RoutingDestination::captured(&bound_config, &primary_credential_decision);
+                        if terminal_child_fingerprint.as_ref().is_some_and(|prior| prior != &destination.connection_fingerprint) {
+                            break 'capture Err(crate::uar::runtime::cost_budget::BudgetFailureOrigin::ModeledUnavailable.into());
+                        }
+                        if target_selection.is_some() && routing_row.is_some()
+                            && let Some(registry) = &self.provider_registry
+                        {
+                            let requirements = crate::llm::router::RouteRequirements {
+                                needs_tools: preselection_needs_tools, needs_vision: preselection_needs_vision,
+                                needs_structured_output: preselection_needs_structured_output,
+                                needs_reasoning: preselection_needs_reasoning, ..Default::default()
+                            };
+                            if let Err(error) = crate::llm::ModelRouter::new(Arc::clone(registry))
+                                .evaluate_connection(&destination.model, &requirements, run_credentials.is_some()).await
+                            {
+                                break 'capture Err(error.into());
+                            }
+                            if let Err(error) = model_budget.check_modeled(&destination, ModeledAttemptRole::Root) {
+                                break 'capture Err(error);
+                            }
+                            routing_classifier = capture_classifier(&mut emitter.secret_scrubber).await;
+                            if let Err(error) = model_budget.check_modeled(&destination, ModeledAttemptRole::Root) {
+                                break 'capture Err(error);
+                            }
+                        }
                         if self.primary_driver.is_some()
                             && self.credential_policy.is_shared()
                             && run_credentials.is_none()
@@ -7122,7 +9133,7 @@ impl RunManager {
                 }
             }
         };
-        let model_bindings = match model_bindings_result {
+        let mut model_bindings = match model_bindings_result {
             Ok(bindings) => bindings,
             Err(error) => {
                 // Constructor-owned/opaque credentials may not be captured.
@@ -7148,7 +9159,7 @@ impl RunManager {
                 let (stage, category) = run_binding_failure(&error);
                 activation_context.lock().await.record_outcomes(false);
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = RunStatus::Error;
+                    state.set_kernel_status(RunStatus::Error);
                 }
                 let code = if is_team_attempt {
                     team_error.unwrap_or("TEAM_PROVIDER_REQUEST_REJECTED")
@@ -7163,14 +9174,20 @@ impl RunManager {
                     // (with its context chain) so operators can diagnose it.
                     // The run-stream message below stays generic.
                     let cause = emitter.secret_scrubber.scrub(&format!("{error:#}"));
-                    tracing::error!(code, stage, category, diagnostic_reference = %reference,
+                    tracing::error!(%run_id, code, stage, category, diagnostic_reference = %reference,
                         cause = %cause, "Run model capture refused");
                 } else {
-                    tracing::error!(code, stage, category, diagnostic_reference = %reference,
+                    tracing::error!(%run_id, code, stage, category, diagnostic_reference = %reference,
                         "Run model capture refused");
                 }
                 let message = if is_team_attempt {
                     format!("{code}; diagnostic reference {reference}")
+                } else if let Some((_, message)) = crate::uar::runtime::cost_budget::client_failure(&error) {
+                    format!("{message}; diagnostic reference {reference}")
+                } else if category == "credential_source_denied" {
+                    format!("The credential policy forbids the selected route; diagnostic reference {reference}")
+                } else if let Some(cause) = error.downcast_ref::<crate::llm::router::DestinationAdmissionError>() {
+                    format!("{cause}; diagnostic reference {reference}")
                 } else {
                     format!("Run binding refused during {stage}; diagnostic reference {reference}")
                 };
@@ -7191,6 +9208,22 @@ impl RunManager {
             }
         };
 
+        if inherited.is_none() {
+            if let Some(ranking) = initial_ranking {
+                model_bindings.install_initial_ranking(ranking, &mut emitter.secret_scrubber);
+            }
+            model_bindings.classifier = routing_classifier.and_then(|mut classifier| {
+                classifier.project_input(&emitter.secret_scrubber).ok()?;
+                Some(Arc::new(classifier))
+            });
+            model_bindings.preparations = match routing_row.and_then(|row| row.destination_preparations.as_ref().map(|profiles| (row, profiles))) {
+                Some((row, profiles)) => Some(Arc::new(profiles.matching(|model| {
+                    model_bindings.routing(model).is_some_and(|destination| row.preparation_destination(model) == Some(destination))
+                }))),
+                None => self.destination_preparations.clone(),
+            };
+        }
+        let destination_preparations = model_bindings.preparations.clone();
         let run_llm_config = model_bindings.config().clone();
         let destination_scope = model_bindings.destination_scope(exact_target);
         let admitted_inline_image_destinations =
@@ -7242,7 +9275,7 @@ impl RunManager {
             Ok(events) => events,
             Err(code) => {
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = RunStatus::Error;
+                    state.set_kernel_status(RunStatus::Error);
                 }
                 emitter
                     .emit(NormalizedEvent::Error {
@@ -7263,6 +9296,7 @@ impl RunManager {
         world_state
             .bind_retained_session(retained_session.clone(), emitter.secret_scrubber.clone());
         let world_state = Arc::new(world_state);
+        let governed_supplied = (staged_replaces_history && governed_positions.is_some()).then(|| session.detached_copy());
         let mut projected_history = session.messages();
         if projected_history
             .iter_mut()
@@ -7270,7 +9304,7 @@ impl RunManager {
             .is_err()
         {
             if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                state.run.status = RunStatus::Error;
+                state.set_kernel_status(RunStatus::Error);
             }
             emitter
                 .emit(NormalizedEvent::Error {
@@ -7296,7 +9330,7 @@ impl RunManager {
             || dialogue.0.replace_message_history_from(&session).is_err()
         {
             if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                state.run.status = RunStatus::Error;
+                state.set_kernel_status(RunStatus::Error);
             }
             emitter
                 .emit(NormalizedEvent::Error {
@@ -7320,14 +9354,15 @@ impl RunManager {
         // Preserve shared session identity and concurrent append authority. A
         // normal admission publishes only its seed-if-empty and new input;
         // authorized checkpoint history retains its existing replace semantics.
-        if staged_replaces_history {
-            retained_session.clear();
-            if retained_session
-                .replace_message_history_from(&session)
-                .is_err()
-            {
+        if graph_resume_cut.is_none() && staged_replaces_history {
+            let publication = governed_supplied.as_ref().unwrap_or(&session);
+            let published = match a2a_snapshot {
+                Some(base) => retained_session.publish_a2a_history(base, publication),
+                None => retained_session.replace_message_history_from(publication),
+            };
+            if published.is_err() {
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = RunStatus::Error;
+                    state.set_kernel_status(RunStatus::Error);
                 }
                 emitter
                     .emit(NormalizedEvent::Error {
@@ -7344,7 +9379,7 @@ impl RunManager {
                 self.run_cancellations.write().await.remove(&run_id);
                 return run_id;
             }
-        } else {
+        } else if graph_resume_cut.is_none() {
             if let Some(mut seed) = staged_seed {
                 if seed
                     .iter_mut()
@@ -7354,7 +9389,7 @@ impl RunManager {
                     .is_err()
                 {
                     if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     emitter
                         .emit(NormalizedEvent::Error {
@@ -7372,7 +9407,7 @@ impl RunManager {
                     self.run_cancellations.write().await.remove(&run_id);
                     return run_id;
                 }
-                retained_session.seed_if_empty(&seed);
+                retained_session.seed_caller_history_if_empty(&seed);
             }
             if append_input {
                 let mut projected_current_message = admitted_current_message.clone();
@@ -7382,7 +9417,7 @@ impl RunManager {
                     .is_err()
                 {
                     if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     emitter
                         .emit(NormalizedEvent::Error {
@@ -7406,14 +9441,14 @@ impl RunManager {
                 }
             }
         }
-        let retained_session = retained_session.with_run_context(&run_id, client_turn_id.clone());
-        if let Some(db) = &self.persistence
+        let retained_session = retained_session.with_run_context(&run_id, client_turn_id.clone()).with_knowledge(&knowledge_lineage);
+        if graph_resume_cut.is_none() && let Some(db) = &self.persistence
             && let Err(error) = db.save_session(&retained_session).await
         {
             retained_session
                 .set_run_history_status(&run_id, crate::session::SessionMessageStatus::Error);
             if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                state.run.status = RunStatus::Error;
+                state.set_kernel_status(RunStatus::Error);
             }
             tracing::warn!(%error, run_id = %run_id, "Admitted conversation could not be persisted before dispatch");
             emitter
@@ -7468,6 +9503,22 @@ impl RunManager {
         // here would form service -> kernel -> registry -> service ownership.
         let captured_native = Arc::new(native_skills.filtered(None).await);
         let mut delegation_policy = effective_policy.clone();
+        if !attachment_failures.is_empty() {
+            // Descendants intersect this captured ceiling even when their own
+            // request contains no attachments. A refused ID is never retried.
+            let admitted: HashSet<&str> = matched_skills
+                .iter()
+                .map(|skill| skill.skill_id.as_str())
+                .collect();
+            let skills = &mut delegation_policy.skills;
+            skills.ids.retain(|id| skill_attachments.contains(id) && admitted.contains(id.as_str()));
+            skills.mode = if skills.ids.is_empty() {
+                SelectionMode::None
+            } else {
+                SelectionMode::Selected
+            };
+            skills.source = crate::uar::domain::policy::PolicyScope::Turn;
+        }
         if is_team_attempt && actor_root.is_some() {
             // An unavailable attempt-bound control was deliberately not
             // registered. It cannot become an executable root authority.
@@ -7577,7 +9628,7 @@ impl RunManager {
                     tracing::error!(%cleanup, "Actor attachment cleanup remains unconfirmed");
                 }
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = RunStatus::Error;
+                    state.set_kernel_status(RunStatus::Error);
                 }
                 emitter
                     .emit(NormalizedEvent::Error {
@@ -7628,8 +9679,7 @@ impl RunManager {
         let host_window = run_credentials.as_ref().and_then(|credentials| {
             credentials.context_window_for(&catalog_provider, &catalog_model_id)
         });
-        let destination_budget_contract = self
-            .destination_preparations
+        let destination_budget_contract = destination_preparations
             .as_ref()
             .and_then(|preparations| preparations.budget_contract(&qualified_model))
             .cloned();
@@ -7773,7 +9823,7 @@ impl RunManager {
             }
             Err(_) => {
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = RunStatus::Error;
+                    state.set_kernel_status(RunStatus::Error);
                 }
                 activation_context.lock().await.record_outcomes(false);
                 emitter
@@ -7794,14 +9844,14 @@ impl RunManager {
                 return run_id;
             }
         };
-        let catalog_entries = eligible_skills
-            .iter()
-            .map(|skill| {
-                let mut entry = crate::uar::runtime::skills::catalog::CatalogEntry::from(skill);
+        let catalog_entries = {
+            let context = activation_context.lock().await;
+            eligible_skills.iter().map(|skill| {
+                let mut entry = context.catalog_entry(skill);
                 entry.suggested = suggested_skill_ids.contains(&skill.skill_id);
                 entry
-            })
-            .collect::<Vec<_>>();
+            }).collect::<Vec<_>>()
+        };
         match crate::uar::runtime::skills::catalog::render_catalog(
             &catalog_entries,
             &qualified_model,
@@ -7828,7 +9878,9 @@ impl RunManager {
             prefers_xml_envelope: prompt_dialect.prefers_xml_envelope(),
             markdown_averse: prompt_dialect.markdown_averse(),
         };
-        if let Some(restored_history) = checkpoint_history.or(inherited_history) {
+        if governed_positions.is_some() {
+            messages.extend(session.messages());
+        } else if let Some(restored_history) = checkpoint_history.or(inherited_history) {
             messages.extend(
                 restored_history
                     .into_iter()
@@ -7846,7 +9898,7 @@ impl RunManager {
             .is_err()
         {
             if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                state.run.status = RunStatus::Error;
+                state.set_kernel_status(RunStatus::Error);
             }
             emitter
                 .emit(NormalizedEvent::Error {
@@ -7867,6 +9919,12 @@ impl RunManager {
             .secret_scrubber
             .project_fragments(&mut prompt_fragments);
         let unrendered_history = messages.clone();
+        let governed_history = governed_positions.as_ref().map(|grants| {
+            let eligible = grants.iter().filter_map(|(index, digest)| unrendered_history.get(*index)
+                .filter(|message| crate::uar::runtime::checkpoint::raw_digest(*message) == *digest)
+                .map(|_| *index)).collect();
+            crate::uar::runtime::context::reduce::GovernedHistory::new(&unrendered_history, &eligible)
+        });
         if harness_config.mode != crate::config::HarnessMode::Typed {
             messages.insert(
                 0,
@@ -7894,6 +9952,11 @@ impl RunManager {
                 qualified_model.clone(),
             )
         };
+        if terminal_child_result || graph_resume_cut.is_some() {
+            // The claimed transcript already contains completed work. Fit that
+            // exact transcript without dispatching another summary.
+            effective_strategy = crate::uar::context::ContextStrategy::None;
+        }
         let summary_binding_result = async {
             use crate::uar::runtime::context::budget::AuxiliaryRequestAllowance;
             let requested = match &effective_strategy {
@@ -7905,9 +9968,8 @@ impl RunManager {
                 Some(requested) => model_bindings.auxiliary_model(requested)?,
                 None => qualified_model.clone(),
             };
-            let driver = model_bindings.auxiliary(&model)?;
-            let exact = self
-                .destination_preparations
+            let driver = model_bindings.auxiliary(&model, Some(ModeledAttemptRole::Summary))?;
+            let exact = destination_preparations
                 .as_ref()
                 .and_then(|preparations| preparations.budget_contract(&model))
                 .cloned();
@@ -7951,6 +10013,9 @@ impl RunManager {
                     }
                 }
             };
+            let driver: Arc<dyn LlmDriver> = Arc::new(AuxiliaryAttemptDriver { knowledge: provider_knowledge.clone(), activation: Arc::clone(&activation_context), inner: driver, attempts: emitter.attempts.clone(),
+                preparations: destination_preparations.clone(), model: model.clone(),
+                fingerprint: model_bindings.routing(&model).map(|destination| destination.connection_fingerprint.clone()), role: "summary", revision: None, claim_admission: None });
             if let crate::uar::context::ContextStrategy::Summarize {
                 model: selected, ..
             } = &mut effective_strategy
@@ -7964,7 +10029,7 @@ impl RunManager {
             Ok(binding) => binding,
             Err(_) => {
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = RunStatus::Error;
+                    state.set_kernel_status(RunStatus::Error);
                 }
                 activation_context.lock().await.record_outcomes(false);
                 emitter.emit(NormalizedEvent::Error { run_id: run_id.clone(), code: "summary_binding_unavailable".into(),
@@ -8009,7 +10074,7 @@ impl RunManager {
                     Err(error) => error.to_string(),
                 };
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = RunStatus::Error;
+                    state.set_kernel_status(RunStatus::Error);
                 }
                 activation_context.lock().await.record_outcomes(false);
                 emitter
@@ -8049,7 +10114,7 @@ impl RunManager {
                 Ok(tools) => tools,
                 Err(error) => {
                     if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     activation_context.lock().await.record_outcomes(false);
                     emitter
@@ -8068,6 +10133,9 @@ impl RunManager {
                     return run_id;
                 }
             };
+        if emitter.graph_terminal.is_some() {
+            let _ = emitter.graph_tool_names.get_or_init(|| authorized_tools.keys().cloned().collect());
+        }
         let tool_reserved_tokens = {
             let (mut definitions, has_deferred) = {
                 let exposure =
@@ -8097,6 +10165,7 @@ impl RunManager {
             )
         };
         let preparation_budget_receipt = serde_json::json!({
+            "destination_model": qualified_model, "exact_selection": exact_target,
             "schema_version":"uar.request-budget.v1", "representation":"protected_preparation_candidate",
             "serialized_request":false, "count_quality":"approximate", "counting_revision":"model-message-and-tool-estimate-v1",
             "counted_input_tokens":crate::uar::runtime::context::token_service::TokenService::count_messages(&context_model, &messages)
@@ -8118,7 +10187,7 @@ impl RunManager {
                         .record_budget_refusal(error.code(), &preparation_budget_receipt)
                         .await;
                     if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     activation_context.lock().await.record_outcomes(false);
                     emitter
@@ -8163,7 +10232,7 @@ impl RunManager {
         let typed_eligible_prose =
             crate::uar::runtime::context::reduce::canonical_prose_spans(&unrendered_history);
         let legacy_reduction = if harness_config.mode != crate::config::HarnessMode::Typed {
-            match crate::uar::runtime::context::reduce::reduce_history_with_input_allowance_and_auxiliary(
+            match crate::uar::runtime::context::reduce::reduce_history_with_governance(
                 messages,
                 &effective_strategy,
                 &context_model,
@@ -8171,6 +10240,7 @@ impl RunManager {
                 summarization_driver.as_deref(),
                 summary_auxiliary_allowance.as_ref(),
                 &legacy_eligible_prose,
+                governed_history.as_ref(),
             )
             .await
             {
@@ -8178,7 +10248,7 @@ impl RunManager {
                 Err(error) => {
                     emitter.record_budget_refusal(error.code(), &preparation_budget_receipt).await;
                     if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     activation_context.lock().await.record_outcomes(false);
                     let message = crate::uar::runtime::context::reduce::liability_message(
@@ -8237,7 +10307,7 @@ impl RunManager {
                     ..PromptBudgets::default()
                 },
             };
-            let mut registry = crate::uar::runtime::turn::builtin::registry_with_tool_tokens(
+            let mut registry = crate::uar::runtime::turn::builtin::registry_with_governed_history(
                 crate::uar::runtime::turn::builtin::ContextStage {
                     model: context_model.clone(),
                     context_limit,
@@ -8252,6 +10322,7 @@ impl RunManager {
                     eligible_prose: typed_eligible_prose.clone(),
                 },
                 tool_reserved_tokens,
+                governed_history.clone(),
             );
             // Reducer -> world state -> bounded active bodies, in one context stage.
             registry
@@ -8261,7 +10332,7 @@ impl RunManager {
                 Ok(assembled) => Some(assembled),
                 Err(error) => {
                     if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     activation_context.lock().await.record_outcomes(false);
                     // A context-stage reduction failure keeps its stable code
@@ -8277,6 +10348,9 @@ impl RunManager {
                                     |(code, rest)| (code, rest.to_owned()),
                                 )
                         }
+                        crate::uar::runtime::turn::contributors::AssemblyError::ContributorFailed {
+                            name, message,
+                        } if name == "active_skill_bodies" => ("skill_budget_overflow", message.clone()),
                         _ => ("turn_assembly_rejected", error.to_string()),
                     };
                     emitter
@@ -8311,7 +10385,7 @@ impl RunManager {
                     Ok(update) => update,
                     Err(error) => {
                         if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                            state.run.status = RunStatus::Error;
+                            state.set_kernel_status(RunStatus::Error);
                         }
                         activation_context.lock().await.record_outcomes(false);
                         emitter
@@ -8344,6 +10418,22 @@ impl RunManager {
             } else {
                 unreachable!("harness mode selects a legacy or typed assembly")
             };
+        if exact_target && inherited.is_none() && !terminal_child_result && artifact.id == "orchestrator-agent"
+            && self.agent_graph.is_some() && model_bindings.budget().has_modeled_limit()
+            && let Err(error) = model_bindings.budget().check_modeled(model_bindings.primary_routing(), ModeledAttemptRole::Root)
+        {
+            let (code, message) = crate::uar::runtime::cost_budget::client_failure(&error)
+                .unwrap_or(("modeled_latency_accounting_unavailable", "The graph root allowance is unavailable".into()));
+            emitter.record_selected_refusal("graph_router", code, &preparation_budget_receipt);
+            if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
+                state.set_kernel_status(RunStatus::Error);
+            }
+            activation_context.lock().await.record_outcomes(false);
+            emitter.emit(NormalizedEvent::Error { run_id: run_id.clone(), code: code.into(), message }).await;
+            emitter.emit(NormalizedEvent::RunDone { run_id: run_id.clone() }).await;
+            self.run_cancellations.write().await.remove(&run_id);
+            return run_id;
+        }
         if let Some(state) = self.active_runs.write().await.get_mut(&run_id)
             && let Some(context) = state.run.context.as_object_mut()
         {
@@ -8356,6 +10446,12 @@ impl RunManager {
                         .collect::<Vec<_>>()
                 ),
             );
+            context.insert(
+                "skill_activation_receipts".into(),
+                emitter.secret_scrubber.project_value(serde_json::json!(
+                    active_for_manifest.iter().map(|entry| entry.receipt()).collect::<Vec<_>>()
+                )),
+            );
             if let Some(receipt) = &reduce_report.structural_receipt {
                 context.insert("context_reduction".into(), receipt.clone());
                 if harness_config.mode == crate::config::HarnessMode::Typed
@@ -8365,8 +10461,84 @@ impl RunManager {
                 }
             }
         }
-        if let Some(update) = &world_update {
+        let prepared_origin_history = if let Some(governed) = &governed_history {
+            let body = governed.prepared_messages().and_then(|body| {
+                governed.verify_prepared(&body)?;
+                Ok(body)
+            });
+            match body {
+                Ok(mut body) => {
+                    if let Some(update) = &world_update { body.extend(update.messages.iter().cloned()); }
+                    body
+                }
+                Err(error) => {
+                    if let Some(state) = self.active_runs.write().await.get_mut(&run_id) { state.set_kernel_status(RunStatus::Error); }
+                    activation_context.lock().await.record_outcomes(false);
+                    emitter.emit(NormalizedEvent::Error { run_id: run_id.clone(), code: error.code().into(), message: error.to_string() }).await;
+                    emitter.emit(NormalizedEvent::RunDone { run_id: run_id.clone() }).await;
+                    self.run_cancellations.write().await.remove(&run_id);
+                    return run_id;
+                }
+            }
+        } else { unrendered_history.clone() };
+        if let Some(proposal) = graph_claim_proposal {
+            use crate::uar::persistence::checkpoint_resume::CheckpointResumeError;
+            let admission = async {
+                anyhow::ensure!(checkpoint_authorization_digest.as_ref() == Some(&crate::uar::runtime::checkpoint::authorization_digest(
+                    &effective_policy.authorization_view())), CheckpointResumeError::AdmissionDenied);
+                let cut = graph_resume_cut.as_ref().ok_or(CheckpointResumeError::Invalid)?;
+                let saved = restored_state.as_ref().ok_or(CheckpointResumeError::Invalid)?;
+                anyhow::ensure!(authorized_tools.contains_key("spawn_agent") && authorized_tools.contains_key("wait_agents"),
+                    CheckpointResumeError::AdmissionDenied);
+                let controls = graph_controls.as_deref().ok_or(CheckpointResumeError::AdmissionDenied)?;
+                let roster = crate::uar::runtime::graph::delegation::GraphThreadDelegate::current_local_roster(
+                    self, &artifact.id, &run_id, controls).await.map_err(|_| CheckpointResumeError::AdmissionDenied)?;
+                anyhow::ensure!(saved.get::<String>("_agent_roster_revision").as_deref() == Some(roster.revision.as_str())
+                    && roster.candidates.iter().any(|candidate| candidate.id == cut.child_artifact)
+                    && serde_json::to_value(retained_session.messages())? == serde_json::to_value(&saved.messages)?,
+                    CheckpointResumeError::AdmissionDenied);
+                anyhow::ensure!(!run_cancellation.is_cancelled(), CheckpointResumeError::ExecutorClosed);
+                let store = self.persistence.as_deref().ok_or(CheckpointResumeError::Unsupported)?;
+                activation_context.lock().await.revalidate().await.map_err(|_| CheckpointResumeError::AdmissionDenied)?;
+                proposal.claim(store).await
+            }.await;
+            let admitted = admission.is_ok();
+            let published = proposal.graph_claim_result.as_ref()
+                .and_then(|result| result.lock().ok()).map(|mut slot| *slot = Some(admission)).is_some();
+            if !admitted || !published {
+                if let Some(state) = self.active_runs.write().await.get_mut(&run_id) { state.set_kernel_status(RunStatus::Error); }
+                emitter.emit(NormalizedEvent::Error { run_id: run_id.clone(), code: "graph_checkpoint_admission_denied".into(),
+                    message: "The protected delivery could not be admitted".into() }).await;
+                emitter.emit(NormalizedEvent::RunDone { run_id: run_id.clone() }).await;
+                self.run_cancellations.write().await.remove(&run_id);
+                return run_id;
+            }
+            if let Some(state) = self.active_runs.write().await.get_mut(&run_id)
+                && let Some(cut) = &graph_resume_cut
+            {
+                state.run.context["restored_graph_effects"] = serde_json::json!(cut.effects);
+            }
+        }
+
+        if graph_resume_cut.is_none() && let Some(update) = &world_update {
             world_state.commit(update).await;
+        }
+        // The source graph checkpoint must bind the admitted conversation including
+        // the host's committed world-state records. Provider prompts are separate.
+        let graph_dialogue = (self.uses_agent_graph(&artifact) && self.agent_graph.as_ref().is_some_and(|graph| graph.delivery_graph()))
+            .then(|| retained_session.detached_copy());
+        if graph_resume_cut.is_none() && let Some(canonical) = &graph_dialogue
+            && world_update.as_ref().is_some_and(|update| !update.messages.is_empty())
+            && let Some(store) = self.persistence.as_deref().filter(|store| store.supports_durable_checkpoint_resume())
+            && let Err(error) = store.save_session(canonical).await
+        {
+            tracing::warn!(%run_id, %error, "Canonical graph conversation could not be persisted");
+            if let Some(state) = self.active_runs.write().await.get_mut(&run_id) { state.set_kernel_status(RunStatus::Error); }
+            emitter.emit(NormalizedEvent::Error { run_id: run_id.clone(), code: "session_persist_failed".into(),
+                message: "The graph conversation could not be saved".into() }).await;
+            emitter.emit(NormalizedEvent::RunDone { run_id: run_id.clone() }).await;
+            self.run_cancellations.write().await.remove(&run_id);
+            return run_id;
         }
         if messages
             .iter_mut()
@@ -8374,7 +10546,7 @@ impl RunManager {
             .is_err()
         {
             if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                state.run.status = RunStatus::Error;
+                state.set_kernel_status(RunStatus::Error);
             }
             emitter
                 .emit(NormalizedEvent::Error {
@@ -8409,8 +10581,7 @@ impl RunManager {
         // Create per-run Orchestrator.
 
         if harness_config.mode != crate::config::HarnessMode::Typed {
-            let (_, bounded_skill_fragments, receipt) =
-                crate::uar::runtime::skills::retention::reattach_skills_with_receipt(
+            let attachment = crate::uar::runtime::skills::retention::reattach_skills_with_receipt(
                     &messages,
                     &active_for_manifest,
                     &context_model,
@@ -8421,6 +10592,21 @@ impl RunManager {
                         markdown_averse: prompt_dialect.markdown_averse(),
                     },
                 );
+            let (_, bounded_skill_fragments, receipt) = match attachment {
+                Ok(result) => result,
+                Err(error) => {
+                    if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
+                        state.set_kernel_status(RunStatus::Error);
+                    }
+                    activation_context.lock().await.record_outcomes(false);
+                    emitter.emit(NormalizedEvent::Error {
+                        run_id: run_id.clone(), code: "skill_budget_overflow".into(), message: error.to_string(),
+                    }).await;
+                    emitter.emit(NormalizedEvent::RunDone { run_id: run_id.clone() }).await;
+                    self.run_cancellations.write().await.remove(&run_id);
+                    return run_id;
+                }
+            };
             prompt_fragments.extend(bounded_skill_fragments);
             if let Some(state) = self.active_runs.write().await.get_mut(&run_id)
                 && let Some(context) = state.run.context.as_object_mut()
@@ -8577,7 +10763,33 @@ impl RunManager {
         } else {
             None
         };
+        let graph_driver_failure = Arc::new(std::sync::OnceLock::new());
+        let claim_review = assess_knowledge_answer.then(|| {
+            let mut windows = fallback_context_windows.clone();
+            if let Some(window) = model_context_window { windows.insert(qualified_model.clone(), window); }
+            if claim_lineage.is_empty() && is_checkpoint_resume {
+                claim_lineage = restored_lineage.clone();
+            }
+            Arc::new(KnowledgeAnswerReview {
+                emitter: emitter.clone(), authority: knowledge_authority.clone(), lineage: knowledge_lineage.clone(),
+                bindings: model_bindings.clone(), admission: destination_admission.clone(),
+                activation: activation_context.clone(), provider_knowledge: provider_knowledge.clone(), windows,
+                output_cap: output_token_cap, timeout: Duration::from_millis(turn_resilience_policy.request_timeout_ms),
+                source_lineage: claim_lineage, citations: claim_citations, format: response_format.clone(),
+                published_graph_answers: std::sync::Mutex::default(),
+                thread: inherited.as_ref().map(|bindings| (bindings.thread.root_run_id.clone(), bindings.thread.thread_id.clone())),
+                graph_failure: graph_driver_failure.clone(),
+            })
+        });
         let primary_driver_for_graph: Arc<dyn LlmDriver> = Arc::new(DestinationBudgetDriver {
+            knowledge: provider_knowledge.clone(),
+            activation: Arc::clone(&activation_context), skill_budget: harness_config.skill_reattachment,
+            context_limit, cost_tracking: run_llm_config.cost_tracking, scrubber: emitter.secret_scrubber.clone(),
+            attempts: emitter.attempts.clone(),
+            bindings: model_bindings.clone(),
+            typed_failure: Arc::clone(&graph_driver_failure),
+            governed_body: governed_history.as_ref().map(|_| prepared_origin_history.iter()
+                .map(|message| serde_json::json!(message)).collect()),
             inner: model_bindings.primary(),
             contract: destination_budget_contract.clone(),
             output_token_cap: output_token_cap.unwrap_or(0),
@@ -8590,23 +10802,15 @@ impl RunManager {
         // Capture the resolved model id so the final RunDoneWithUsage event can
         // report which model actually answered (moved into the spawned task below).
         let run_model = run_llm_config.model.clone();
+        let selected_root_model = model_bindings.initial_ranking.as_ref().map(|ranking| Arc::clone(&ranking.chosen));
         // Why this route was admitted, frozen with the run: a later default change
         // must not alter the origin or activation time of a turn already started.
         // Availability routing or a skill's preferred model can replace the
         // admitted route; the origin then describes a model that is not serving,
         // so no origin is claimed.
-        let admitted_route_serves = effective_policy.model.as_ref().is_some_and(|route| {
-            format!("{}/{}", route.provider_id, route.model_id)
-                == run_llm_config.qualified_model_name()
-        });
-        let model_origin_receipt = if admitted_route_serves {
-            (
-                effective_policy.model_origin,
-                effective_policy.model_origin_since.clone(),
-            )
-        } else {
-            (None, None)
-        };
+        let policy_route = effective_policy.model.as_ref().map(|route| format!("{}/{}", route.provider_id, route.model_id));
+        let assembly_route = run_llm_config.qualified_model_name();
+        let policy_origin = (effective_policy.model_origin, effective_policy.model_origin_since.clone());
         // The effective run setting still controls terminal cost events and alerts.
         let cost_tracking_enabled = run_llm_config.cost_tracking;
         // Saved-agent connection resolution can omit the operator's metric setting.
@@ -8626,7 +10830,7 @@ impl RunManager {
             Ok(lease) => lease,
             Err(error) => {
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = RunStatus::Error;
+                    state.set_kernel_status(RunStatus::Error);
                 }
                 emitter
                     .emit(NormalizedEvent::Error {
@@ -8657,7 +10861,7 @@ impl RunManager {
                 tracing::error!(%error, "Conflicting actor sandbox scope did not close");
             }
             if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                state.run.status = RunStatus::Error;
+                state.set_kernel_status(RunStatus::Error);
             }
             emitter
                 .emit(NormalizedEvent::Error {
@@ -8689,7 +10893,7 @@ impl RunManager {
                     tracing::error!(%cleanup, "Prepared sandbox scope did not close");
                 }
                 if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                    state.run.status = RunStatus::Error;
+                    state.set_kernel_status(RunStatus::Error);
                 }
                 emitter
                     .emit(NormalizedEvent::Error {
@@ -8722,7 +10926,7 @@ impl RunManager {
                 tracing::error!(%error, "Conflicting actor resources did not close");
             }
             if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                state.run.status = RunStatus::Error;
+                state.set_kernel_status(RunStatus::Error);
             }
             emitter
                 .emit(NormalizedEvent::Error {
@@ -8764,6 +10968,14 @@ impl RunManager {
                 .with_resilience_policy(turn_resilience_policy)
                 .with_tool_admission(Arc::clone(&tool_admission))
                 .with_resolved_turn(Arc::clone(&resolved_turn))
+                .with_provider_knowledge(provider_knowledge.clone())
+                .with_deferred_knowledge_answer(assess_knowledge_answer)
+                .with_governed_history(governed_history.clone())
+                .with_model_usage(emitter.attempts.clone())
+                .with_prefix_cache(self.prompt_cache.as_ref().filter(|_| effective_policy.prompt_caching_enabled
+                    && verified_owner.is_some() && !is_checkpoint_resume && client_tools.as_ref().is_none_or(|client| client.budget_snapshot.is_none()))
+                    .map(|cache| crate::uar::prompt_cache::PreparedPrefixCache::new(Arc::clone(cache), &session_owner, &agent_snapshot.revision,
+                        crate::uar::runtime::checkpoint::authorization_digest(&effective_policy.authorization_view()))))
                 .with_memory_context_observation(
                     memory_context_provenance.clone(),
                     memory_context_fragment,
@@ -8790,15 +11002,16 @@ impl RunManager {
                     response_aware_context_limit,
                     harness_config.skill_reattachment,
                 )
+                .with_skill_summary(summarization_driver.clone(), summary_auxiliary_allowance.clone())
                 .with_cache_strategy(
                     effective_policy
                         .prompt_caching_enabled
                         .then(crate::llm::anthropic_cache::CacheStrategy::default),
                 );
-            let o = match &self.destination_preparations {
+            let o = match &destination_preparations {
                 Some(preparations) => o.with_destination_preparations(
                     Arc::clone(preparations),
-                    unrendered_history.clone(),
+                    prepared_origin_history.clone(),
                     prompt_fragments.clone(),
                 ),
                 None => o,
@@ -8849,6 +11062,10 @@ impl RunManager {
                     let checkpoint_request = invocation.clone();
                     let host_requires_approval = invocation.host_requires_approval;
                     let invocation = invocation.invocation;
+                    let action_key = crate::uar::runtime::thread::approvals::RootApprovalChannel::action_key(&invocation);
+                    if channel.denied_action(&action_key).await {
+                        return crate::llm::ToolApprovalResult::Rejected { reason: "This action was denied for this run".into() };
+                    }
                     let admission_owner = invocation.admission_owner;
                     // Native effects retain their admission owner; a captured
                     // standalone binding resolves human decisions inside UAR.
@@ -8888,6 +11105,7 @@ impl RunManager {
                         return decision;
                     }
                     if effective_tool_approval == ToolApprovalPolicy::Deny {
+                        channel.deny_action(action_key).await;
                         if let Some(record) = &recovered
                             && channel.invalidate_recovered(record).await.is_err()
                         {
@@ -8932,6 +11150,7 @@ impl RunManager {
                             return crate::llm::ToolApprovalResult::Allowed;
                         }
                         crate::uar::governance::engine::ToolGovernanceDecision::Deny => {
+                            channel.deny_action(action_key).await;
                             if let Some(record) = &recovered
                                 && channel.invalidate_recovered(record).await.is_err()
                             {
@@ -9015,8 +11234,10 @@ impl RunManager {
             let tool_budget = model_bindings.budget().clone();
             let budget_emitter = emitter.clone();
             let budget_run_id = run_id.clone();
+            let final_approval_channel = approval_channel.clone();
             let budget_gate: crate::llm::ToolApprovalGate = Arc::new(move |invocation| {
                 let gate = Arc::clone(&gate);
+                let channel = final_approval_channel.clone();
                 let budget = tool_budget.clone();
                 let emitter = budget_emitter.clone();
                 let run_id = budget_run_id.clone();
@@ -9024,7 +11245,11 @@ impl RunManager {
                     let tool_call_id = invocation.invocation.model_tool_call_id.clone();
                     let tool_name = invocation.invocation.provider_tool_name.clone();
                     let call_index = invocation.invocation.call_index;
+                    let action_key = crate::uar::runtime::thread::approvals::RootApprovalChannel::action_key(&invocation.invocation);
                     let decision = gate(invocation).await;
+                    if channel.denied_action(&action_key).await {
+                        return crate::llm::ToolApprovalResult::Rejected { reason: "This action was denied for this run".into() };
+                    }
                     // Both Approved and GovernanceBypassed remain
                     // subject to the same host-owned root allowance.
                     if !matches!(
@@ -9084,6 +11309,14 @@ impl RunManager {
                             );
                         delegate = delegate.with_caller_tools(
                             capture,
+                            registration_revision.as_ref().zip(target_digest.as_ref())
+                                .filter(|_| model_bindings.budget().has_modeled_limit())
+                                .map(|(revision, target)| crate::uar::runtime::graph::delegation::ModeledRootPin {
+                                    model: model_bindings.primary_model().to_owned(),
+                                    connection_fingerprint: model_bindings.primary_routing().connection_fingerprint.clone(),
+                                    registration_revision: revision.clone(),
+                                    target_digest: target.clone(),
+                                }),
                             self.clone(),
                             Arc::clone(store),
                             owner.clone(),
@@ -9099,6 +11332,10 @@ impl RunManager {
         };
 
         let execute_run_id = run_id.clone();
+        let graph_claim_manager = self.clone();
+        let graph_claim_owner = verified_owner.clone();
+        let graph_claim_partition = session_owner.clone();
+        let graph_claim_predecessor = receipt_predecessor.clone();
         let execute_agent_id = artifact.id.clone();
         let emitter = emitter.clone();
         let execution_session = retained_session.clone();
@@ -9106,10 +11343,11 @@ impl RunManager {
         let skill_evolution_cfg = self.skill_evolution_config.clone();
         let lifecycle_for_evolution = self.lifecycle_scope.clone();
         let cost_budget_for_run = self.cost_budget.clone();
+        let graph_budget = model_bindings.budget().clone();
         // `execute_agent_id` is moved into the `RunStart` event below; keep an
         // independent clone for the budget-scope keys used at run end (CH-06).
         let cost_scope_agent_id = execute_agent_id.clone();
-        let graph_for_run = if artifact.id == "orchestrator-agent" {
+        let graph_for_run = if artifact.id == "orchestrator-agent" && !terminal_child_result {
             self.agent_graph.clone()
         } else {
             None
@@ -9126,6 +11364,7 @@ impl RunManager {
                 self.persistence.clone(),
                 Arc::clone(&graph_a2ui),
                 Arc::clone(&presentation_snapshot),
+                claim_review.clone(),
             ))
         });
         if let (Some(root), Some(host)) = (&actor_root, &graph_tool_host)
@@ -9138,7 +11377,7 @@ impl RunManager {
                 tracing::error!(%error, "Conflicting graph tool host did not close");
             }
             if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                state.run.status = RunStatus::Error;
+                state.set_kernel_status(RunStatus::Error);
             }
             emitter
                 .emit(NormalizedEvent::Error {
@@ -9166,11 +11405,9 @@ impl RunManager {
         let cancellations_for_cleanup = Arc::clone(&self.run_cancellations);
         let runs_for_completion = Arc::clone(&self.active_runs);
         let cleanup_run_id = run_id.clone();
-        let skill_reattachment_budget = harness_config.skill_reattachment;
-        let canonical_graph_history = self
-            .destination_preparations
+        let canonical_graph_history = destination_preparations
             .is_some()
-            .then(|| unrendered_history.clone());
+            .then(|| prepared_origin_history.clone());
 
         // Run-level span: child LLM-call and tool-call spans created within the
         // task attach under this, producing a run → llm → tool trace tree.
@@ -9196,7 +11433,7 @@ impl RunManager {
                 tracing::error!(%error, "Prepared sandbox scope did not close");
             }
             if let Some(state) = self.active_runs.write().await.get_mut(&run_id) {
-                state.run.status = RunStatus::Cancelled;
+                state.set_kernel_status(RunStatus::Cancelled);
             }
             emitter
                 .emit(NormalizedEvent::Cancelled {
@@ -9208,6 +11445,8 @@ impl RunManager {
             return run_id;
         }
 
+        let kernel_graph_terminal = graph_terminal.as_ref()
+            .filter(|_| actor_root.is_none()).map(|terminal| (Arc::clone(terminal), self.clone()));
         let finalizer_emitter = emitter.clone();
         let finalizer_run_id = execute_run_id.clone();
         let finalizer_runs = Arc::clone(&runs_for_completion);
@@ -9222,11 +11461,14 @@ impl RunManager {
         let checkpoint_actor_root = actor_root.clone();
         let checkpoint_source = {
             let mut runs = self.active_runs.write().await;
-            runs.get_mut(&run_id).map(|state| {
+            runs.get_mut(&run_id).and_then(|state| {
                 state.run.context["checkpoint_execution"] = serde_json::json!(
                     crate::uar::persistence::checkpoint_resume::CheckpointExecutionDefinition {
                         schema_version: 1,
-                        kind: if graph_for_run.is_some() {
+                        kind: if graph_for_run.is_some() && (checkpoint_has_host_resources || a2a_delegation.is_some()
+                            || self.primary_driver.is_some()) {
+                            crate::uar::persistence::checkpoint_resume::CheckpointExecutionKind::HostResources
+                        } else if graph_for_run.is_some() {
                             crate::uar::persistence::checkpoint_resume::CheckpointExecutionKind::HostGraph
                         } else if self.primary_driver.is_some() {
                             crate::uar::persistence::checkpoint_resume::CheckpointExecutionKind::HostDriver
@@ -9241,7 +11483,14 @@ impl RunManager {
                 if let Some(contract) = &a2a_delegation {
                     state.run.context["a2a_delegation"] = serde_json::json!(contract);
                 }
-                state.run.clone()
+                let mut source = state.run.clone();
+                if let Some(provenance) = retained_session.protected_history_provenance()
+                    && let Err(error) = provenance.write_checkpoint_context(&mut source.context)
+                {
+                    tracing::error!(%run_id, %error, "Protected checkpoint source could not be bound");
+                    return None;
+                }
+                Some(source)
             })
         };
         let checkpoint_host = checkpoint_source.map(|source| {
@@ -9256,7 +11505,7 @@ impl RunManager {
                 run_cancellation.clone(),
                 emitter.secret_scrubber.clone(),
                 collaboration_binding.clone(),
-            ))
+            ).with_graph_dialogue(graph_dialogue).with_skill_activations(Arc::clone(&activation_context)))
         });
         if let Some(host) = &checkpoint_host {
             approval_channel.install_recovery_host(
@@ -9353,15 +11602,6 @@ impl RunManager {
             // Graph execution branch — runs instead of the simple tool loop when a
             // graph is attached. On completion we emit RunEnd and return early.
             if let Some(graph) = graph_for_run {
-                let graph_driver =
-                    Arc::new(crate::uar::runtime::skills::usage::SkillRequestDriver {
-                        inner: primary_driver_for_graph,
-                        context: Arc::clone(&activation_context),
-                        model: context_model.clone(),
-                        context_limit: request_context_limit,
-                        budget: skill_reattachment_budget,
-                        cost_tracking: cost_tracking_enabled,
-                    });
                 let checkpoint_authorization_digest =
                     crate::uar::runtime::checkpoint::authorization_digest(
                         &effective_policy.authorization_view(),
@@ -9371,7 +11611,7 @@ impl RunManager {
                     checkpoint_authorization_digest: checkpoint_authorization_digest.clone(),
                     session_id: Some(execution_session.id().to_string()),
                     llm_config: llm_config_for_graph,
-                    driver: graph_driver,
+                    driver: primary_driver_for_graph,
                     cache_strategy: cache_strategy_for_graph,
                     thread_delegate: graph_thread_delegate,
                     tool_host: graph_tool_host.clone(),
@@ -9387,86 +11627,89 @@ impl RunManager {
                     crate::uar::runtime::checkpoint::CHECKPOINT_AUTHORIZATION_DIGEST_KEY,
                     checkpoint_authorization_digest,
                 );
-                // Preserve the checkpoint's data bag and iteration while using
-                // the fully assembled, normalized history for the resumed call.
-                initial_state.messages = canonical_graph_history
+                // The admitted delivery cut keeps its original canonical dialogue.
+                if graph_resume_cut.is_none() {
+                    initial_state.messages = canonical_graph_history
                     .as_ref()
                     .unwrap_or(&messages)
                     .iter()
                     .map(|msg| serde_json::to_value(msg).unwrap_or_default())
                     .collect();
+                }
 
-                let final_state = tokio::select! {
+                let state = tokio::select! {
                     biased;
-                    () = run_cancellation.cancelled() => {
-                        tracing::info!(run_id = %execute_run_id, "Run cancelled during graph execution");
-                        let mut cleanup_failed = false;
-                        if let Some(host) = &graph_tool_host && let Err(error) = host.shutdown().await {
-                            cleanup_failed = true;
-                            emitter.emit(NormalizedEvent::Error {
-                                run_id: execute_run_id.clone(), code: "thread_cleanup_unconfirmed".into(), message: error.to_string(),
-                            }).await;
-                        }
-                        // Activation may hold this lock inside retained model
-                        // work. Drain that work before acquiring the lock.
-                        activation_context.lock().await.record_outcomes(false);
-                        if let Err(error) = terminal_operations.finish_run(&terminal_scope).await {
-                            cleanup_failed = true;
-                            emitter.emit(NormalizedEvent::Error {
-                                run_id: execute_run_id.clone(), code: "terminal_cleanup_unconfirmed".into(), message: error.to_string(),
-                            }).await;
-                        }
-                        if let Some(root) = &actor_root && let Err(error) = root.shutdown().await {
-                            cleanup_failed = true;
-                            emitter.emit(NormalizedEvent::Error {
-                                run_id: execute_run_id.clone(), code: "thread_cleanup_unconfirmed".into(), message: error.to_string(),
-                            }).await;
-                        }
-                        if let Err(error) = sandbox_operations.finish_run(&sandbox_scope).await {
-                            cleanup_failed = true;
-                            emitter.emit(NormalizedEvent::Error {
-                                run_id: execute_run_id.clone(), code: "sandbox_cleanup_unconfirmed".into(), message: error.to_string(),
-                            }).await;
-                        }
-                        if approval_channel.finish_cancelled_root(&execute_run_id).await.is_err() {
-                            cleanup_failed = true;
-                            emitter.emit(NormalizedEvent::Error {
-                                run_id: execute_run_id.clone(), code: "approval_cleanup_unconfirmed".into(),
-                                message: "Cancelled approval state could not be persisted".into(),
-                            }).await;
-                        }
-                        let status = if cleanup_failed { crate::session::SessionMessageStatus::Error } else { crate::session::SessionMessageStatus::Cancelled };
-                        execution_session.set_run_history_status(&execute_run_id, status);
-                        dialogue.0.set_run_history_status(&execute_run_id, status);
-                        if let Some(db) = &persistence_for_run && db.save_session(&execution_session).await.is_err() {
-                            // Conversation persistence does not undo confirmed host cleanup.
-                            // A real cleanup failure above remains authoritative Error.
-                            emitter.emit(NormalizedEvent::PresentationDiagnostic { run_id: execute_run_id.clone(), code: "session_persist_failed".into(), message: "Cancelled conversation could not be saved".into() }).await;
-                        }
-                        if let Some(state) = runs_for_completion.write().await.get_mut(&execute_run_id) {
-                            state.run.status = if cleanup_failed { RunStatus::Error } else { RunStatus::Cancelled };
-                        }
-                        if cleanup_failed {
-                            emitter.emit(NormalizedEvent::RunDone { run_id: execute_run_id.clone() }).await;
-                        } else {
-                            emitter.emit(NormalizedEvent::Cancelled { run_id: execute_run_id.clone(), usage: None }).await;
-                        }
-                        cancellations_for_cleanup.write().await.remove(&cleanup_run_id);
-                        return;
-                    }
+                    () = run_cancellation.cancelled() => None,
                     state = async {
                         match &checkpoint_host {
-                            Some(host) => graph.execute_with_checkpoint_host(initial_state, &graph_ctx, &emitter, host).await,
+                            Some(host) => graph.execute_with_checkpoint_host(
+                                initial_state, &graph_ctx, &emitter, host, graph_resume_cut.as_ref(), &graph_budget,
+                            ).await,
                             None => {
                                 let mut state = initial_state;
                                 state.set("_error", "checkpoint_source_unavailable");
                                 state
                             }
                         }
-                    } => state,
+                    } => Some(state),
+                };
+                let Some(final_state) = state.filter(|_| !run_cancellation.is_cancelled()) else {
+                    emitter.attempts.mark_cancelled();
+                    tracing::info!(run_id = %execute_run_id, "Run cancelled during graph execution");
+                    let mut cleanup_failed = false;
+                    if let Some(host) = &graph_tool_host && let Err(error) = host.shutdown().await {
+                        cleanup_failed = true;
+                        emitter.emit(NormalizedEvent::Error {
+                            run_id: execute_run_id.clone(), code: "thread_cleanup_unconfirmed".into(), message: error.to_string(),
+                        }).await;
+                    }
+                    // Activation may hold this lock inside retained model
+                    // work. Drain that work before acquiring the lock.
+                    activation_context.lock().await.record_outcomes(false);
+                    if let Err(error) = terminal_operations.finish_run(&terminal_scope).await {
+                        cleanup_failed = true;
+                        emitter.emit(NormalizedEvent::Error {
+                            run_id: execute_run_id.clone(), code: "terminal_cleanup_unconfirmed".into(), message: error.to_string(),
+                        }).await;
+                    }
+                    if let Some(root) = &actor_root && let Err(error) = root.shutdown().await {
+                        cleanup_failed = true;
+                        emitter.emit(NormalizedEvent::Error {
+                            run_id: execute_run_id.clone(), code: "thread_cleanup_unconfirmed".into(), message: error.to_string(),
+                        }).await;
+                    }
+                    if let Err(error) = sandbox_operations.finish_run(&sandbox_scope).await {
+                        cleanup_failed = true;
+                        emitter.emit(NormalizedEvent::Error {
+                            run_id: execute_run_id.clone(), code: "sandbox_cleanup_unconfirmed".into(), message: error.to_string(),
+                        }).await;
+                    }
+                    if approval_channel.finish_cancelled_root(&execute_run_id).await.is_err() {
+                        cleanup_failed = true;
+                        emitter.emit(NormalizedEvent::Error {
+                            run_id: execute_run_id.clone(), code: "approval_cleanup_unconfirmed".into(),
+                            message: "Cancelled approval state could not be persisted".into(),
+                        }).await;
+                    }
+                    let status = if cleanup_failed { crate::session::SessionMessageStatus::Error } else { crate::session::SessionMessageStatus::Cancelled };
+                    execution_session.set_run_history_status(&execute_run_id, status);
+                    dialogue.0.set_run_history_status(&execute_run_id, status);
+                    if let Some(db) = &persistence_for_run && db.save_session(&execution_session).await.is_err() {
+                        // Conversation persistence does not undo confirmed host cleanup.
+                        // A real cleanup failure above remains authoritative Error.
+                        emitter.emit(NormalizedEvent::PresentationDiagnostic { run_id: execute_run_id.clone(), code: "session_persist_failed".into(), message: "Cancelled conversation could not be saved".into() }).await;
+                    }
+                    if cleanup_failed {
+                        emitter.emit(NormalizedEvent::RunDone { run_id: execute_run_id.clone() }).await;
+                    } else {
+                        emitter.emit(NormalizedEvent::Cancelled { run_id: execute_run_id.clone(), usage: None }).await;
+                    }
+                    cancellations_for_cleanup.write().await.remove(&cleanup_run_id);
+                    return;
                 };
 
                 let mut graph_succeeded = final_state.get::<String>("_error").is_none();
+                let mut claim_cancelled = false;
                 if let Some(host) = &graph_tool_host
                     && let Err(error) = host.shutdown().await
                 {
@@ -9480,11 +11723,27 @@ impl RunManager {
                         .await;
                 }
                 if let Some(err) = final_state.get::<String>("_error") {
+                    tracing::debug!(run_id = %execute_run_id, error = %err, "Graph node failed");
+                    let code = match err.as_str() {
+                        "Max graph iterations exceeded" => "graph_iteration_limit_exceeded",
+                        "budget_admission_failed" => "budget_admission_failed",
+                        "budget_root_deadline_exceeded" => "budget_root_deadline_exceeded",
+                        _ => graph_driver_failure.get().map_or("graph_node_failed", |(code, _)| *code),
+                    };
+                    // The host's typed count refusal and existing reasoning-only
+                    // diagnostic are content-free. Other node errors may contain output.
+                    let message = match graph_driver_failure.get() {
+                        Some((typed_code, message))
+                            if *typed_code == crate::llm::router::DestinationAdmissionError::UNSUPPORTED_COUNT
+                                && code == *typed_code => message.clone(),
+                        _ if err == super::graph::nodes::agent_node::DELEGATED_ANSWER_REASONING_ONLY => err,
+                        _ => "Graph execution stopped at a failed node".to_owned(),
+                    };
                     emitter
                         .emit(NormalizedEvent::Error {
                             run_id: execute_run_id.clone(),
-                            message: err,
-                            code: String::new(),
+                            message,
+                            code: code.to_owned(),
                         })
                         .await;
                 } else if final_state.get::<bool>("_client_tool_handoff") != Some(true)
@@ -9498,11 +11757,35 @@ impl RunManager {
                     } else {
                         format!("_agent_output_{route}")
                     };
-                    match final_state.get::<String>(&output_key) {
-                        Some(output) => {
-                            let attributed_output = emitter
-                                .secret_scrubber
-                                .scrub(&format!("[{route}]\n\n{output}"));
+                    let answer = if graph.delivery_graph() {
+                        final_state.get::<String>("_delivered_answer")
+                    } else {
+                        final_state.get::<String>(&output_key).map(|output| format!("[{route}]\n\n{output}"))
+                    };
+                    let already_published = answer.as_ref().zip(claim_review.as_ref()).is_some_and(|(text, review)|
+                        review.graph_answer_published(text) || text.strip_prefix(&format!("[{route}]\n\n"))
+                            .is_some_and(|body| review.graph_answer_published(body)));
+                    let answer = match (answer, &claim_review) {
+                        (output, _) if already_published => Ok(output),
+                        (Some(output), Some(review)) => {
+                            let node = if final_state.get::<String>("_agent_roster_revision").is_some() { "selected-agent" } else { &route };
+                            let outcome = final_state.data.get(&format!("_agent_result_{node}"));
+                            review.delegated(&graph_claim_manager, graph_claim_owner.as_ref(), &graph_claim_partition,
+                                graph_claim_predecessor.as_deref(), outcome, &output, &route, &run_cancellation).await.map(Some)
+                        }
+                        (output, _) => Ok(output),
+                    };
+                    match answer {
+                        Err(NormalizedEvent::Cancelled { .. }) => { graph_succeeded = false; claim_cancelled = true; }
+                        Err(event) => { graph_succeeded = false; emitter.emit(event).await; }
+                        Ok(Some(_)) if knowledge_authority.check(&knowledge_lineage).await.is_err() => {
+                            graph_succeeded = false;
+                            emitter.emit(NormalizedEvent::Error { run_id: execute_run_id.clone(),
+                                code: KnowledgeBlocked::CODE.into(), message: KnowledgeBlocked.to_string() }).await;
+                        }
+                        Ok(Some(_)) if already_published => {}
+                        Ok(Some(output)) => {
+                            let attributed_output = emitter.secret_scrubber.scrub(&output);
                             dialogue.record(&execution_session, |history| {
                                 history.add_assistant_message(attributed_output.clone());
                             });
@@ -9513,7 +11796,7 @@ impl RunManager {
                                 })
                                 .await;
                         }
-                        None => {
+                        Ok(None) => {
                             graph_succeeded = false;
                             emitter
                                 .emit(NormalizedEvent::Error {
@@ -9533,6 +11816,7 @@ impl RunManager {
                     .record_outcomes(graph_succeeded);
                 if let Err(error) = terminal_operations.finish_run(&terminal_scope).await {
                     graph_succeeded = false;
+                    claim_cancelled = false;
                     emitter
                         .emit(NormalizedEvent::Error {
                             run_id: execute_run_id.clone(),
@@ -9545,6 +11829,7 @@ impl RunManager {
                     && let Err(error) = root.shutdown().await
                 {
                     graph_succeeded = false;
+                    claim_cancelled = false;
                     emitter
                         .emit(NormalizedEvent::Error {
                             run_id: execute_run_id.clone(),
@@ -9555,6 +11840,7 @@ impl RunManager {
                 }
                 if let Err(error) = sandbox_operations.finish_run(&sandbox_scope).await {
                     graph_succeeded = false;
+                    claim_cancelled = false;
                     emitter
                         .emit(NormalizedEvent::Error {
                             run_id: execute_run_id.clone(),
@@ -9563,7 +11849,9 @@ impl RunManager {
                         })
                         .await;
                 }
-                let history_status = if graph_succeeded {
+                let history_status = if claim_cancelled {
+                    crate::session::SessionMessageStatus::Cancelled
+                } else if graph_succeeded {
                     crate::session::SessionMessageStatus::Complete
                 } else {
                     crate::session::SessionMessageStatus::Error
@@ -9575,7 +11863,7 @@ impl RunManager {
                 if let Some(db) = &persistence_for_run
                     && db.save_session(&execution_session).await.is_err()
                 {
-                    graph_succeeded = false;
+                    claim_cancelled = false;
                     execution_session.set_run_history_status(
                         &execute_run_id,
                         crate::session::SessionMessageStatus::Error,
@@ -9592,18 +11880,11 @@ impl RunManager {
                         })
                         .await;
                 }
-                if let Some(state) = runs_for_completion.write().await.get_mut(&execute_run_id) {
-                    state.run.status = if graph_succeeded {
-                        RunStatus::Done
-                    } else {
-                        RunStatus::Error
-                    };
+                if claim_cancelled {
+                    emitter.emit(NormalizedEvent::Cancelled { run_id: execute_run_id.clone(), usage: None }).await;
+                } else {
+                    emitter.emit(NormalizedEvent::RunDone { run_id: execute_run_id.clone() }).await;
                 }
-                emitter
-                    .emit(NormalizedEvent::RunDone {
-                        run_id: execute_run_id.clone(),
-                    })
-                    .await;
                 cancellations_for_cleanup
                     .write()
                     .await
@@ -9612,11 +11893,9 @@ impl RunManager {
             }
 
             let mut accumulated_content = String::new();
+            let mut caller_tool_handoff = false;
             let mut run_cancelled = false;
             let mut run_failed = false;
-            // `(serving provider id, model id the provider reported)` of the last
-            // completed model call; absent until a provider reports one.
-            let mut served_model_report: Option<(Option<String>, String)> = None;
             let mut orchestrator_completed = false;
             let mut accumulated_tool_calls: Vec<crate::llm::ToolCall> = Vec::new();
             let mut tool_call_indices: HashMap<String, usize> = HashMap::new();
@@ -9628,7 +11907,7 @@ impl RunManager {
 
             // Observe submitted attempts independently from Usage presence, including
             // retries and openings cancelled before their metadata reaches this loop.
-            let model_usage = crate::llm::orchestrator::ModelUsageObservation::default();
+            let model_usage = emitter.attempts.clone();
             let tool_identity_rejected = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let orchestrator = Arc::new(
                 (*orchestrator)
@@ -9641,6 +11920,7 @@ impl RunManager {
             #[cfg(feature = "bauar-native-admission-gate")]
             let native_admission_gate = orchestrator.native_admission_gate();
             let orchestrator = if recovered_approval.is_some() {
+                let mut recovered_appends = pending_history.clone();
                 let completed = pending_history
                     .iter()
                     .filter_map(|message| message.tool_call_id.clone())
@@ -9653,9 +11933,7 @@ impl RunManager {
                     .filter(|(_, call)| !completed.contains(&call.id))
                     .collect::<Vec<_>>();
                 for message in &pending_history {
-                    dialogue.record(&execution_session, |history| {
-                        history.add_message(message.clone())
-                    });
+                    dialogue.record_provider_message(&execution_session, message.clone(), claim_review.is_some());
                 }
                 messages.extend(pending_history);
                 for (index, call) in pending_calls {
@@ -9683,6 +11961,7 @@ impl RunManager {
                             dialogue.record(&execution_session, |history| {
                                 history.add_message(message.clone())
                             });
+                            recovered_appends.push(message.clone());
                             messages.push(message);
                             tool_call_count += 1;
                             emitter
@@ -9698,10 +11977,35 @@ impl RunManager {
                                 .await;
                             if outcome == crate::mcp::outcome::ToolOutcome::OutcomeUnknown {
                                 run_failed = true;
-                                emitter.emit(NormalizedEvent::Error { run_id: execute_run_id.clone(),
-                                    code: "TOOL_OUTCOME_UNKNOWN".into(), message: "Recovered tool outcome is unknown; reconciliation required".into() }).await;
+                                emitter.knowledge_dispatch.mark_unknown_outcome();
+                                emitter.emit(emitter.knowledge_refusal()).await;
                                 break;
                             }
+                        }
+                        Err(error) if error.is::<super::tool_admission::DispatchOutcomeUnknown>()
+                            || emitter.knowledge_dispatch.unknown_outcome() => {
+                            run_failed = true;
+                            emitter.knowledge_dispatch.mark_unknown_outcome();
+                            emitter.emit(emitter.knowledge_refusal()).await;
+                            break;
+                        }
+                        Err(error) if error.is::<KnowledgeBlocked>() => {
+                            run_failed = true;
+                            let retired = match (&recovered_approval, &persistence_for_run) {
+                                (Some(record), Some(db)) => {
+                                    let _ = approval_channel.invalidate_recovered(record).await;
+                                    db.list_approval_records(&record.owner_key, &record.root_run_id).await
+                                        .is_ok_and(|rows| rows.into_iter().any(|row| {
+                                            let mut expected = record.finish(row.state.clone(), row.decision.clone());
+                                            expected.updated_at = row.updated_at;
+                                            row == expected && row.state != crate::uar::persistence::approval_decisions::ApprovalState::Pending
+                                        }))
+                                }
+                                _ => false,
+                            };
+                            if !retired { emitter.knowledge_dispatch.mark_unknown_outcome(); }
+                            emitter.emit(emitter.knowledge_refusal()).await;
+                            break;
                         }
                         Err(_) => {
                             run_failed = true;
@@ -9730,7 +12034,7 @@ impl RunManager {
                     if host.has_resume_authority() {
                         let state = crate::uar::runtime::graph::GraphState {
                             data: HashMap::new(),
-                            messages: execution_session
+                            messages: (if claim_review.is_some() { &dialogue.0 } else { &execution_session })
                                 .messages()
                                 .iter()
                                 .map(|message| serde_json::json!(message))
@@ -9757,7 +12061,7 @@ impl RunManager {
                 Arc::new(
                     (*orchestrator)
                         .clone()
-                        .with_recovered_history(messages.clone()),
+                        .with_recovered_history_and_appends(messages.clone(), recovered_appends),
                 )
             } else {
                 orchestrator
@@ -9782,6 +12086,7 @@ impl RunManager {
                         let base_event = tokio::select! {
                             biased;
                             () = run_cancellation.cancelled() => {
+                                emitter.attempts.mark_cancelled();
                                 run_cancelled = true;
                                 break;
                             }
@@ -9790,6 +12095,11 @@ impl RunManager {
                                 None => break,
                             },
                         };
+                        if knowledge_authority.check(&knowledge_lineage).await.is_err() {
+                            run_failed = true;
+                            emitter.emit(emitter.knowledge_refusal()).await;
+                            break;
+                        }
                         if let crate::normalized::NormalizedEvent::Custom {
                             source,
                             event_name,
@@ -9838,54 +12148,20 @@ impl RunManager {
                                 context.insert("request_budget".into(), receipt);
                             }
                         }
-                        if let crate::normalized::NormalizedEvent::Custom {
-                            source,
-                            event_name,
-                            payload,
-                        } = &base_event
-                            && source == "uar.request"
-                            && event_name == "attempt_manifest"
-                        {
-                            if let Some(state) =
-                                runs_for_completion.write().await.get_mut(&execute_run_id)
-                                && let Some(context) = state.run.context.as_object_mut()
-                            {
-                                let manifests = context
-                                    .entry("attempt_manifests".to_string())
-                                    .or_insert_with(|| serde_json::json!([]));
-                                if let Some(manifests) = manifests.as_array_mut() {
-                                    manifests.push(payload.clone());
-                                }
-                            }
-                        }
-                        if let crate::normalized::NormalizedEvent::Custom {
-                            source,
-                            event_name,
-                            payload,
-                        } = &base_event
-                            && crate::llm::liter_driver::is_served_model_event(source, event_name)
-                        {
-                            // The provider's own report of the model that answered. The
-                            // last completed call produced the final answer. It is held
-                            // for the one receipt emitted at completion and is not
-                            // forwarded as a generic provider event.
-                            if let Some(model) = payload
-                                .get("model")
-                                .and_then(serde_json::Value::as_str)
-                                .filter(|model| !model.trim().is_empty())
-                            {
-                                served_model_report = Some((
-                                    payload
-                                        .get("provider")
-                                        .and_then(serde_json::Value::as_str)
-                                        .map(str::to_owned),
-                                    model.to_owned(),
-                                ));
-                            }
-                            continue;
-                        }
+                        if matches!(&base_event, crate::normalized::NormalizedEvent::Custom { source, event_name, .. }
+                            if source == "uar.request" && event_name == "attempt_manifest") { continue; }
+                        // The trusted adapter binds its report to its own attempt. Do not
+                        // project an earlier tool round's label onto the final answer.
+                        if matches!(&base_event, crate::normalized::NormalizedEvent::Custom { source, event_name, .. }
+                            if crate::llm::liter_driver::is_served_model_event(source, event_name)) { continue; }
                         // Map base NormalizedEvent to domain NormalizedEvent with run_id
                         let uar_event = match base_event {
+                            crate::normalized::NormalizedEvent::MessageDelta { text } if claim_review.is_some() => {
+                                accumulated_content.push_str(&text);
+                                None
+                            }
+                            crate::normalized::NormalizedEvent::ThinkingDelta { .. } | crate::normalized::NormalizedEvent::ReasoningDelta { .. }
+                            | crate::normalized::NormalizedEvent::CitationAdded(_) if claim_review.is_some() => None,
                             crate::normalized::NormalizedEvent::MessageDelta { text } => {
                                 accumulated_content.push_str(&text);
                                 Some(NormalizedEvent::ChatDelta {
@@ -9906,14 +12182,13 @@ impl RunManager {
                                 })
                             }
                             crate::normalized::NormalizedEvent::RuntimeStep { step, kind } => {
-                                let kind = match kind {
-                                    crate::normalized::RuntimeStepKind::Started => "started",
-                                    crate::normalized::RuntimeStepKind::Finished => "finished",
-                                };
                                 Some(NormalizedEvent::RuntimeStep {
                                     run_id: execute_run_id.clone(),
                                     step,
-                                    kind: kind.to_string(),
+                                    kind: kind.as_str().to_string(),
+                                    graph: None,
+                                    tool: None,
+                                    observed_at: Some(chrono::Utc::now()),
                                 })
                             }
                             crate::normalized::NormalizedEvent::CitationAdded(citation) => {
@@ -9952,35 +12227,6 @@ impl RunManager {
                                 title: name,
                                 selection_method: status,
                             }),
-                            crate::normalized::NormalizedEvent::Custom {
-                                source,
-                                event_name,
-                                payload,
-                            } if source == "uar.request" && event_name == "attempt_manifest" => {
-                                Some(NormalizedEvent::Artifact {
-                                    run_id: execute_run_id.clone(),
-                                    artifact: ArtifactPayload {
-                                        artifact_id: format!(
-                                            "attempt-manifest-{}-{}",
-                                            execute_run_id,
-                                            payload
-                                                .get("destination_model")
-                                                .and_then(serde_json::Value::as_str)
-                                                .unwrap_or("unknown")
-                                        ),
-                                        artifact_type: "attempt_manifest".to_string(),
-                                        title: "Provider attempt manifest".to_string(),
-                                        content: payload.to_string(),
-                                        language: Some("json".to_string()),
-                                        metadata: serde_json::json!({
-                                            "source": source,
-                                            "budgeting_label": payload
-                                                .pointer("/budgeting/label")
-                                                .and_then(serde_json::Value::as_str),
-                                        }),
-                                    },
-                                })
-                            }
                             crate::normalized::NormalizedEvent::Custom {
                                 source,
                                 event_name,
@@ -10069,18 +12315,11 @@ impl RunManager {
                                 if !accumulated_content.is_empty()
                                     || !accumulated_tool_calls.is_empty()
                                 {
-                                    dialogue.record(&execution_session, |history| {
-                                        history.add_assistant_with_tool_calls(
-                                            if accumulated_content.is_empty() {
-                                                None
-                                            } else {
-                                                Some(accumulated_content.clone())
-                                            },
-                                            accumulated_tool_calls.clone(),
-                                        )
-                                    });
-                                    accumulated_content.clear();
-                                    accumulated_tool_calls.clear();
+                                    dialogue.record_provider_message(&execution_session, Message {
+                                        role: MessageRole::Assistant,
+                                        content: crate::llm::MessageContent::text(std::mem::take(&mut accumulated_content)),
+                                        tool_call_id: None, tool_calls: Some(std::mem::take(&mut accumulated_tool_calls)),
+                                    }, claim_review.is_some());
                                 }
 
                                 dialogue.record(&execution_session, |history| {
@@ -10127,6 +12366,7 @@ impl RunManager {
                                 batch_id,
                                 calls,
                             } => {
+                                caller_tool_handoff = true;
                                 if let Some(state) =
                                     runs_for_completion.write().await.get_mut(&execute_run_id)
                                 {
@@ -10185,7 +12425,7 @@ impl RunManager {
                                 if checkpoint_writable {
                                     let checkpoint_state = crate::uar::runtime::graph::GraphState {
                                         data: std::collections::HashMap::new(),
-                                        messages: execution_session
+                                        messages: (if claim_review.is_some() { &dialogue.0 } else { &execution_session })
                                             .messages()
                                             .iter()
                                             .map(|message| {
@@ -10241,7 +12481,7 @@ impl RunManager {
                         .emit(NormalizedEvent::Error {
                             run_id: execute_run_id.clone(),
                             message: e.to_string(),
-                            code: String::new(),
+                            code: if e.is::<KnowledgeBlocked>() { KnowledgeBlocked::CODE.to_owned() } else { String::new() },
                         })
                         .await;
                 }
@@ -10256,6 +12496,24 @@ impl RunManager {
                         message: "Orchestrator stream ended before completion".into(),
                     })
                     .await;
+            }
+
+            let mut private_tool_draft = None;
+            if let Some(review) = &claim_review {
+                let draft = std::mem::take(&mut accumulated_content);
+                if !accumulated_tool_calls.is_empty() || !partial_tool_calls.is_empty() {
+                    private_tool_draft = Some(draft);
+                } else if !run_cancelled && !run_failed && !caller_tool_handoff && (tool_call_count == 0 || !draft.is_empty())
+                {
+                    match review.project(&draft, &run_cancellation).await {
+                        Ok(text) => {
+                            emitter.emit(NormalizedEvent::ChatDelta { run_id: execute_run_id.clone(), text_delta: text.clone() }).await;
+                            accumulated_content = text;
+                        }
+                        Err(NormalizedEvent::Cancelled { .. }) => { run_cancelled = true; emitter.attempts.mark_cancelled(); }
+                        Err(event) => { run_failed = true; emitter.emit(event).await; }
+                    }
+                }
             }
 
             if let Err(error) = terminal_operations.finish_run(&terminal_scope).await {
@@ -10360,16 +12618,10 @@ impl RunManager {
                         .into_fragment(),
                     );
                 }
-                dialogue.record(&execution_session, |history| {
-                    history.add_assistant_with_tool_calls(
-                        if accumulated_content.is_empty() {
-                            None
-                        } else {
-                            Some(accumulated_content.clone())
-                        },
-                        accumulated_tool_calls.clone(),
-                    )
-                });
+                dialogue.record_provider_message(&execution_session, Message {
+                    role: MessageRole::Assistant, tool_call_id: None, tool_calls: Some(accumulated_tool_calls.clone()),
+                    content: crate::llm::MessageContent::text(private_tool_draft.unwrap_or_else(|| accumulated_content.clone())),
+                }, claim_review.is_some());
             } else if !accumulated_content.is_empty() {
                 if run_cancelled || run_failed {
                     let fragment = TurnInterrupted {
@@ -10445,11 +12697,31 @@ impl RunManager {
                 emitter.emit(diagnostic).await;
             }
 
+            let selected_root = selected_root_model.as_ref().and_then(|selection| selection.get());
+            let (completed_destination, submitted_destinations, unknown_submission) = model_usage.serving_destinations();
+            let served_root = completed_destination.as_ref().or(selected_root).unwrap_or(&assembly_route);
+            let model_origin_receipt = if policy_route.as_ref() == Some(served_root) { policy_origin } else { (None, None) };
+            if (submitted_destinations.len() > 1 || unknown_submission) && cost_metric_model.is_some()
+                && let (Some(db), Some(owner)) = (&persistence_for_run, cost_budget_for_run.accounting_owner(&execute_run_id))
+                && let Ok(calls) = db.list_accounting_calls(&owner, &execute_run_id).await {
+                // These are observations of already-settled calls. The driver
+                // remains the only writer of their monetary charges.
+                for call in calls {
+                    if call.state == crate::uar::persistence::accounting::AccountingState::Settled
+                        && let Some(cost) = call.observed_cost_usd
+                        && let Some((provider, model)) = call.admission.model.split_once('/') {
+                        crate::uar::telemetry::metrics::record_llm_cost(provider, model, cost);
+                    }
+                }
+            }
+            let cost_metric_model = cost_metric_model.filter(|_| submitted_destinations.len() <= 1 && !unknown_submission)
+                .map(|_| submitted_destinations.first().unwrap_or(served_root).clone());
+            let run_model = completed_destination.or_else(|| selected_root.cloned()).unwrap_or(run_model);
             // One receipt per completed turn, built only from what the provider
             // reported. A refused, failed or cancelled turn never claims a model.
             if !run_failed
                 && !run_cancelled
-                && let Some((served_provider, served_model)) = served_model_report.take()
+                && let Some((served_provider, served_model)) = model_usage.final_served_report()
             {
                 let receipt = model_receipt_value(
                     served_provider.as_deref(),
@@ -10480,24 +12752,29 @@ impl RunManager {
             let completed_active_skills = activation_context
                 .lock()
                 .await
-                .active()
-                .into_iter()
-                .map(|entry| entry.skill.skill_id)
-                .collect::<Vec<_>>();
+                .active();
             if let Some(state) = runs_for_completion.write().await.get_mut(&execute_run_id) {
                 if let Some(context) = state.run.context.as_object_mut() {
                     context.insert(
                         "activated_skills".into(),
-                        serde_json::json!(completed_active_skills),
+                        serde_json::json!(completed_active_skills.iter().map(|entry| &entry.skill.skill_id).collect::<Vec<_>>()),
+                    );
+                    context.insert(
+                        "skill_activation_receipts".into(),
+                        emitter.secret_scrubber.project_value(serde_json::json!(
+                            completed_active_skills.iter().map(|entry| entry.receipt()).collect::<Vec<_>>()
+                        )),
                     );
                 }
-                state.run.status = if run_cancelled {
-                    RunStatus::Cancelled
-                } else if run_failed {
-                    RunStatus::Error
-                } else {
-                    RunStatus::Done
-                };
+                if emitter.graph_terminal.is_none() {
+                    state.run.status = if run_cancelled {
+                        RunStatus::Cancelled
+                    } else if run_failed {
+                        RunStatus::Error
+                    } else {
+                        RunStatus::Done
+                    };
+                }
                 if let Some(fragment) = interrupted_fragment
                     && let Some(context) = state.run.context.as_object_mut()
                 {
@@ -10527,49 +12804,9 @@ impl RunManager {
             // Preserve run_id before it is moved into the RunDone event below.
             let evolution_run_id = execute_run_id.clone();
 
-            // Snapshot at completion includes skills activated by model calls,
-            // not just those active before the first request.
-            let (final_activations, mcp_tools_for_outcome) = {
-                let context = activation_context.lock().await;
-                let tools = context
-                    .mcp_descriptors()
-                    .into_iter()
-                    .filter(|descriptor| {
-                        descriptor.source == crate::uar::tools::descriptor::ToolSource::Mcp
-                    })
-                    .filter_map(|descriptor| {
-                        descriptor
-                            .server
-                            .as_ref()
-                            .map(|server| (descriptor.provider_name.clone(), server.clone()))
-                    })
-                    .collect::<HashMap<_, _>>();
-                (context.active(), tools)
-            };
-            let skill_servers = final_activations
-                .iter()
-                .map(|activation| {
-                    let servers = activation
-                        .skill
-                        .mcp_config
-                        .as_ref()
-                        .map(|config| config.mcp_servers.keys().cloned().collect())
-                        .unwrap_or_default();
-                    (activation.skill.skill_id.clone(), servers)
-                })
-                .collect::<HashMap<_, Vec<String>>>();
-            let invoked_tool_servers: HashSet<String> = tool_call_names
-                .values()
-                .filter_map(|tool_name| mcp_tools_for_outcome.get(tool_name).cloned())
-                .collect();
-            for (skill_id, used) in
-                correlate_skill_activation_outcomes(&skill_servers, &invoked_tool_servers)
-            {
-                crate::uar::telemetry::metrics::record_skill_activation_outcome(
-                    &skill_id,
-                    used && !run_failed && !run_cancelled,
-                );
-            }
+            // This existing metric observes runtime completion for each active
+            // skill. Exact prompt and executor evidence have separate receipts.
+            activation_context.lock().await.record_outcomes(!run_failed && !run_cancelled);
 
             // The dispatch future has been dropped and ordinary cleanup has completed.
             #[cfg(feature = "bauar-native-admission-gate")]
@@ -10689,6 +12926,9 @@ impl RunManager {
             None => None,
         };
         let mut checkpoint_producers = self.checkpoint_producers.lock().await;
+        if let Some(graph) = &graph_terminal {
+            graph.launched.store(true, std::sync::atomic::Ordering::Release);
+        }
         let producer_scope = self.lifecycle_scope.clone();
         let producer = tokio::spawn(async move {
             producer_scope.run_in_scope(Box::pin(async move {
@@ -10714,15 +12954,16 @@ impl RunManager {
                     None => Ok(()),
                 };
                 let cleanup = finalizer_sandboxes.finish_run(&finalizer_scope).await;
-                if result.is_err() || delegation_cleanup.is_err() || graph_cleanup.is_err()
+                let finalization_failed = result.is_err() || delegation_cleanup.is_err() || graph_cleanup.is_err()
                     || terminal_cleanup.is_err() || thread_cleanup.is_err() || mcp_cleanup.is_err()
-                    || cleanup.is_err() {
+                    || cleanup.is_err();
+                if finalization_failed {
                     finalizer_checkpoint_cleanup.store(true, std::sync::atomic::Ordering::Release);
                 }
                 if result.is_err() {
                     completion_guard.fail("kernel_panicked", "Run kernel failed while unwinding");
                     if let Some(state) = finalizer_runs.write().await.get_mut(&finalizer_run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     finalizer_emitter.emit(NormalizedEvent::Error {
                         run_id: finalizer_run_id.clone(), code: "kernel_panicked".into(),
@@ -10734,44 +12975,49 @@ impl RunManager {
                 if let Err(error) = cleanup {
                     completion_guard.fail("sandbox_cleanup_unconfirmed", "Sandbox cleanup remains unconfirmed");
                     if let Some(state) = finalizer_runs.write().await.get_mut(&finalizer_run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     tracing::error!(run_id = %finalizer_run_id, %error, "Run retains unconfirmed sandbox operations");
                 }
                 if let Err(error) = delegation_cleanup {
                     completion_guard.fail("run_scoped_mcp_cleanup_unconfirmed", "Run-scoped MCP cleanup remains unconfirmed");
                     if let Some(state) = finalizer_runs.write().await.get_mut(&finalizer_run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     tracing::error!(run_id = %finalizer_run_id, %error, "Run retains unconfirmed run-scoped MCP resources");
                 }
                 if let Err(error) = graph_cleanup {
                     completion_guard.fail("thread_cleanup_unconfirmed", "Graph history settlement remains unconfirmed");
                     if let Some(state) = finalizer_runs.write().await.get_mut(&finalizer_run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     tracing::error!(run_id = %finalizer_run_id, %error, "Run retains unconfirmed graph history");
                 }
                 if let Err(error) = thread_cleanup {
                     completion_guard.fail("thread_cleanup_unconfirmed", "Child thread cleanup remains unconfirmed");
                     if let Some(state) = finalizer_runs.write().await.get_mut(&finalizer_run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     tracing::error!(run_id = %finalizer_run_id, %error, "Run retains unconfirmed child threads");
                 }
                 if let Err(error) = mcp_cleanup {
                     completion_guard.fail("mcp_interaction_cleanup_unconfirmed", "MCP interaction cleanup remains unconfirmed");
                     if let Some(state) = finalizer_runs.write().await.get_mut(&finalizer_run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     tracing::error!(run_id = %finalizer_run_id, %error, "Run retains unconfirmed MCP interactions");
                 }
                 if let Err(error) = terminal_cleanup {
                     completion_guard.fail("terminal_cleanup_unconfirmed", "Terminal cleanup remains unconfirmed");
                     if let Some(state) = finalizer_runs.write().await.get_mut(&finalizer_run_id) {
-                        state.run.status = RunStatus::Error;
+                        state.set_kernel_status(RunStatus::Error);
                     }
                     tracing::error!(run_id = %finalizer_run_id, %error, "Run retains unconfirmed terminal processes");
+                }
+                if let Some((terminal, terminal_manager)) = kernel_graph_terminal {
+                    terminal_manager.release_graph_terminal(
+                        &finalizer_run_id, &terminal, None, finalization_failed,
+                    ).await;
                 }
             }.instrument(run_span))).await
         });
@@ -10809,14 +13055,23 @@ impl RunManager {
                         None
                     } else {
                         let receiver = state.sender.subscribe();
-                        Some((history.buffer.iter().cloned().collect(), receiver))
+                        Some((history.buffer.iter().cloned().collect(), receiver, state.run.clone(), state.verified_owner.clone(),
+                            state.knowledge_dispatch.clone()))
                     }
                 }
                 None => None,
             }
         };
         match snapshot {
-            Some((events, receiver)) => Ok((run_id, events, receiver)),
+            Some((events, receiver, run, owner, dispatch)) => {
+                let _lease = self.lease_resident_knowledge(owner.as_ref(), &run).await.map_err(|blocked| {
+                    if dispatch.as_deref().is_some_and(super::tool_admission::KnowledgeDispatchGuard::unknown_outcome)
+                        || run.context["knowledge_tool_outcome_unknown"] == true {
+                        anyhow::Error::from(super::tool_admission::DispatchOutcomeUnknown)
+                    } else { blocked.into() }
+                })?;
+                Ok((run_id, events, receiver))
+            }
             None => {
                 self.cancel_run(&run_id).await;
                 anyhow::bail!("run_startup_observation_lost")
@@ -10891,6 +13146,10 @@ impl RunManager {
                     | NormalizedEvent::Cancelled { .. }
                     | NormalizedEvent::Error { .. }
             );
+            // The host release is the sole publisher of a graph outcome.
+            if terminal && state.run.context.get(GRAPH_HISTORY_VERSION_KEY).is_some() {
+                return;
+            }
             let terminal_record =
                 terminal.then(|| (state.run.clone(), state.verified_owner.clone()));
             let event =
@@ -10920,6 +13179,51 @@ impl RunManager {
         run_id: &str,
         last_event_id: Option<u64>,
     ) -> Option<Vec<StreamEvent>> {
+        let (events, _, available) = self.retained_history(run_id, last_event_id).await?;
+        available.then_some(events)
+    }
+
+    pub(crate) async fn history_since_for_context(&self, user: &crate::uar::security::claims::UserContext,
+        run_id: &str, after: Option<u64>) -> Option<Vec<StreamEvent>> {
+        let (events, _, available) = self.retained_history_for_context(user, run_id, after).await?;
+        available.then_some(events)
+    }
+
+    pub(crate) async fn retained_history_for_context(&self, user: &crate::uar::security::claims::UserContext,
+        run_id: &str, after: Option<u64>) -> Option<(Vec<StreamEvent>, &'static str, bool)> {
+        self.get_run_for_context(user, run_id).await?;
+        let history = self.retained_history_under_lease(run_id, after).await?;
+        let source = self.get_run_for_context(user, run_id).await?;
+        let _lease = self.authorize_run_knowledge(user, &source).await.ok()?;
+        Some(history)
+    }
+
+    pub(crate) async fn retained_history(
+        &self,
+        run_id: &str,
+        last_event_id: Option<u64>,
+    ) -> Option<(Vec<StreamEvent>, &'static str, bool)> {
+        let snapshot = self.retained_history_under_lease(run_id, last_event_id).await?;
+        let resident = self.active_runs.read().await.get(run_id)
+            .map(|state| (state.run.clone(), state.verified_owner.clone()));
+        if let Some((run, owner)) = resident {
+            let _lease = self.lease_resident_knowledge(owner.as_ref(), &run).await.ok()?;
+            return Some(snapshot);
+        } else {
+            let db = self.persistence.as_ref()?;
+            let row = db.load_run_history_record(run_id).await.ok()??;
+            let run: Run = serde_json::from_value(row.run).ok()?;
+            // A cold archive has no verified principal to renew authority.
+            if run.run_id != run_id || Self::run_uses_knowledge(&run) { return None; }
+        }
+        Some(snapshot)
+    }
+
+    pub(crate) async fn retained_history_under_lease(
+        &self,
+        run_id: &str,
+        last_event_id: Option<u64>,
+    ) -> Option<(Vec<StreamEvent>, &'static str, bool)> {
         let runs = self.active_runs.read().await;
         if let Some(state) = runs.get(run_id) {
             let history = state.history.lock().await;
@@ -10938,7 +13242,15 @@ impl RunManager {
                 let index = events.partition_point(|event| event.id < projection.id);
                 events.insert(index, projection.clone());
             }
-            return Some(events);
+            let mut available = true;
+            if let Some(cursor) = state.run.context["graph_terminal_cursor"].as_u64() {
+                events.retain(|event| event.id <= cursor);
+                // Late external observations can displace the terminal from
+                // the ring. An empty suffix then cannot prove completion.
+                available = last_event_id.is_some_and(|id| id >= cursor)
+                    || events.last().is_some_and(|event| event.id == cursor);
+            }
+            return Some((events, "process-local-bounded", available));
         }
         drop(runs);
         // Restart-durable fallback: replay the published events exactly as they
@@ -10949,20 +13261,17 @@ impl RunManager {
             .as_ref()
             .filter(|layer| layer.supports_durable_run_history())?;
         let rows = persistence.load_run_history_events(run_id).await.ok()?;
-        let mut events: Vec<StreamEvent> = rows
-            .into_iter()
-            .filter_map(|row| {
-                serde_json::from_value::<NormalizedEvent>(row.event)
-                    .ok()
-                    .map(|event| StreamEvent {
-                        id: row.event_id,
-                        event,
-                    })
-            })
-            .collect();
+        let mut events = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.run_id != run_id || row.event_id == 0 {
+                return None;
+            }
+            let event = serde_json::from_value::<NormalizedEvent>(row.event).ok()?;
+            events.push(StreamEvent { id: row.event_id, event });
+        }
         events.sort_by_key(|event| event.id);
         events.retain(|event| last_event_id.is_none_or(|id| event.id > id));
-        Some(events)
+        Some((events, "durable-archive", true))
     }
 
     pub async fn get_run(&self, run_id: &str) -> Option<Run> {
@@ -11053,16 +13362,27 @@ impl RunManager {
                     .ok()?,
             )
         };
+        self.knowledge_owner_run(owner.as_ref(), &user.user_id, user.session_owner_key().ok().as_deref(), run_id).await
+    }
+
+    async fn knowledge_owner_run(&self, owner: Option<&super::actor::messages::ActorOwner>, subject: &str,
+        owner_partition: Option<&str>, run_id: &str) -> Option<Run> {
         let runs = self.active_runs.read().await;
         if let Some(state) = runs.get(run_id) {
-            return (state.verified_owner == owner
+            return (state.verified_owner.as_ref() == owner
                 && state
                     .run
                     .user_id
                     .as_deref()
                     .unwrap_or(crate::session::ANONYMOUS_SESSION_OWNER)
-                    == user.user_id)
-                .then(|| state.run.clone());
+                    == subject)
+                .then(|| {
+                    let mut run = state.run.clone();
+                    if state.knowledge_dispatch.as_deref().is_some_and(super::tool_admission::KnowledgeDispatchGuard::unknown_outcome) {
+                        run.context["knowledge_tool_outcome_unknown"] = serde_json::Value::Bool(true);
+                    }
+                    run
+                });
         }
         drop(runs);
         // Restart-durable fallback: the record persists only the ownership
@@ -11077,7 +13397,7 @@ impl RunManager {
         if record.run_id != run_id {
             return None;
         }
-        let namespace_matches = match (&owner, &record.owner_key) {
+        let namespace_matches = match (owner, &record.owner_key) {
             (None, None) => true,
             (Some(live), Some(stored)) => live.presentation_owner_key() == *stored,
             _ => false,
@@ -11086,12 +13406,16 @@ impl RunManager {
             return None;
         }
         let run: Run = serde_json::from_value(record.run).ok()?;
+        if (Self::run_uses_knowledge(&run) || run.context.get("knowledge_owner").is_some())
+            && (owner_partition.is_none() || run.context["knowledge_owner"].as_str() != owner_partition) {
+            return None;
+        }
         (run.run_id == run_id
             && run
                 .user_id
                 .as_deref()
                 .unwrap_or(crate::session::ANONYMOUS_SESSION_OWNER)
-                == user.user_id)
+                == subject)
             .then_some(run)
     }
 
@@ -11348,9 +13672,8 @@ impl RunManager {
                             if outcome.is_err() {
                                 // Publish failure while retaining the producer-slot
                                 // lock, before another joiner can observe it empty.
-                                if let Some(state) = self.active_runs.write().await.get_mut(run_id)
-                                {
-                                    state.run.status = RunStatus::Error;
+                                if let Some(state) = self.active_runs.write().await.get_mut(run_id) {
+                                    state.set_kernel_status(RunStatus::Error);
                                 }
                                 anyhow::bail!("run_producer_join_failed");
                             }
@@ -11366,7 +13689,7 @@ impl RunManager {
         let graph_result = self.graph_roots.join_run(run_id).await;
         if let Err(error) = producer_result.and(graph_result) {
             if let Some(state) = self.active_runs.write().await.get_mut(run_id) {
-                state.run.status = RunStatus::Error;
+                state.set_kernel_status(RunStatus::Error);
             }
             return Err(error);
         }
@@ -12022,59 +14345,6 @@ mod approval_gate_tests {
 }
 
 #[cfg(test)]
-mod activation_outcome_tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used)]
-    use super::correlate_skill_activation_outcomes;
-    use std::collections::{HashMap, HashSet};
-
-    #[test]
-    fn skill_used_when_its_server_was_invoked() {
-        let mut skill_servers = HashMap::new();
-        skill_servers.insert("skill-a".to_string(), vec!["weather_mcp".to_string()]);
-        let invoked: HashSet<String> = ["weather_mcp".to_string()].into_iter().collect();
-
-        let result = correlate_skill_activation_outcomes(&skill_servers, &invoked);
-        assert_eq!(result, vec![("skill-a".to_string(), true)]);
-    }
-
-    #[test]
-    fn skill_not_used_when_its_server_was_never_invoked() {
-        let mut skill_servers = HashMap::new();
-        skill_servers.insert("skill-a".to_string(), vec!["weather_mcp".to_string()]);
-        let invoked: HashSet<String> = ["other_mcp".to_string()].into_iter().collect();
-
-        let result = correlate_skill_activation_outcomes(&skill_servers, &invoked);
-        assert_eq!(result, vec![("skill-a".to_string(), false)]);
-    }
-
-    #[test]
-    fn skill_used_if_any_of_its_multiple_servers_was_invoked() {
-        let mut skill_servers = HashMap::new();
-        skill_servers.insert(
-            "skill-a".to_string(),
-            vec!["server_one".to_string(), "server_two".to_string()],
-        );
-        let invoked: HashSet<String> = ["server_two".to_string()].into_iter().collect();
-
-        let result = correlate_skill_activation_outcomes(&skill_servers, &invoked);
-        assert_eq!(result, vec![("skill-a".to_string(), true)]);
-    }
-
-    #[test]
-    fn no_matched_skills_with_mcp_config_yields_empty_result() {
-        // Prompt-overlay-only skills never appear in `skill_servers` at the
-        // call site — an empty map here models "no skill this run introduced
-        // any MCP tools," which must yield no outcome calls at all, not a
-        // false one.
-        let skill_servers = HashMap::new();
-        let invoked: HashSet<String> = ["some_mcp".to_string()].into_iter().collect();
-
-        let result = correlate_skill_activation_outcomes(&skill_servers, &invoked);
-        assert!(result.is_empty());
-    }
-}
-
-#[cfg(test)]
 mod cost_budget_wiring_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::agent_cost_limit_from_extensions;
@@ -12268,6 +14538,7 @@ mod retained_terminal_cleanup_tests {
     async fn resident_terminal(manager: &RunManager) {
         let (sender, _) = broadcast::channel(8);
         manager.active_runs.write().await.insert("owned".into(), RunStreamState {
+            attempts: Default::default(),
             run: Run { run_id: "owned".into(), agent_id: "agent".into(),
                 conversation_id: Some("session".into()), user_id: None,
                 status: RunStatus::Done, context: serde_json::json!({}) },
@@ -12277,7 +14548,7 @@ mod retained_terminal_cleanup_tests {
             sender, history: Arc::new(Mutex::new(EventHistory {
                 next_id: 1, buffer: VecDeque::new(), presentation: None,
                 latest_presentation: None, pending_client_handoff: None, client_handoff_failed: false,
-            })), completion: None, delegation: None, tool_admission: None,
+            })), completion: None, delegation: None, tool_admission: None, knowledge_dispatch: None,
             actor_spawn_descriptor: None, actor_tool_approval: None, started_at: Instant::now(),
             terminal_at: None, last_detached_at: None,
         });

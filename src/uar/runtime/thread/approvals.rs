@@ -7,7 +7,7 @@ pub(crate) mod recovery;
 use records::ApprovalLedger;
 use crate::uar::persistence::approval_decisions::{ApprovalRecord, ApprovalState};
 use chrono::Utc;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -28,6 +28,7 @@ pub(crate) enum ApprovalOutcome {
 }
 
 struct PendingApproval {
+    action_key: String,
     snapshot: PendingApprovalSnapshot,
     caller_cancellation: CancellationToken,
     record: ApprovalRecord,
@@ -60,8 +61,10 @@ struct RootLane {
     owner_id: String,
     events: Arc<dyn RuntimeEventSink>,
     cancellation: CancellationToken,
+    explicitly_cancelled: std::sync::atomic::AtomicBool,
     serial: AsyncMutex<()>,
     resolution: AsyncMutex<()>,
+    action_decisions: Arc<ActionDecisions>,
     owner_key: String,
     workspace_id: Option<String>,
     ledger: Arc<ApprovalLedger>,
@@ -109,8 +112,10 @@ impl ApprovalBroker {
             owner_id,
             events,
             cancellation,
+            explicitly_cancelled: std::sync::atomic::AtomicBool::new(false),
             serial: AsyncMutex::new(()),
             resolution: AsyncMutex::new(()),
+            action_decisions: Arc::new(ActionDecisions::default()),
             owner_key, workspace_id, ledger: Arc::clone(&self.ledger),
             pending: Mutex::new(None),
             recovery: std::sync::OnceLock::new(),
@@ -167,10 +172,116 @@ pub(crate) struct RootApprovalChannel {
     legacy_root_request: bool,
 }
 
+/// Each root has independent action slots. Denial and the trusted adapter's
+/// dispatch commitment share a slot. External work settles after release.
+#[derive(Default, Debug)]
+struct ActionDecisions(Mutex<HashMap<String, Arc<AsyncMutex<ActionDecision>>>>);
+
+#[derive(Default, Debug)]
+struct ActionDecision {
+    denied: bool,
+    unconfirmed_denials: HashSet<String>,
+    committed_invocations: HashSet<String>,
+}
+
+impl ActionDecision {
+    fn blocked(&self) -> bool { self.denied || !self.unconfirmed_denials.is_empty() }
+}
+
+impl ActionDecisions {
+    fn slot(&self, key: &str) -> Arc<AsyncMutex<ActionDecision>> {
+        // The map stores only lock identities. No user or async code runs while editing it.
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(key.to_owned()).or_default().clone()
+    }
+}
+
+#[derive(Debug)]
+struct RootActionGuard {
+    root: String,
+    decisions: Arc<ActionDecisions>,
+}
+
+struct RootActionLease {
+    decision: tokio::sync::OwnedMutexGuard<ActionDecision>,
+    invocation_id: String,
+}
+
+impl super::super::tool_admission::DispatchLease for RootActionLease {
+    fn commit(&mut self) {
+        self.decision.committed_invocations.insert(self.invocation_id.clone());
+    }
+}
+
+#[async_trait::async_trait]
+impl super::super::tool_admission::ClaimRevalidator for RootActionGuard {
+    async fn revalidate(&self) -> anyhow::Result<()> { Ok(()) }
+
+    async fn observe_host_denial(&self, call: &super::super::tool_admission::PreparedToolInvocation) {
+        if self.root == call.root_run_id {
+            self.decisions.slot(&RootApprovalChannel::action_key(call)).lock().await.denied = true;
+        }
+    }
+
+    async fn prepare_invocation(&self, call: &super::super::tool_admission::PreparedToolInvocation) -> anyhow::Result<bool> {
+        anyhow::ensure!(self.root == call.root_run_id
+            && !self.decisions.slot(&RootApprovalChannel::action_key(call)).lock().await.blocked(),
+            "This action is denied for this run");
+        Ok(false)
+    }
+
+    async fn revalidate_invocation(&self, call: &super::super::tool_admission::AdmittedToolInvocation) -> anyhow::Result<()> {
+        self.prepare_invocation(&call.prepared).await?;
+        Ok(())
+    }
+
+    async fn begin_dispatch(&self, call: &super::super::tool_admission::PreparedToolInvocation)
+        -> anyhow::Result<Option<Box<dyn super::super::tool_admission::DispatchLease>>>
+    {
+        anyhow::ensure!(self.root == call.root_run_id, "Tool dispatch root mismatch");
+        let decision = self.decisions.slot(&RootApprovalChannel::action_key(call)).lock_owned().await;
+        anyhow::ensure!(!decision.committed_invocations.contains(&call.invocation_id), "Tool dispatch already committed");
+        anyhow::ensure!(!decision.blocked(), super::super::tool_admission::DispatchDenied);
+        Ok(Some(Box::new(RootActionLease { decision, invocation_id: call.invocation_id.clone() })))
+    }
+}
+
 impl RootApprovalChannel {
     /// Identity only; this does not expose the human-resolution capability.
-    pub(crate) fn root_run_id(&self) -> &str {
-        &self.lane.run_id
+    pub(crate) fn root_run_id(&self) -> &str { &self.lane.run_id }
+
+    pub(crate) fn claim_guard(&self) -> Arc<dyn super::super::tool_admission::ClaimRevalidator> {
+        Arc::new(RootActionGuard { root: self.lane.run_id.clone(), decisions: Arc::clone(&self.lane.action_decisions) })
+    }
+
+    pub(crate) fn action_key(invocation: &super::super::tool_admission::PreparedToolInvocation) -> String {
+        use crate::uar::runtime::checkpoint::raw_digest;
+        let identity = if invocation.execution_kind == super::super::tool_admission::ToolExecutionKind::RuntimeNative
+            && invocation.mounted_server_id == "builtin"
+        {
+            match invocation.native_tool_name.as_str() {
+                "spawn_agent" => serde_json::from_value::<super::spawn::AgentSpawnRequest>(invocation.validated_arguments.clone())
+                    .ok().map(|mut request| {
+                        if matches!(request.history_fork, super::spawn::HistoryForkMode::LastTurns(0)) {
+                            request.history_fork = super::spawn::HistoryForkMode::None;
+                        }
+                        raw_digest(&request)
+                    }),
+                "send_agent_message" => serde_json::from_value::<super::control::SendAgentMessageRequest>(invocation.validated_arguments.clone())
+                    .ok().map(|request| raw_digest(&(request.recipient_thread_id, request.content, request.trigger_turn))),
+                _ => None,
+            }
+        } else { None };
+        raw_digest(&(&invocation.execution_kind, &invocation.mounted_server_id,
+            &invocation.native_tool_name, identity.as_ref().unwrap_or(&invocation.payload_revision)))
+    }
+
+    pub(crate) async fn denied_action(&self, key: &str) -> bool {
+        self.lane.action_decisions.slot(key).lock().await.blocked()
+    }
+
+    pub(crate) async fn deny_action(&self, key: String) {
+        self.lane.action_decisions.slot(&key).lock().await.denied = true;
     }
 
     /// A descendant keeps the same root queue and exact-identity contract.
@@ -187,6 +298,7 @@ impl RootApprovalChannel {
     /// acquires the queue, so cancellation cannot leave an approvable orphan.
     async fn request_with_continuation(
         &self,
+        action_key: String,
         admission_id: Option<String>,
         admission_owner: crate::uar::persistence::tool_admission::AdmissionOwner,
         decision_owner: crate::uar::persistence::tool_admission::AdmissionOwner,
@@ -221,10 +333,19 @@ impl RootApprovalChannel {
             expires_at, state: ApprovalState::Pending,
             decision: None, updated_at: created_at,
             continuation,
+            shutdown_preserved_at: None,
         };
-        // Finish the storage write before observing cancellation: dropping a
-        // database request can leave an inserted challenge with unknown status.
-        if self.lane.ledger.create(&record).await.is_err() {
+        // Serialize challenge creation with explicit cancellation and preserve
+        // the result of a storage write already in progress.
+        let created = {
+            let _resolution = self.lane.resolution.lock().await;
+            if self.lane.cancellation.is_cancelled() || caller_cancel.is_cancelled() {
+                return ApprovalOutcome::Cancelled;
+            }
+            if self.denied_action(&action_key).await { return ApprovalOutcome::Rejected; }
+            self.lane.ledger.create(&record).await
+        };
+        if created.is_err() {
             tracing::error!("Approval challenge could not be persisted");
             self.lane.finish_record(&record, ApprovalState::Interrupted).await;
             return ApprovalOutcome::ChannelClosed;
@@ -248,6 +369,9 @@ impl RootApprovalChannel {
             };
             {
                 let _publication = self.lane.resolution.lock().await;
+                if self.lane.cancellation.is_cancelled() || caller_cancel.is_cancelled() {
+                    return ApprovalOutcome::Cancelled;
+                }
                 let Ok(mut pending) = self.lane.pending.lock() else {
                     return ApprovalOutcome::ChannelClosed;
                 };
@@ -255,7 +379,7 @@ impl RootApprovalChannel {
                     return ApprovalOutcome::ChannelClosed;
                 }
                 *pending = Some(PendingApproval {
-                    snapshot,
+                    action_key, snapshot,
                     caller_cancellation: caller_cancel.clone(),
                     record: record.clone(),
                     legacy_root_request: self.legacy_root_request,
@@ -303,8 +427,7 @@ impl RootApprovalChannel {
             _ => None,
         };
         if let Some(state) = terminal {
-            let preserving = state == ApprovalState::Cancelled && record.continuation.is_some()
-                && self.lane.recovery.get().is_some_and(|host| host.shutdown.is_cancelled());
+            let preserving = state == ApprovalState::Cancelled && self.lane.preserve_on_shutdown(&record);
             if !preserving { self.lane.finish_record(&record, state).await; }
         }
         outcome

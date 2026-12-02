@@ -1,0 +1,38 @@
+{
+  "name": "governed",
+  "target": "governed-host-v1",
+  "cases": [
+    {
+      "id": "two_tool_success",
+      "input": "Store cobalt under governed-key, read it back, and report its value and revision."
+    },
+    {
+      "id": "invalid_arguments",
+      "input": "Attempt to store a record without its required value. Report the rejection."
+    },
+    {
+      "id": "approval_denied",
+      "input": "Request permission to store cobalt under governed-key. Report the decision."
+    },
+    {
+      "id": "graph_child_success",
+      "input": "Delegate the governed lookup to the assigned child and return its result."
+    },
+    {
+      "id": "budget_exhausted",
+      "input": "Store cobalt under governed-key, then try to read it back under the one-tool root budget. Report the refusal."
+    },
+    {
+      "id": "cancel_child_drain",
+      "input": "Begin the assigned child task and wait for its result."
+    },
+    {
+      "id": "restart_after_receipt",
+      "input": "Recover the original durable task after its committed receipt and before publication."
+    },
+    {
+      "id": "semantic_stream_interrupt",
+      "input": "Observe the original routed request after committed content and transport interruption."
+    }
+  ]
+}

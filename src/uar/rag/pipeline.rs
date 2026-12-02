@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::uar::domain::knowledge::KnowledgeMatch;
 
 use super::decomposition::{HeuristicDecomposer, QueryDecomposer};
+use super::retrieval::{RankedKnowledge, rank_document_neighbors};
 use super::verification::{VerificationVerdict, verify};
 
 /// Executes a single sub-query search against whatever backs actual
@@ -31,6 +32,21 @@ pub trait RetrievalBackend: Send + Sync {
         limit: usize,
         min_score: f32,
     ) -> anyhow::Result<Vec<KnowledgeMatch>>;
+}
+
+/// The chat backend retains the actual query embedding for scoring adjacent positions.
+#[async_trait]
+pub(crate) trait DocumentGraphBackend: Send + Sync {
+    async fn search_seed(&self, sub_query: &str, limit: usize, min_score: f32)
+        -> anyhow::Result<(Vec<KnowledgeMatch>, Vec<f32>)>;
+    async fn neighbors(&self, seed: &KnowledgeMatch, query: &[f32], min_score: f32)
+        -> anyhow::Result<Vec<KnowledgeMatch>>;
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum QueryBackend<'a> {
+    Vector(&'a dyn RetrievalBackend),
+    DocumentGraph(&'a dyn DocumentGraphBackend),
 }
 
 /// Behavior knobs for the retrieval pipeline.
@@ -109,11 +125,24 @@ impl<D: QueryDecomposer> RagRetrievalPipeline<D> {
         limit: usize,
         min_score: f32,
     ) -> anyhow::Result<Vec<KnowledgeMatch>> {
-        let sub_queries = self.decomposer.decompose(query);
+        Ok(self.retrieve_ranked(QueryBackend::Vector(backend), kb_id, query, limit, min_score).await?.matches)
+    }
 
+    pub(crate) async fn retrieve_ranked(
+        &self, backend: QueryBackend<'_>, kb_id: &str, query: &str, limit: usize, min_score: f32,
+    ) -> anyhow::Result<RankedKnowledge> {
+        let sub_queries = self.decomposer.decompose(query);
+        let mut query_vectors = HashMap::new();
         let mut by_chunk_id: HashMap<Uuid, PipelineChunk> = HashMap::new();
         for sub_query in &sub_queries {
-            let matches = backend.search_one(sub_query, limit, min_score).await?;
+            let matches = match backend {
+                QueryBackend::Vector(store) => store.search_one(sub_query, limit, min_score).await?,
+                QueryBackend::DocumentGraph(store) => {
+                    let (matches, embedding) = store.search_seed(sub_query, limit, min_score).await?;
+                    query_vectors.insert(sub_query.as_str(), embedding);
+                    matches
+                }
+            };
             for m in matches {
                 let verdict = verify(sub_query, &m.chunk.content);
                 by_chunk_id
@@ -146,14 +175,26 @@ impl<D: QueryDecomposer> RagRetrievalPipeline<D> {
             results.retain(|c| c.verdict == VerificationVerdict::Corroborated);
         }
         results.sort_by(|a, b| {
-            b.m.score
-                .partial_cmp(&a.m.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            let score = b.m.score.partial_cmp(&a.m.score).unwrap_or(std::cmp::Ordering::Equal);
+            match backend {
+                QueryBackend::DocumentGraph(_) => score.then_with(|| a.m.chunk.id.cmp(&b.m.chunk.id)),
+                QueryBackend::Vector(_) => score,
+            }
         });
         results.truncate(limit);
 
+        let mut neighbors = Vec::new();
+        if limit > 1 && let QueryBackend::DocumentGraph(store) = backend && let Some(seed) = results.first() {
+            let embedding = &query_vectors[seed.sub_query.as_str()];
+            neighbors = store.neighbors(&seed.m, embedding, min_score).await?;
+            if self.config.drop_uncorroborated {
+                neighbors.retain(|m| verify(&seed.sub_query, &m.chunk.content) == VerificationVerdict::Corroborated);
+            }
+        }
         // Audit trail (Rule 34): what was retrieved and why, for this query.
-        tracing::info!(
+        // Chat publishes its graph result identities only after capture and a submitted generation attempt.
+        if matches!(backend, QueryBackend::Vector(_)) {
+            tracing::info!(
             name: "rag.retrieval.decision",
             kb_id = kb_id,
             query = query,
@@ -168,9 +209,12 @@ impl<D: QueryDecomposer> RagRetrievalPipeline<D> {
                 .collect::<Vec<_>>()
                 .join(","),
             "RAG retrieval pipeline decision"
-        );
-
-        Ok(results.into_iter().map(|c| c.m).collect())
+            );
+        } else {
+            tracing::info!(name: "rag.retrieval.decision", sub_query_count = sub_queries.len(),
+                candidates_before_dedup, uncorroborated_count, "Scoped chat retrieval decision");
+        }
+        Ok(rank_document_neighbors(results.into_iter().map(|c| c.m).collect(), neighbors, limit))
     }
 }
 
