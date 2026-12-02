@@ -1,5 +1,7 @@
 # Capability fixture preparation — authored only
 
+> **Current authority:** [Local verification](https://prometheus-ags.github.io/universal-agent-runtime/docs/history/local-verification)
+
 All feature/step/peer changes are NOT_EXERCISED. Verification is CLOSED. This
 folder owns synthetic data only; no real visual fact, user image or download is
 included. `generate-png.py` writes a 2x2 RGB PNG from explicit pixel constants and

@@ -1,15 +1,22 @@
+#[cfg(any(feature = "kv-mem", feature = "kv-surrealkv", feature = "protocol-grpc"))]
 use std::collections::HashSet;
 
+#[cfg(any(feature = "kv-mem", feature = "kv-surrealkv", feature = "protocol-grpc"))]
 use tokio::sync::watch;
 
-#[allow(unused_imports, reason = "Used by the DB engines.")]
-use crate::ExtraFeatures;
-use crate::conn::Router;
-#[allow(unused_imports, reason = "Used by the DB engines.")]
+#[cfg(any(feature = "kv-mem", feature = "kv-surrealkv", feature = "protocol-grpc"))]
+use crate::{ExtraFeatures, conn::Router, opt::WaitFor};
+#[cfg(any(
+	feature = "kv-mem",
+	feature = "kv-surrealkv",
+	feature = "protocol-grpc",
+	http_engine,
+	ws_engine,
+))]
 use crate::engine;
 use crate::engine::any::Any;
 use crate::method::BoxFuture;
-use crate::opt::{Endpoint, EndpointKind, WaitFor};
+use crate::opt::{Endpoint, EndpointKind};
 use crate::{Error, Result, SessionClone, Surreal, conn};
 impl crate::Connection for Any {}
 impl conn::Sealed for Any {
@@ -26,9 +33,11 @@ impl conn::Sealed for Any {
 		session_clone: Option<crate::SessionClone>,
 	) -> BoxFuture<'static, Result<Surreal<Self>>> {
 		Box::pin(async move {
+			#[cfg(any(feature = "kv-mem", feature = "kv-surrealkv", feature = "protocol-grpc"))]
 			let config = address.config.clone();
 			let session_clone = session_clone.unwrap_or_else(SessionClone::new);
-			let mut features = HashSet::new();
+			#[cfg(any(feature = "kv-mem", feature = "kv-surrealkv", feature = "protocol-grpc"))]
+			let mut features: HashSet<ExtraFeatures> = HashSet::new();
 
 			let endpoint_kind = EndpointKind::from(address.url.scheme());
 			match endpoint_kind {

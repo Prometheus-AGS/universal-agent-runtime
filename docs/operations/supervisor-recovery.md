@@ -105,9 +105,11 @@ There is no generic power-fencing assertion API and no same-boot native Job
 Object/EndpointSecurity implementation in this release. A Kubernetes node whose
 termination cannot be observed stays blocked. An actual independently verified
 infrastructure fencing adapter is future work, not implied by a signed string.
-Both required storage profiles remain local durable SurrealKV and explicitly
-qualified shared networked SurrealDB. PostgreSQL checkpoint/supervisor recovery
-remains unsupported; its existing accounting and credential behavior is unchanged.
+The qualification described here covers local durable SurrealKV and explicitly
+qualified shared networked SurrealDB. RC.7 also implements PostgreSQL storage
+for protected checkpoints, supervisor challenges and verified checkpoint-epoch
+exclusion. Qualifying abrupt replacement on a PostgreSQL deployment requires
+an observed supervisor exclusion with the configured controller and store.
 
 The uncomfortable limit: loss of the independent controller journal, container
 runtime garbage collection before observation, or an unreachable predecessor

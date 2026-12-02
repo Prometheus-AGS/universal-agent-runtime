@@ -1,0 +1,10 @@
+{
+  "name": "governed-two-tool",
+  "target": "governed-host-v1",
+  "cases": [
+    {
+      "id": "two_tool_success",
+      "input": "Store cobalt under governed-key, read it back, and report its value and revision."
+    }
+  ]
+}

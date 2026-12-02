@@ -5,6 +5,12 @@ use crate::uar::persistence::knowledge_namespace::KnowledgeNamespace;
 mod a2a_bindings;
 #[path = "agui_runs/postgres.rs"]
 mod agui_runs;
+#[path = "checkpoint_records/postgres.rs"]
+mod checkpoint_records;
+use crate::uar::persistence::checkpoint_resume::{
+    CheckpointClaimOutcome, CheckpointContinuationClaim, CheckpointResumeEnvelope,
+};
+use crate::uar::runtime::supervisor::{SupervisorChallenge, SupervisorRegistration, VerifiedSupervisorExclusion};
 #[path = "run_history/postgres.rs"]
 mod run_history;
 #[path = "mcp_elicitations/postgres.rs"]
@@ -292,6 +298,31 @@ impl PostgresProvider {
     pub fn get_pool(&self) -> &PgPool {
         &self.pool
     }
+
+    /// Stage a change only while the durable default is still owned by YAML.
+    pub(crate) async fn stage_config_default(
+        pool: &PgPool,
+        previous: &str,
+        next: &str,
+    ) -> Result<Option<(sqlx::Transaction<'static, sqlx::Postgres>, crate::uar::settings::Settings)>> {
+        let mut transaction = pool.begin().await?;
+        let row = sqlx::query(
+            "UPDATE settings SET data = $1 WHERE key = 'llm.default_provider' \
+             AND source = 'config' AND updated_at IS NULL AND data = $2 \
+             RETURNING id, settings_type_id, name, key, data, parent_id, created_at, updated_at",
+        )
+        .bind(serde_json::json!(next))
+        .bind(serde_json::json!(previous))
+        .fetch_optional(&mut *transaction)
+        .await?;
+        match row {
+            Some(row) => Ok(Some((transaction, pg_row_to_setting(row)?))),
+            None => {
+                transaction.rollback().await?;
+                Ok(None)
+            }
+        }
+    }
 }
 
 async fn insert_agent_thread(
@@ -331,6 +362,52 @@ impl PersistenceLayer for PostgresProvider {
     async fn load_agui_run(&self, owner: &str, agent: &str, thread: &str, run: &str) -> Result<Option<crate::uar::persistence::agui_runs::AguiRunBinding>> { agui_runs::load(self,owner,agent,thread,run).await }
     async fn list_agui_runs(&self, owner: &str, agent: &str, thread: &str) -> Result<Vec<crate::uar::persistence::agui_runs::AguiRunBinding>> { agui_runs::list(self,owner,agent,thread).await }
     async fn compare_and_swap_agui_run(&self, before: &crate::uar::persistence::agui_runs::AguiRunBinding, after: &crate::uar::persistence::agui_runs::AguiRunBinding) -> Result<bool> { agui_runs::transition(self,before,after).await }
+    fn supports_durable_checkpoint_resume(&self) -> bool { true }
+
+    async fn save_resumable_checkpoint(&self, envelope: &CheckpointResumeEnvelope) -> Result<()> {
+        checkpoint_records::save(self, envelope).await
+    }
+
+    async fn load_checkpoint_resume(&self, owner: &str, run: &str, checkpoint: &str)
+        -> Result<Option<CheckpointResumeEnvelope>>
+    {
+        checkpoint_records::load(self, owner, run, checkpoint).await
+    }
+
+    async fn list_checkpoint_resumes(&self, owner: &str, run: &str) -> Result<Vec<CheckpointResumeEnvelope>> {
+        checkpoint_records::list(self, owner, run).await
+    }
+
+    async fn claim_checkpoint_resume(&self, envelope: &CheckpointResumeEnvelope, claim: &CheckpointContinuationClaim)
+        -> Result<CheckpointClaimOutcome>
+    {
+        checkpoint_records::claim(self, envelope, claim).await
+    }
+
+    async fn exclude_checkpoint_runtime_epoch(&self, epoch: &str) -> Result<()> {
+        checkpoint_records::exclude_epoch(self, epoch).await
+    }
+
+    async fn register_supervisor_domain(&self, registration: &SupervisorRegistration) -> Result<()> {
+        checkpoint_records::register(self, registration).await
+    }
+
+    async fn load_supervisor_domain(&self, epoch: &str) -> Result<Option<SupervisorRegistration>> {
+        checkpoint_records::load_domain(self, epoch).await
+    }
+
+    async fn create_supervisor_challenge(&self, challenge: &SupervisorChallenge) -> Result<()> {
+        checkpoint_records::create_challenge(self, challenge).await
+    }
+
+    async fn load_supervisor_challenge(&self, id: &str) -> Result<Option<SupervisorChallenge>> {
+        checkpoint_records::load_challenge(self, id).await
+    }
+
+    async fn commit_supervisor_checkpoint_exclusion(&self, proof: &VerifiedSupervisorExclusion) -> Result<()> {
+        checkpoint_records::supervisor_exclusion(self, proof).await
+    }
+
     fn supports_durable_run_history(&self) -> bool { true }
     async fn upsert_run_history_record(&self, record: &crate::uar::persistence::run_history::RunHistoryRecord) -> Result<()> { run_history::upsert_record(self,record).await }
     async fn load_run_history_record(&self, run_id: &str) -> Result<Option<crate::uar::persistence::run_history::RunHistoryRecord>> { run_history::load_record(self,run_id).await }
@@ -339,9 +416,19 @@ impl PersistenceLayer for PostgresProvider {
     async fn bind_accounting_delegation(&self, link: &accounting::AccountingDelegation) -> Result<()> { accounting_records::bind_delegation(self,link).await }
     async fn get_accounting_delegation(&self, digest: &str) -> Result<Option<accounting::AccountingCall>> { accounting_records::delegation(self,digest).await }
 
+    async fn reconcile_a2a_cancellation(&self, owner: &str, user: &str, history_owner: &str, agent: &str, task: &str)
+        -> Result<Option<crate::uar::api::a2a::durable::A2aBinding>>
+    {
+        a2a_bindings::reconcile_cancellation(self, owner, user, history_owner, agent, task).await
+    }
     fn supports_durable_a2a_bindings(&self) -> bool { true }
     async fn create_a2a_binding(&self, record: &crate::uar::api::a2a::durable::A2aBinding) -> Result<bool> { a2a_bindings::create(self, record).await }
     async fn load_a2a_binding(&self, owner: &str, agent: &str, task: &str) -> Result<Option<crate::uar::api::a2a::durable::A2aBinding>> { a2a_bindings::load(self, owner, agent, task).await }
+    async fn load_a2a_context_binding(
+        &self, owner: &str, agent: &str, context: &str,
+    ) -> Result<Option<crate::uar::api::a2a::durable::A2aBinding>> {
+        a2a_bindings::load_context(self, owner, agent, context).await
+    }
     async fn compare_and_swap_a2a_binding(&self, before: &crate::uar::api::a2a::durable::A2aBinding, after: &crate::uar::api::a2a::durable::A2aBinding) -> Result<bool> { a2a_bindings::transition(self, before, after).await }
     async fn list_a2a_bindings(&self, owner: &str, agent: &str) -> Result<Vec<crate::uar::api::a2a::durable::A2aBinding>> { a2a_bindings::list(self, owner, agent).await }
 
@@ -362,17 +449,30 @@ impl PersistenceLayer for PostgresProvider {
     async fn list_accounting_calls(&self, owner: &str, run: &str) -> Result<Vec<accounting::AccountingCall>> { accounting_records::list(self,owner,run).await }
 
     fn supports_durable_ingestion(&self) -> bool { true }
-    async fn accept_ingestion(&self, document: &KnowledgeDocument, source: &[u8]) -> Result<IngestionJob> { ingestion_records::accept(self, document, source).await }
+    async fn accept_ingestion(&self, document: &KnowledgeDocument, source: &[u8]) -> Result<IngestionJob> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&document.owner_id).await;
+        ingestion_records::accept(self, document, source).await
+    }
     async fn discover_ingestion(&self, limit: usize) -> Result<Vec<IngestionJob>> { ingestion_records::discover(self, limit).await }
+    async fn ingestion_schedule(&self, limit: usize) -> Result<crate::uar::persistence::ingestion_records::IngestionSchedule> {
+        ingestion_records::schedule(self, limit).await
+    }
     async fn next_ingestion_due_at(&self) -> Result<Option<i64>> { ingestion_records::next_due_at(self).await }
     async fn get_ingestion_job(&self, owner: &str, document: &str) -> Result<Option<IngestionJob>> { ingestion_records::get(self, owner, document).await }
     async fn get_ingestion_source(&self, job: &IngestionJob) -> Result<Option<Vec<u8>>> { ingestion_records::source(self, job).await }
-    async fn transition_ingestion(&self, before: &IngestionJob, after: &IngestionJob) -> Result<bool> { ingestion_records::transition(self, before, after).await }
-    async fn publish_ingestion(&self, job: &IngestionJob, publication: &IngestionPublication) -> Result<()> { ingestion_records::publish(self, job, publication).await }
+    async fn transition_ingestion(&self, before: &IngestionJob, after: &IngestionJob) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&before.owner_id).await;
+        ingestion_records::transition(self, before, after).await
+    }
+    async fn publish_ingestion(&self, job: &IngestionJob, publication: &IngestionPublication) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&job.owner_id).await;
+        ingestion_records::publish(self, job, publication).await
+    }
     async fn reconcile_ingestion(&self) -> Result<()> { ingestion_records::reconcile(self).await }
     async fn begin_knowledge_regeneration(&self, owner: &str, kb: &str,
         target: &crate::uar::domain::knowledge::EmbeddingFingerprint)
         -> Result<crate::uar::domain::knowledge::KnowledgeRegeneration> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner).await;
         ingestion_records::begin_regeneration(self, owner, kb, target).await
     }
     async fn search_knowledge_scoped_in_space(&self, owner: &str, ids: &[&str], query: &[f32],
@@ -384,6 +484,9 @@ impl PersistenceLayer for PostgresProvider {
     fn supports_durable_approvals(&self) -> bool { true }
     async fn create_approval_record(&self, record: &ApprovalRecord) -> Result<()> { approval_records::create(self, record).await }
     async fn transition_approval_record(&self, before: &ApprovalRecord, after: &ApprovalRecord) -> Result<bool> { approval_records::transition(self, before, after).await }
+    async fn approval_issuer_excluded(&self, record: &ApprovalRecord) -> Result<bool> {
+        approval_records::issuer_excluded(self, record).await
+    }
     async fn list_approval_records(&self, owner: &str, run: &str) -> Result<Vec<ApprovalRecord>> { approval_records::list(self, owner, run).await }
 
     async fn create_presentation(
@@ -716,6 +819,10 @@ impl PersistenceLayer for PostgresProvider {
         evidence: &ToolAdmissionEvidence,
     ) -> Result<ToolAdmissionEvidence> {
         evidence.validate()?;
+        let mut tx = self.pool.begin().await?;
+        if !evidence.state.is_terminal() {
+            checkpoint_records::require_active_epoch(&mut tx, &evidence.runtime_epoch).await?;
+        }
         let inserted = sqlx::query(
             "INSERT INTO tool_admission_evidence
              (owner_id, invocation_id, state, root_run_id, run_id, occurred_at, data)
@@ -728,9 +835,10 @@ impl PersistenceLayer for PostgresProvider {
         .bind(&evidence.run_id)
         .bind(evidence.occurred_at)
         .bind(serde_json::to_value(evidence)?)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
         if inserted.rows_affected() == 1 {
+            tx.commit().await?;
             return Ok(evidence.clone());
         }
         let row = sqlx::query(
@@ -740,10 +848,11 @@ impl PersistenceLayer for PostgresProvider {
         .bind(&evidence.owner_id)
         .bind(&evidence.invocation_id)
         .bind(format!("{:?}", evidence.state))
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *tx)
         .await?;
         let stored: ToolAdmissionEvidence = serde_json::from_value(row.try_get("data")?)?;
         anyhow::ensure!(stored == *evidence, "Conflicting tool admission evidence");
+        tx.commit().await?;
         Ok(stored)
     }
 
@@ -784,22 +893,37 @@ impl PersistenceLayer for PostgresProvider {
 
     async fn save_session(&self, session: &Session) -> Result<()> {
         let id = crate::uar::persistence::session_storage_key(session.owner_id(), session.id());
-        // Serialize session to JSON
-        let data = serde_json::to_value(session)?;
-
-        sqlx::query(
-            r"
-            INSERT INTO sessions (id, data, created_at, updated_at)
-            VALUES ($1, $2, NOW(), NOW())
-            ON CONFLICT (id) DO UPDATE SET
-                data = EXCLUDED.data,
-                updated_at = NOW()
-            ",
-        )
-        .bind(&id)
-        .bind(data)
-        .execute(&self.pool)
-        .await?;
+        let next = session.to_state();
+        let data = serde_json::to_value(&next)?;
+        if next.is_history_protected() {
+            let mut tx = self.pool.begin().await?;
+            let row = sqlx::query("SELECT data FROM sessions WHERE id = $1 FOR UPDATE")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("protected history base missing"))?;
+            let committed = serde_json::from_value(row.try_get("data")?)?;
+            next.validate_save_over(Some(&committed))?;
+            let result = sqlx::query("UPDATE sessions SET data = $2, updated_at = NOW() WHERE id = $1")
+                .bind(&id)
+                .bind(data)
+                .execute(&mut *tx)
+                .await?;
+            anyhow::ensure!(result.rows_affected() == 1, "protected history save conflict");
+            tx.commit().await?;
+        } else {
+            let result = sqlx::query(
+                "INSERT INTO sessions (id, data, created_at, updated_at)
+                 VALUES ($1, $2, NOW(), NOW())
+                 ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
+                 WHERE sessions.data->>'protected_history' IS NULL",
+            )
+            .bind(&id)
+            .bind(data)
+            .execute(&self.pool)
+            .await?;
+            anyhow::ensure!(result.rows_affected() == 1, "protected history save conflict");
+        }
 
         self.session_changes.send_modify(|generation| {
             *generation = generation.saturating_add(1);
@@ -843,6 +967,7 @@ impl PersistenceLayer for PostgresProvider {
     }
 
     async fn delete_session(&self, owner_id: &str, id: &str) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         if self.load_session(owner_id, id).await?.is_none() { return Ok(false); }
         let storage_id = crate::uar::persistence::session_storage_key(owner_id, id);
         let mut tx = self.pool.begin().await?;
@@ -930,6 +1055,7 @@ impl PersistenceLayer for PostgresProvider {
     }
 
     async fn save_conversation_policy(&self, record: &ConversationPolicyRecord) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&record.owner_id).await;
         sqlx::query(
             r"
             INSERT INTO conversation_policies (owner_id, conversation_id, policy, updated_at)
@@ -976,6 +1102,7 @@ impl PersistenceLayer for PostgresProvider {
         owner_id: &str,
         conversation_id: &str,
     ) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         sqlx::query(
             "DELETE FROM conversation_policies WHERE owner_id = $1 AND conversation_id = $2",
         )
@@ -991,6 +1118,7 @@ impl PersistenceLayer for PostgresProvider {
         record: &ConversationPolicyRecord,
         expected: Option<&crate::uar::domain::policy::RunPolicy>,
     ) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&record.owner_id).await;
         let result = if let Some(expected) = expected {
             sqlx::query("UPDATE principal_conversation_policies SET policy = $3, updated_at = $4 WHERE owner_id = $1 AND conversation_id = $2 AND policy = $5")
                 .bind(&record.owner_id).bind(&record.conversation_id)
@@ -1177,6 +1305,14 @@ impl PersistenceLayer for PostgresProvider {
         Ok(result.rows_affected() == 1)
     }
 
+    async fn load_skill(&self, id: &str) -> Result<Option<Skill>> {
+        let definition: Option<serde_json::Value> = sqlx::query_scalar("SELECT definition FROM skills WHERE skill_id=$1")
+            .bind(id).fetch_optional(&self.pool).await?;
+        let skill: Option<Skill> = definition.map(serde_json::from_value).transpose()?;
+        anyhow::ensure!(skill.as_ref().is_none_or(|row| row.skill_id == id), "skill_storage_identity_conflict");
+        Ok(skill)
+    }
+
     async fn list_skills(&self) -> Result<Vec<Skill>> {
         let rows = sqlx::query("SELECT definition FROM skills ORDER BY created_at")
             .fetch_all(&self.pool)
@@ -1200,6 +1336,7 @@ impl PersistenceLayer for PostgresProvider {
     }
 
     async fn save_knowledge_base(&self, kb: &KnowledgeBase) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&kb.owner_id).await;
         let namespace = KnowledgeNamespace::for_owner(&kb.owner_id)?;
         let config = serde_json::to_value(&kb.config)?;
 
@@ -1226,7 +1363,40 @@ impl PersistenceLayer for PostgresProvider {
         Ok(())
     }
 
+    async fn get_knowledge_chunk(&self, owner_id: &str, id: uuid::Uuid) -> Result<Option<KnowledgeChunk>> {
+        let namespace = KnowledgeNamespace::for_owner(owner_id)?;
+        let row = sqlx::query(namespace.sql("SELECT id, owner_id, kb_id, document_id, content, metadata, created_at
+            FROM knowledge_chunks WHERE owner_id = $1 AND id = $2"))
+            .bind(owner_id).bind(id).fetch_optional(&self.pool).await?;
+        row.map(|row| {
+            let created: Option<chrono::DateTime<chrono::Utc>> = row.try_get("created_at")?;
+            Ok(KnowledgeChunk {
+                id: row.try_get("id")?, owner_id: row.try_get("owner_id")?, kb_id: row.try_get("kb_id")?,
+                document_id: row.try_get("document_id")?, content: row.try_get("content")?,
+                metadata: row.try_get("metadata")?, embedding: Vec::new(),
+                created_at: created.map(|at| at.to_rfc3339()).unwrap_or_default(),
+            })
+        }).transpose()
+    }
+
+    async fn score_knowledge_chunk(&self, owner_id: &str, id: uuid::Uuid, query: &[f32]) -> Result<Option<KnowledgeMatch>> {
+        let namespace = KnowledgeNamespace::for_owner(owner_id)?;
+        let row = sqlx::query(namespace.sql("SELECT id, owner_id, kb_id, document_id, content, metadata, created_at,
+            1 - (embedding <=> $3::vector) AS score FROM knowledge_chunks
+            WHERE owner_id = $1 AND id = $2 AND vector_dims(embedding) = vector_dims($3::vector)"))
+            .bind(owner_id).bind(id).bind(Vector::from(query.to_vec())).fetch_optional(&self.pool).await?;
+        row.map(|row| {
+            let created: Option<chrono::DateTime<chrono::Utc>> = row.try_get("created_at")?;
+            Ok(KnowledgeMatch { score: row.try_get::<f64, _>("score")? as f32, chunk: KnowledgeChunk {
+                id: row.try_get("id")?, owner_id: row.try_get("owner_id")?, kb_id: row.try_get("kb_id")?,
+                document_id: row.try_get("document_id")?, content: row.try_get("content")?, metadata: row.try_get("metadata")?,
+                embedding: Vec::new(), created_at: created.map(|at| at.to_rfc3339()).unwrap_or_default(),
+            }})
+        }).transpose()
+    }
+
     async fn save_chunk(&self, chunk: &KnowledgeChunk) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&chunk.owner_id).await;
         let namespace = KnowledgeNamespace::for_owner(&chunk.owner_id)?;
         let mut tx = self.pool.begin().await?;
         let config = ingestion_records::lock_writable_kb(&mut tx, namespace, &chunk.owner_id, &chunk.kb_id).await?;
@@ -1274,6 +1444,7 @@ impl PersistenceLayer for PostgresProvider {
 
     // Agent Persistence
     async fn save_agent(&self, agent: &crate::uar::domain::artifact::AgentArtifact) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_catalog_mutation().await;
         let definition = serde_json::to_value(agent)?;
 
         sqlx::query(
@@ -1323,6 +1494,7 @@ impl PersistenceLayer for PostgresProvider {
         expected: &crate::uar::domain::artifact::AgentArtifact,
         updated: &crate::uar::domain::artifact::AgentArtifact,
     ) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_catalog_mutation().await;
         anyhow::ensure!(expected.id == updated.id, "Agent update identity mismatch");
         let row = sqlx::query("SELECT definition FROM agents WHERE id = $1")
             .bind(&expected.id)
@@ -1378,6 +1550,7 @@ impl PersistenceLayer for PostgresProvider {
     }
 
     async fn delete_agent(&self, id: &str) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_catalog_mutation().await;
         sqlx::query("DELETE FROM agents WHERE id = $1")
             .bind(id)
             .execute(&self.pool)
@@ -1507,6 +1680,7 @@ impl PersistenceLayer for PostgresProvider {
     }
 
     async fn delete_knowledge_base(&self, owner_id: &str, id: &str) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         let namespace = KnowledgeNamespace::for_owner(owner_id)?;
         // CASCADE will handle chunks and documents
         sqlx::query(namespace.sql("DELETE FROM knowledge_bases WHERE owner_id = $1 AND id = $2"))
@@ -1537,6 +1711,7 @@ impl PersistenceLayer for PostgresProvider {
     // =========================================================================
 
     async fn save_document(&self, doc: &KnowledgeDocument) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(&doc.owner_id).await;
         let namespace = KnowledgeNamespace::for_owner(&doc.owner_id)?;
         let mut tx = self.pool.begin().await?;
         ingestion_records::lock_writable_kb(&mut tx, namespace, &doc.owner_id, &doc.kb_id).await?;
@@ -1695,6 +1870,7 @@ impl PersistenceLayer for PostgresProvider {
         doc_id: &str,
         status: &DocumentStatus,
     ) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         let namespace = KnowledgeNamespace::for_owner(owner_id)?;
         let status_str = match status {
             DocumentStatus::Pending => "pending",
@@ -1718,6 +1894,7 @@ impl PersistenceLayer for PostgresProvider {
     }
 
     async fn delete_document(&self, owner_id: &str, doc_id: &str) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_mutation(owner_id).await;
         let namespace = KnowledgeNamespace::for_owner(owner_id)?;
         let Some(document) = self.get_document(owner_id, doc_id).await? else { return Ok(()); };
         let mut tx = self.pool.begin().await?;
@@ -1822,6 +1999,7 @@ impl PersistenceLayer for PostgresProvider {
     }
 
     async fn upsert_setting(&self, setting: &crate::uar::settings::schema::Settings) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_setting_mutation(&setting.key).await;
         // Validate data against the JSON Schema before writing.
         // For leaf settings (e.g. "server.port"), the namespace schema describes the full
         // Validate `data` against the JSON Schema for this setting's property.
@@ -1896,6 +2074,7 @@ impl PersistenceLayer for PostgresProvider {
         expected: &serde_json::Value,
         selection: &crate::uar::domain::policy::ResourceSelection,
     ) -> Result<bool> {
+        let _mutation = crate::uar::rag::authority::knowledge_catalog_mutation().await;
         let next = presentations::global_policy_with_presentations(expected, selection)?;
         let result = sqlx::query("UPDATE settings SET data = $1, source = 'api', updated_at = now() WHERE key = 'run_policy.global' AND data = $2")
             .bind(next).bind(expected).execute(&self.pool).await?;
@@ -1941,6 +2120,7 @@ impl PersistenceLayer for PostgresProvider {
     }
 
     async fn delete_setting(&self, key: &str) -> Result<()> {
+        let _mutation = crate::uar::rag::authority::knowledge_setting_mutation(key).await;
         sqlx::query("DELETE FROM settings WHERE key = $1")
             .bind(key)
             .execute(&self.pool)

@@ -57,10 +57,7 @@ The run manager assigns a monotonically increasing event ID within each active
 run. It broadcasts events to subscribers and keeps the most recent 512 events in
 an in-memory deque. A subscriber can request history after a known event ID.
 
-That buffer supports live reconnection; it is not a durable session log. Process
-restart, run cleanup, or events older than the buffer limit can remove replay
-history. Durable inbox/outbox semantics and a permanent boundary-event session
-log are not current claims.
+After a process restart the live buffer is gone. A supporting backend can retain a terminal run archive. An owner reading the event snapshot gets a retention label, cursor, first available event ID and any gap reason. The server validates completeness before publishing a graph archive and checks whether the caller can still read the retained source. Reconnecting to an incomplete archive cannot reconstruct missing events. See [Inspect and cancel runs](../operations/runs.md).
 
 ## Configured persistence
 

@@ -1,13 +1,14 @@
 //! A2A JSON-RPC adapter over the shared persisted-thread service.
 //! Compiler and named-agent endpoints preserve the existing JSON-RPC wire types.
 
-use crate::uar::security::credential_capture::AuthenticatedCredentialCapture;
+use crate::uar::{api::run_events::{PublicReadRefusal, guard_finite_json}, rag::authority::KnowledgeLease,
+    security::credential_capture::AuthenticatedCredentialCapture};
 use std::sync::Arc;
 
 use axum::{
     Extension, Json,
     extract::{Path, State},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
 };
 
 use super::{
@@ -15,7 +16,7 @@ use super::{
     agent_card::build_agent_card,
     thread_service::{A2AThreadService, TaskError},
     types::{
-        JsonRpcRequest, JsonRpcResponse, MessageSendParams, TaskCancelParams, TaskGetParams,
+        JsonRpcRequest, JsonRpcResponse, MessageSendParams, Task, TaskCancelParams, TaskGetParams,
         rpc_error,
     },
 };
@@ -55,7 +56,7 @@ pub async fn handle_rpc(
     credential_capture: Option<Extension<AuthenticatedCredentialCapture>>,
     Json(req): Json<JsonRpcRequest>,
 ) -> impl IntoResponse {
-    Json(dispatch(&state, "compiler-agent", user_context, credential_capture, req).await)
+    dispatch(&state, "compiler-agent", user_context, credential_capture, req).await
 }
 
 /// Named artifacts use the same task/owner checks as the compiler endpoint.
@@ -66,15 +67,51 @@ pub async fn handle_agent_rpc(
     credential_capture: Option<Extension<AuthenticatedCredentialCapture>>,
     Json(req): Json<JsonRpcRequest>,
 ) -> impl IntoResponse {
-    Json(dispatch(&state, &agent_id, user_context, credential_capture, req).await)
+    dispatch(&state, &agent_id, user_context, credential_capture, req).await
+}
+
+pub(super) fn read_refusal(id: Option<serde_json::Value>, reason: PublicReadRefusal) -> JsonRpcResponse {
+    let code = match reason {
+        PublicReadRefusal::KnowledgeBlocked => -32011,
+        PublicReadRefusal::ToolOutcomeUnknown => -32004,
+    };
+    JsonRpcResponse::err_data(id, code, reason.message(), serde_json::json!({"code": reason.code()}))
+}
+
+pub(super) fn guard_task_json(state: &A2AState, user: UserContext, agent: &str, tasks: Vec<Task>,
+    id: Option<serde_json::Value>, response: Response, lease: Option<KnowledgeLease>) -> Response {
+    if lease.is_none() { return response; }
+    let threads = Arc::clone(&state.threads);
+    let agent = agent.to_owned();
+    guard_finite_json(response, lease, async move {
+        let mut renewed = None;
+        threads.authorize_task_outputs(&user, &agent, &tasks, &mut renewed).await
+            .map_err(|error| error.read_refusal().unwrap_or(PublicReadRefusal::KnowledgeBlocked))?;
+        Ok(renewed)
+    }, move |reason| serde_json::json!(read_refusal(id, reason)))
 }
 
 async fn dispatch(
+    state: &A2AState, agent_id: &str, user_context: Option<Extension<UserContext>>,
+    credential_capture: Option<Extension<AuthenticatedCredentialCapture>>, req: JsonRpcRequest,
+) -> Response {
+    let mut disclosure = None;
+    let packet = dispatch_packet(state, agent_id, user_context, credential_capture, req, &mut disclosure).await;
+    let id = packet.id.clone();
+    let response = Json(packet).into_response();
+    match disclosure {
+        Some((user, task, lease)) => guard_task_json(state, user, agent_id, vec![task], id, response, Some(lease)),
+        None => response,
+    }
+}
+
+async fn dispatch_packet(
     state: &A2AState,
     agent_id: &str,
     user_context: Option<Extension<UserContext>>,
     credential_capture: Option<Extension<AuthenticatedCredentialCapture>>,
     req: JsonRpcRequest,
+    disclosure: &mut Option<(UserContext, Task, KnowledgeLease)>,
 ) -> JsonRpcResponse {
     if req.jsonrpc != "2.0" {
         return JsonRpcResponse::err(
@@ -125,7 +162,7 @@ async fn dispatch(
                 }
                 state
                     .threads
-                    .send_with_capture(&owner, authenticated_instance_id, agent_id, params,
+                    .send_with_capture(&owner, user, authenticated_instance_id, agent_id, params,
                         credential_capture.map(|Extension(capture)| capture).unwrap_or_default())
                     .await
             }
@@ -205,8 +242,25 @@ async fn dispatch(
         _ => return JsonRpcResponse::err(req.id, rpc_error::METHOD_NOT_FOUND, "method not found"),
     };
     match result {
-        Ok(task) => JsonRpcResponse::ok(req.id, task),
+        Ok(task) => {
+            let Some(user) = user.as_ref() else {
+                return JsonRpcResponse::err(req.id, rpc_error::INVALID_REQUEST, "verified user context required");
+            };
+            let mut lease = None;
+            match state.threads.authorize_task_output(user, agent_id, &task, &mut lease).await {
+                Ok(()) => {
+                    let packet = JsonRpcResponse::ok(req.id, &task);
+                    if let Some(lease) = lease { *disclosure = Some((user.clone(), task, lease)); }
+                    packet
+                }
+                Err(error) => match error.read_refusal() {
+                    Some(reason) => read_refusal(req.id, reason),
+                    None => JsonRpcResponse::err(req.id, rpc_error::INVALID_PARAMS, error.to_string()),
+                },
+            }
+        }
         Err(error) => {
+            if let Some(reason) = error.read_refusal() { return read_refusal(req.id, reason); }
             let code = match &error {
                 TaskError::NotFound => rpc_error::TASK_NOT_FOUND,
                 TaskError::Conflict => rpc_error::TASK_NOT_CANCELABLE,

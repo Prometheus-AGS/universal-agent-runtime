@@ -1,0 +1,277 @@
+--- a/src/uar/runtime/manager.rs
++++ b/src/uar/runtime/manager.rs
+@@ -20,6 +20,9 @@
+     },
+     runs::{Run, RunStatus},
+ };
++use crate::uar::governance::runtime_control::{
++    GovernanceRuntimePhase, GovernanceStatusReason,
++};
+ use crate::uar::rag::{
+     authority::{KnowledgeAuthority, KnowledgeBlocked, KnowledgeLease, KnowledgeLineage},
+     citation_stream::CitationStream,
+@@ -36,6 +39,7 @@
+ use crate::uar::runtime::skills::SkillRegistry;
+ use crate::uar::runtime::skills::service::SkillService;
+ use crate::uar::runtime::thread::approvals::{ApprovalBroker, ApprovalOutcome};
++use crate::uar::runtime::tool_admission::{HostToolAdmissionPort, StandaloneToolAdmissionPort};
+ use futures::StreamExt;
+ use std::{
+     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+@@ -1552,9 +1556,8 @@
+     mcp_auth_revision: Uuid,
+     /// Runtime boot identity bound into every prepared tool invocation.
+     tool_runtime_epoch: String,
+-    /// Host admission implementation. Standalone UAR installs a local adapter;
+-    /// a paired host replaces it before serving runs.
+-    host_tool_admission: Arc<dyn crate::uar::runtime::tool_admission::HostToolAdmissionPort>,
++    /// An explicit manager-wide override for the default standalone adapter.
++    host_tool_admission: Option<Arc<dyn HostToolAdmissionPort>>,
+     sessions: SessionStore,
+     skills: Arc<RwLock<SkillRegistry>>,
+     vector_matcher: Arc<crate::uar::runtime::matching::VectorMatcher>,
+@@ -2006,7 +2009,9 @@
+             Some(revision) => revision.await,
+             None => "cedar:unavailable".to_string(),
+         };
+-        let host = Arc::clone(&self.host_tool_admission);
++        let host = self.host_tool_admission.clone().unwrap_or_else(|| {
++            Arc::new(StandaloneToolAdmissionPort::new(&self.tool_runtime_epoch))
++        });
+         let context = ToolAdmissionContext::direct(
+             owner_id,
+             principal_id,
+@@ -2128,13 +2133,6 @@
+         });
+ 
+         let tool_runtime_epoch = Uuid::new_v4().to_string();
+-        let host_tool_admission: Arc<
+-            dyn crate::uar::runtime::tool_admission::HostToolAdmissionPort,
+-        > = Arc::new(
+-            crate::uar::runtime::tool_admission::StandaloneToolAdmissionPort::new(
+-                &tool_runtime_epoch,
+-            ),
+-        );
+         let approvals = ApprovalBroker::new(persistence.clone(), tool_runtime_epoch.clone());
+         let run_history = RunHistoryWriter::start(&persistence);
+         let (run_admission_generation, _) = watch::channel(0);
+@@ -2157,7 +2155,7 @@
+             mcp_environment: None,
+             mcp_auth_revision: Uuid::new_v4(),
+             tool_runtime_epoch,
+-            host_tool_admission,
++            host_tool_admission: None,
+             sessions,
+             skills,
+             vector_matcher,
+@@ -2935,11 +2933,8 @@
+     /// Replace standalone admission with a host-owned paired adapter before
+     /// this manager accepts runs.
+     #[must_use]
+-    pub fn with_host_tool_admission(
+-        mut self,
+-        admission: Arc<dyn crate::uar::runtime::tool_admission::HostToolAdmissionPort>,
+-    ) -> Self {
+-        self.host_tool_admission = admission;
++    pub fn with_host_tool_admission(mut self, admission: Arc<dyn HostToolAdmissionPort>) -> Self {
++        self.host_tool_admission = Some(admission);
+         self
+     }
+ 
+@@ -5660,6 +5655,9 @@
+                         || binding.team_attempt.is_some()
+                         || binding.team_instructions.is_some()
+                 });
++        // Record ingress ownership before the manager captures the ordinary root MCP catalog.
++        let has_request_tool_resources =
++            request.mcp_resources.is_some() || request.run_credentials.is_some();
+         let plan = crate::uar::runtime::turn::TurnAssemblyPlan::for_request(&request);
+         let harness_config = match &inherited {
+             Some(bindings) => bindings.harness.clone(),
+@@ -7075,8 +7073,41 @@
+             || run_id.clone(),
+             |bindings| bindings.thread.root_run_id.clone(),
+         );
+-        let host_tool_admission =
+-            host_tool_admission.unwrap_or_else(|| Arc::clone(&self.host_tool_admission));
++        let host_override = host_tool_admission.or_else(|| self.host_tool_admission.clone());
++        let standalone_delegation = host_override.is_none()
++            && !checkpoint_has_host_resources
++            && !has_request_tool_resources
++            && a2a_delegation.is_none();
++        let host_tool_admission = host_override.unwrap_or_else(|| {
++            let governed_local_child = inherited.as_ref().filter(|bindings| {
++                bindings.standalone_tool_admission
++                    && bindings.thread.root_run_id != run_id
++                    && bindings.thread.remote.is_none()
++                    && self.governance_engine.is_some()
++                    && self.governance_gate.as_ref().is_some_and(|gate| {
++                        // The server seals launch-token presence into the governance posture
++                        // before opening ingress. A supervised sidecar stays host-owned.
++                        let posture = gate.snapshot();
++                        posture.phase == GovernanceRuntimePhase::On
++                            && !posture.reasons.iter().any(|reason| {
++                                matches!(
++                                    reason,
++                                    GovernanceStatusReason::InitializationIncomplete
++                                        | GovernanceStatusReason::HostTokenRequired
++                                )
++                            })
++                    })
++            });
++            let adapter = match governed_local_child {
++                Some(bindings) => StandaloneToolAdmissionPort::for_governed_child(
++                    &self.tool_runtime_epoch,
++                    &bindings.thread,
++                    run_id.clone(),
++                ),
++                None => StandaloneToolAdmissionPort::new(&self.tool_runtime_epoch),
++            };
++            Arc::new(adapter)
++        });
+         let governance_policy_revision = match &self.governance_engine {
+             Some(engine) => engine.policy_revision().await,
+             None => "cedar:unavailable".to_string(),
+@@ -9565,6 +9596,7 @@
+             verified_owner.clone().filter(|_| !child_run).map(|owner| {
+                 Arc::new(crate::uar::runtime::turn::bindings::RunDelegationBindings {
+                     secret_scrubber: emitter.secret_scrubber.clone(),
++                    standalone_tool_admission: standalone_delegation,
+                     collaboration_binding: collaboration_binding.clone(),
+                     instance_binding: instance_binding.clone(),
+                     owner,
+--- a/src/uar/runtime/thread/kernel.rs
++++ b/src/uar/runtime/thread/kernel.rs
+@@ -611,6 +611,7 @@
+         let cancellation = turn.cancellation.child_token();
+         models.bind_child(&run_id, cancellation.clone())?;
+         let bindings = InheritedRunBindings {
++            standalone_tool_admission: self.resources.standalone_tool_admission,
+             collaboration_binding: self.resources.collaboration_binding.clone(),
+             instance_binding: self.resources.instance_binding.clone(),
+             policy: turn.policy,
+--- a/src/uar/runtime/tool_admission/standalone.rs
++++ b/src/uar/runtime/tool_admission/standalone.rs
+@@ -15,9 +15,35 @@
+ 
+ /// UAR remains fully usable without The Boss while routing every execution
+ /// through the same exact-invocation seam.
+-#[derive(Debug)]
+ pub struct StandaloneToolAdmissionPort {
+     binding: HostAdmissionBinding,
++    child: Option<LocalChildBinding>,
++}
++
++impl std::fmt::Debug for StandaloneToolAdmissionPort {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("StandaloneToolAdmissionPort")
++            .field("binding", &self.binding)
++            .field("child_scoped", &self.child.is_some())
++            .finish()
++    }
++}
++
++struct LocalChildBinding {
++    root_run_id: String,
++    executing_run_id: String,
++    owner_id: String,
++    principal_id: String,
++}
++
++impl LocalChildBinding {
++    fn matches(&self, invocation: &PreparedToolInvocation) -> bool {
++        invocation.execution_kind == ToolExecutionKind::HostMcp
++            && invocation.root_run_id == self.root_run_id
++            && invocation.executing_run_id == self.executing_run_id
++            && invocation.owner_id == self.owner_id
++            && invocation.principal_id == self.principal_id
++    }
+ }
+ 
+ impl StandaloneToolAdmissionPort {
+@@ -28,7 +54,24 @@
+                 version: TOOL_ADMISSION_PROTOCOL_VERSION,
+                 host_epoch: format!("standalone:{runtime_epoch}"),
+             },
++            child: None,
+         }
++    }
++
++    /// Capture the verified local child identity. The runtime still rechecks Cedar at claim time.
++    pub(in crate::uar::runtime) fn for_governed_child(
++        runtime_epoch: &str,
++        thread: &crate::uar::runtime::thread::AgentThread,
++        executing_run_id: String,
++    ) -> Self {
++        let mut port = Self::new(runtime_epoch);
++        port.child = Some(LocalChildBinding {
++            root_run_id: thread.root_run_id.clone(),
++            executing_run_id,
++            owner_id: thread.owner_id.clone(),
++            principal_id: thread.artifact_id.clone(),
++        });
++        port
+     }
+ }
+ 
+@@ -46,6 +89,10 @@
+             invocation.version == self.binding.version
+                 && invocation.host_epoch == self.binding.host_epoch,
+             "Tool invocation belongs to another host admission binding"
++        );
++        anyhow::ensure!(
++            self.child.as_ref().is_none_or(|child| child.matches(&invocation)),
++            "Tool invocation belongs to another local child"
+         );
+         let mut action_display = serde_json::json!({
+             "operation": invocation.provider_tool_name,
+@@ -126,10 +173,20 @@
+     ) -> anyhow::Result<HostAdmissionReceipt> {
+         let invocation = admitted.prepared.as_ref();
+         invocation.validate_authority_envelope()?;
++        let within_scope = match &self.child {
++            Some(child) => {
++                child.matches(invocation)
++                    && matches!(
++                        admitted.local_disposition,
++                        LocalAdmissionDisposition::Allowed | LocalAdmissionDisposition::Approved
++                    )
++            }
++            None => invocation.root_run_id == invocation.executing_run_id,
++        };
+         anyhow::ensure!(
+             invocation.version == self.binding.version
+                 && invocation.host_epoch == self.binding.host_epoch
+-                && invocation.root_run_id == invocation.executing_run_id
++                && within_scope
+                 && admitted.host_receipt.invocation_id == invocation.invocation_id
+                 && admitted.host_receipt.version == invocation.version
+                 && admitted.host_receipt.execution_kind == invocation.execution_kind
+@@ -137,7 +194,7 @@
+                 && admitted.host_receipt.host_epoch == invocation.host_epoch
+                 && admitted.host_receipt.authority_revision == invocation.authority_revision
+                 && !admitted.host_receipt.managed_mcp_metadata,
+-            "Standalone claim is not a constrained local root invocation"
++            "Standalone claim does not match its constrained local invocation"
+         );
+         Ok(admitted.host_receipt.clone())
+     }
+--- a/src/uar/runtime/turn/bindings.rs
++++ b/src/uar/runtime/turn/bindings.rs
+@@ -80,6 +80,7 @@
+ /// Host-only child inputs. The manager must not resolve replacements from its
+ /// global registries when any inherited binding is unavailable.
+ pub(crate) struct InheritedRunBindings {
++    pub(crate) standalone_tool_admission: bool,
+     pub(crate) collaboration_binding: Option<super::CollaborationRunBinding>,
+     pub(crate) instance_binding: Option<crate::uar::runtime::instance::InstanceEpochBinding>,
+     pub(crate) policy: Arc<ThreadPolicy>,
+@@ -100,6 +101,8 @@
+ /// clients. The run index holds only a weak reference to this capture.
+ pub(crate) struct RunDelegationBindings {
+     pub(crate) secret_scrubber: super::host::RunSecretScrubber,
++    /// The live root used default admission and no request-owned tool or host resources.
++    pub(crate) standalone_tool_admission: bool,
+     pub(crate) collaboration_binding: Option<super::CollaborationRunBinding>,
+     pub(crate) instance_binding: Option<crate::uar::runtime::instance::InstanceEpochBinding>,
+     pub(crate) owner: crate::uar::runtime::actor::messages::ActorOwner,

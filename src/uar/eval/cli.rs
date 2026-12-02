@@ -10,12 +10,12 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::config::{AppConfig, EvalAction};
+use crate::config::{AppConfig, EvalAction, SkillQualityArgs};
 use crate::llm::orchestrator::Orchestrator;
 use crate::llm::{Message, MessageContent, MessageRole};
 use crate::mcp::registry::McpRegistry;
 use crate::uar::eval::{
-    CompletionProvider, Runner, ScoreSummary, build_scorers, compare, load_baseline, load_suite,
+    CompletionProvider, Runner, ScoreSummary, build_scorers, compare, load_baseline,
     save_baseline, save_results, summarize,
 };
 use crate::uar::runtime::native_skill::NativeSkillRegistry;
@@ -62,10 +62,19 @@ fn print_summary(summary: &ScoreSummary) {
     }
 }
 
+/// Compare local skill-quality evidence before telemetry or configuration startup.
+pub fn run_skill_quality(args: &SkillQualityArgs) -> u8 {
+    super::skill_quality::run(args).unwrap_or_else(|error| {
+        eprintln!("eval skill-quality: {error:#}");
+        2
+    })
+}
+
 /// Execute an `eval` subcommand. Returns a process exit code (0 ok, 1 regression,
 /// 2 usage/IO error). Never panics.
 pub async fn run_eval(config: &AppConfig, action: &EvalAction) -> i32 {
     match action {
+        EvalAction::SkillQuality(args) => i32::from(run_skill_quality(args)),
         EvalAction::Run {
             suite,
             threshold,
@@ -108,7 +117,7 @@ async fn run_suite(
         );
         return 2;
     };
-    let suite_obj = match load_suite(&path) {
+    let target = match super::runner::load_target(&path) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("eval: {e}");
@@ -116,6 +125,11 @@ async fn run_suite(
         }
     };
 
+    if target.governed() {
+        return run_governed(&path, Path::new(results_dir), threshold, require_baseline, update_baseline).await;
+    }
+
+    let suite_obj = target.suite;
     let dir = Path::new(results_dir);
     // Load the baseline up front and, under `--require-baseline` (a non-seeding
     // run), fail fast *before* any model call when it is absent — so a CI gate
@@ -225,6 +239,42 @@ async fn run_suite(
         1
     } else {
         0
+    }
+}
+
+/// Detect the governed target before application configuration or telemetry.
+/// Direct paths which declare the typed target use the same frozen-byte gate.
+pub async fn try_governed(action: &EvalAction) -> Option<i32> {
+    let EvalAction::Run {suite,threshold,results_dir,update_baseline,require_baseline} = action else { return None };
+    let named=super::governed::selected(suite) || Path::new(suite).file_stem()
+        .and_then(|s| s.to_str()).is_some_and(super::governed::selected);
+    let Some(path)=resolve_suite_path(suite) else {
+        if named { eprintln!("eval: governed_suite_missing"); return Some(2); }
+        return None;
+    };
+    if !named && !super::runner::load_target(&path).is_ok_and(|t| t.governed()) { return None; }
+    Some(run_governed(&path, Path::new(results_dir), *threshold, *require_baseline, *update_baseline).await)
+}
+
+async fn run_governed(path: &Path, results_dir: &Path, threshold: f32, require_baseline: bool, update_baseline: bool) -> i32 {
+    if update_baseline {
+        eprintln!("eval: governed_baseline_seeding_forbidden");
+        return 2;
+    }
+    if !require_baseline {
+        eprintln!("eval: governed_require_baseline_missing");
+        return 2;
+    }
+    match super::governed::strict::execute(path,results_dir,threshold).await {
+        Ok(code) => code,
+        Err(error) => {
+            // IO and schema parsers may carry arbitrary input bytes. Expose
+            // the controlled diagnosis at the application boundary.
+            let reason=error.chain().map(ToString::to_string).find(|message|
+                message.starts_with("governed_") || message.starts_with("UAR_GOVERNED_"));
+            eprintln!("eval: {}", reason.as_deref().unwrap_or("governed_collection_unavailable"));
+            2
+        }
     }
 }
 

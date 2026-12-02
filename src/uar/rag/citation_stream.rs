@@ -77,7 +77,7 @@ impl CitationStream {
                     document_id: m.chunk.document_id.clone(),
                     knowledge_base_id: Some(m.chunk.kb_id.clone()),
                     document_name,
-                    relevance_score: m.score,
+                    relevance_score: Some(m.score),
                     snippet: truncate_snippet(&m.chunk.content),
                 }
             })
@@ -108,7 +108,7 @@ impl CitationStream {
                 document_id: c.document_id.clone(),
                 knowledge_base_id: None,
                 document_name: c.document_name.clone(),
-                relevance_score: c.relevance_score,
+                relevance_score: Some(c.relevance_score),
                 snippet: truncate_snippet(&c.snippet),
             })
             .collect();

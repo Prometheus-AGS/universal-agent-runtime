@@ -1,0 +1,65 @@
+diff --git a/scripts/behaviors/support/runtime-harness-parent-b4-graph-native-case.mjs b/scripts/behaviors/support/runtime-harness-parent-b4-graph-native-case.mjs
+--- a/scripts/behaviors/support/runtime-harness-parent-b4-graph-native-case.mjs
++++ b/scripts/behaviors/support/runtime-harness-parent-b4-graph-native-case.mjs
+@@ -637,6 +637,45 @@
+   }, signal);
+ }
+ 
++// GRAPH-06 owns this dedicated loopback instance and its disposable store.
++async function enableOwnedGraphResumeGovernance(runtime, signal) {
++  const base = runtime.runtime;
++  assert.ok(base instanceof URL && base.protocol === 'http:' && base.hostname === '127.0.0.1'
++    && base.port && base.pathname === '/' && !base.username && !base.password && !base.search && !base.hash,
++  'Graph resume governance requires its direct private runtime');
++  const key = 'governance.enabled';
++  const setting = new URL(`/api/uar/settings/${key}`, base);
++  const request = { signal, redirect: 'error', credentials: 'omit', cache: 'no-store',
++    headers: { Accept: 'application/json' } };
++  const current = await fetch(setting, request);
++  assert.equal(current.status, 200, 'Graph resume governance setting was not readable');
++  const previous = await current.json();
++  assert.equal(previous.key, key, 'Graph resume governance read a different setting');
++  assert.match(previous.revision ?? '', /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/, 'Graph resume governance has no settings revision');
++  const updated = await fetch(setting, { ...request, method: 'PUT',
++    headers: { ...request.headers, 'Content-Type': 'application/json' },
++    body: JSON.stringify({ value: true, expected_revision: previous.revision }) });
++  assert.equal(updated.status, 200, 'Graph resume governance update did not commit');
++  const result = await updated.json();
++  assert.deepEqual([result.status, result.key, result.namespace, result.setting?.key,
++    result.setting?.saved, result.setting?.effective, result.setting?.application_status],
++  ['updated', key, 'governance', key, true, true, 'effective'], 'Graph resume governance was not saved and applied');
++  assert.match(result.setting?.revision ?? '', /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z$/, 'Graph resume governance update has no settings revision');
++  assert.notEqual(result.setting.revision, previous.revision, 'Graph resume governance revision did not advance');
++
++  const statusUrl = new URL('/api/uar/settings/governance/status', base);
++  const readBoot = async () => {
++    const response = await fetch(statusUrl, request);
++    assert.equal(response.status, 200, 'Graph resume governance status was not readable');
++    const status = await response.json();
++    assert.deepEqual([status.phase, status.effective_state, status.effective_enabled, status.jwt_required],
++      ['on', 'on', true, false], 'Graph resume requires governance On in its existing local authority context');
++    assert.match(status.boot_instance_id ?? '', /^[a-f0-9-]{36}$/, 'Graph resume governance has no boot identity');
++    return status.boot_instance_id;
++  };
++  return { readBoot, boot: await readBoot() };
++}
++
+ async function runOwnedGraphResume({ selection, candidatePath, identityPath, workspaceId, signal }) {
+   const input = `B4 resume registered graph ${randomUUID()}`;
+   const answer = `The owned effect completed ${randomUUID()}.`;
+@@ -686,6 +725,7 @@
+       embeddedSurreal: true, signal, toolPolicy: graphDenialPolicySource('graph-owner', peer.qualifiedTool),
+       config: { ...ownedProviderConfig(provider.baseUrl, destination), server: { mcp_shared_transports_enabled: true } },
+     });
++    const governance = await enableOwnedGraphResumeGovernance(runtime, signal);
+     await assertOwnedModel(runtime.base, workspaceId, provider.baseUrl, signal, destination);
+     await registerToolPeer(runtime.base, workspaceId, peer, signal);
+     await installGraphToolFixture(runtime, workspaceId, peer, signal, {
+@@ -707,6 +747,7 @@
+       && !source.snapshot.events.some(row => row.data?.graph?.node_id === 'deliver-answer'),
+     'Original graph did not stop after the effect and before delivery');
+     await runtime.restartUar();
++    assert.notEqual(await governance.readBoot(), governance.boot, 'Graph resume governance did not load on a new runtime boot');
+     await assertOwnedModel(runtime.base, workspaceId, provider.baseUrl, signal, destination);
+     const catalogRules = await editOwnedGraphResumeRule(scope);
+     const reopened = await readOwnedGraphCheckpoint(sourceScope);

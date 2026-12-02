@@ -63,6 +63,7 @@ impl PersistedAgentThread {
             ),
         };
         let lifecycle = AgentLifecycle {
+            graph: None,
             root_thread_id: thread.root_thread_id.clone(),
             parent_thread_id: parent.thread.thread_id.clone(),
             child_thread_id: thread.thread_id.clone(),

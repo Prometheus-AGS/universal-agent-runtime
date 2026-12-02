@@ -1,5 +1,7 @@
 # Proposed document schemas
 
+> **Current authority:** [Agent delegation](https://prometheus-ags.github.io/universal-agent-runtime/docs/architecture/delegation)
+
 Status: **official Draft Specification 0.1.0-draft.1**, design approved; runtime conformance is not claimed. These JSON Schema 2020-12 files are documentation artifacts, outside runtime generation/import paths. Their HTTPS `$id` values are stable identifiers for offline registration, not a claim that a schema hosting service is deployed. Resolve the complete local schema set without network retrieval.
 
 | Schema | Instance |

@@ -4,6 +4,14 @@ All notable changes to Universal Agent Runtime are documented here. UAR follows
 Semantic Versioning for Stable HTTP, event, configuration, and artifact
 contracts identified in the product support matrix.
 
+## 1.4.0-rc.7 — combined release candidate
+
+- A registered-agent graph can resume a pending answer under its original rules after a graceful restart. Intel macOS and Linux amd64 each delivered the answer once and preserved the child's one completed tool effect on `a160bc49`. Its tree matches the checkpoint merge `7400f7f9`. [PR #558](https://github.com/Prometheus-AGS/universal-agent-runtime/pull/558)
+- On a standalone loopback PostgreSQL runtime, changing a YAML-owned provider default updates the route for the next inherited turn. Rejected YAML or failed provider activation keeps the previous route active and displays a warning in Settings.
+- An ordinary user can select a verified route in conversation configuration. Provider verification preserves namespaced model IDs such as Groq's `openai/gpt-oss-120b`. When host policy denies every tool, a verified text-only model can serve the turn with zero tools.
+- Other source changes since RC.6 cover routing and context budgets, A2A cancellation and replay, MCP and skill permissions, knowledge access, and evaluation tooling. PostgreSQL and SurrealDB have additive schema changes for durable recovery.
+- The versioned GitHub release is the distribution record for package checksums, container digests and installed outcomes. Historical checkpoint and Intel installation results are listed against their original source and package identities. [RC.7 usage, migrations and evidence](docs/releases/v1.4.0-rc.7.md)
+
 ## 1.4.0-rc.4 — qualified Linux amd64 API prerelease
 
 - Qualified the UAR APIs behind a trusted host or gateway, including owned restart and recovery, independent MCP and A2A, document extraction and terminal behavior.

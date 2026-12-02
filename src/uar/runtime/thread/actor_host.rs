@@ -22,7 +22,10 @@ use super::{AgentThread, AgentThreadResult};
 #[derive(Clone)]
 pub(crate) struct ActorRootBinding {
     pub(crate) record: PersistedAgentThread,
+    /// Exact persisted conversation captured by the owner-qualified A2A admission.
+    pub(crate) a2a_session: Option<crate::session::Session>,
     pub(crate) artifacts: Option<super::artifacts::RunArtifactCollector>,
+    pub(crate) graph_terminal: Arc<std::sync::OnceLock<Arc<super::super::manager::GraphTerminal>>>,
     pub(crate) graph_tools:
         Arc<std::sync::OnceLock<Arc<crate::uar::runtime::graph::tools::GraphToolHost>>>,
     pub(crate) sandbox: Arc<
@@ -116,7 +119,8 @@ pub(crate) struct ActorThreadSession {
     owned_root: Arc<tokio::sync::Mutex<Option<ActorRootBinding>>>,
     remote_constraints: Option<RemoteRootConstraints>,
     instance: Option<InstanceRootConstraints>,
-    a2a_context: Option<Vec<crate::llm::Message>>,
+    /// Outer option distinguishes a fresh A2A context from other actor roots.
+    a2a_context: Option<Option<crate::session::Session>>,
     #[cfg(test)]
     lose_next_persist_ack: bool,
 }
@@ -199,7 +203,7 @@ impl ActorThreadSession {
         }
     }
 
-    pub(crate) fn with_a2a_context(mut self, history: Option<Vec<crate::llm::Message>>) -> Self {
+    pub(crate) fn with_a2a_context(mut self, history: Option<Option<crate::session::Session>>) -> Self {
         self.a2a_context = history;
         self
     }
@@ -254,7 +258,7 @@ impl ActorThreadSession {
         artifacts: Option<super::artifacts::RunArtifactCollector>,
         credential_capture: AuthenticatedCredentialCapture,
     ) -> anyhow::Result<PersistedAgentThread> {
-        self.execute_named_with_client_tools(content, run_id, artifacts, credential_capture, None)
+        self.execute_named_with_client_tools(content, run_id, artifacts, credential_capture, None, None)
             .await
     }
 
@@ -265,7 +269,9 @@ impl ActorThreadSession {
         artifacts: Option<super::artifacts::RunArtifactCollector>,
         credential_capture: AuthenticatedCredentialCapture,
         client_tools: Option<crate::uar::runtime::turn::client_tools::ClientToolInput>,
+        dispatch: Option<crate::uar::api::a2a::durable::A2aDispatchAttempt>,
     ) -> anyhow::Result<PersistedAgentThread> {
+        if let Some(attempt) = dispatch { self.claim_a2a_dispatch(&run_id, attempt).await?; }
         if client_tools.is_some() && self.instance.is_none() {
             // A caller handoff releases the previous root. A warm mailbox must
             // not turn its old artifact into authority for the next root.
@@ -303,8 +309,8 @@ impl ActorThreadSession {
             None => RunExecutionRequest::new(self.artifact.clone(), content)
                 .with_verified_owner(self.owner.clone()),
         };
-        if let Some(history) = self.a2a_context.take() {
-            request.host_history = Some(history);
+        if let Some(saved) = &self.a2a_context {
+            request.host_history = Some(saved.as_ref().map(crate::session::Session::messages).unwrap_or_default());
         }
         request = request.with_credential_capture(Some(credential_capture));
         request.client_tools = client_tools;
@@ -357,6 +363,30 @@ impl ActorThreadSession {
         }
         request.session_id = Some(self.session_id.clone());
         self.execute_request(request, run_id, None, artifacts).await
+    }
+
+    /// No root, model, tool or child can start for this envelope without the
+    /// exact admission transition. A previous claim cannot be replayed.
+    async fn claim_a2a_dispatch(
+        &self, run_id: &str, attempt: crate::uar::api::a2a::durable::A2aDispatchAttempt,
+    ) -> anyhow::Result<()> {
+        use crate::uar::api::a2a::durable::{A2aBinding, A2aDispatch};
+        let owner = self.owner.session_owner_key()?;
+        let before = self.persistence.load_a2a_binding(&owner, &self.artifact.id, &attempt.task_id)
+            .await?.ok_or_else(|| anyhow::anyhow!("a2a_dispatch_missing"))?;
+        let context = A2aBinding::storage_key_for(&owner, &self.artifact.id, &before.context_id);
+        anyhow::ensure!(!before.legacy && !before.cancellation_requested && before.run_id == run_id
+            && before.request_digest == attempt.digest && before.unclaimed()
+            && self.session_id == format!("a2a-context-{context}"), "a2a_dispatch_unavailable");
+        let mut after = before.clone();
+        after.revision = before.revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("A2A revision exhausted"))?;
+        let initial = after.initial_admission.as_mut().ok_or_else(|| anyhow::anyhow!("a2a_dispatch_missing"))?;
+        initial.dispatch = A2aDispatch::Claimed { attempt_id: attempt.attempt_id };
+        after.process_id = attempt.process_id;
+        after.runtime_epoch = Some(self.manager.runtime_epoch().to_owned());
+        anyhow::ensure!(self.persistence.compare_and_swap_a2a_binding(&before, &after).await?, "a2a_dispatch_lost");
+        self.manager.notify_committed_work();
+        Ok(())
     }
 
     /// Reuse the owned root lifecycle for a graph request without discarding
@@ -432,8 +462,10 @@ impl ActorThreadSession {
             .context("actor_root_registration_failed")?;
         let root = ActorRootBinding {
             record,
+            a2a_session: self.a2a_context.take().flatten(),
             artifacts,
             persistence: Arc::clone(&self.persistence),
+            graph_terminal: Arc::new(std::sync::OnceLock::new()),
             graph_tools: Arc::new(std::sync::OnceLock::new()),
             sandbox: Arc::new(std::sync::OnceLock::new()),
             terminal: Arc::new(std::sync::OnceLock::new()),
@@ -455,12 +487,30 @@ impl ActorThreadSession {
         if let Some(prepared) = prepared {
             let _ = prepared.send(());
         }
-        let mut result = completion
+        let result = completion
             .await
             .unwrap_or_else(|_| AgentThreadResult::Failed {
                 code: "kernel_completion_closed".into(),
                 message: "Run ended without a terminal completion record".into(),
             });
+        let outcome = self.finish_root_turn(&root, result, instance_binding.as_ref(), team_binding.as_ref()).await;
+        if let Some(terminal) = root.graph_terminal.get() {
+            self.manager.release_graph_terminal(
+                &run_id, terminal,
+                outcome.as_ref().ok().and_then(|stored| stored.thread.result.as_ref()),
+                outcome.is_err(),
+            ).await;
+        }
+        outcome
+    }
+
+    async fn finish_root_turn(
+        &mut self,
+        root: &ActorRootBinding,
+        mut result: AgentThreadResult,
+        instance_binding: Option<&crate::uar::runtime::instance::InstanceEpochBinding>,
+        team_binding: Option<&crate::uar::runtime::turn::CollaborationRunBinding>,
+    ) -> anyhow::Result<PersistedAgentThread> {
         if let Err(error) = root.finish().await {
             tracing::error!(%error, "Actor root retains unresolved child cleanup");
             result = AgentThreadResult::Failed {
@@ -470,7 +520,7 @@ impl ActorThreadSession {
         } else {
             self.owned_root.lock().await.take();
         }
-        if let Err(error) = self.persist_a2a_outputs(&root).await {
+        if let Err(error) = self.persist_a2a_outputs(root).await {
             tracing::error!(%error, "A2A output persistence is unconfirmed");
             if !matches!(&result, AgentThreadResult::Failed { code, .. } if code == "thread_cleanup_unconfirmed")
             {
@@ -488,13 +538,15 @@ impl ActorThreadSession {
                 .await
         {
             tracing::error!(%error, "Logical instance conversation persistence is unconfirmed");
-            result = AgentThreadResult::Failed {
-                code: "session_persistence_unconfirmed".into(),
-                message: "Conversation history could not be confirmed in storage".into(),
-            };
+            if !matches!(&result, AgentThreadResult::Failed { code, .. } if code == "thread_cleanup_unconfirmed") {
+                result = AgentThreadResult::Failed {
+                    code: "session_persistence_unconfirmed".into(),
+                    message: "Conversation history could not be confirmed in storage".into(),
+                };
+            }
         }
         if matches!(result, AgentThreadResult::Completed { .. }) {
-            if let Some(binding) = &team_binding {
+            if let Some(binding) = team_binding {
                 if let Some(control) = binding
                     .team_yield
                     .lock()
@@ -512,7 +564,7 @@ impl ActorThreadSession {
             .thread
             .clone();
         next.finish_turn(result)?;
-        if let Some(binding) = &instance_binding {
+        if let Some(binding) = instance_binding {
             binding
                 .revalidate()
                 .await
@@ -565,11 +617,10 @@ impl ActorThreadSession {
         } else {
             Vec::new()
         };
-        if artifacts.is_empty() {
-            return Ok(());
-        }
+        if artifacts.is_empty() && before.contract.is_none() { return Ok(()); }
         loop {
             let mut after = before.clone();
+            after.retain_governed_usage(&self.manager)?;
             after.revision = after
                 .revision
                 .checked_add(1)

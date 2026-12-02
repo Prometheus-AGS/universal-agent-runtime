@@ -157,15 +157,7 @@ pub(crate) fn compiler_agent() -> AgentArtifact {
 }
 
 pub(crate) fn orchestrator_graph() -> crate::uar::runtime::graph::AgentGraph {
-    use crate::uar::runtime::graph::{AgentGraph, AgentNode, RouterNode};
-    use crate::uar::runtime::thread::spawn::HistoryForkMode;
-
-    AgentGraph::builder("router")
-        .add_node(RouterNode::for_registered_agents("router"))
-        .add_node(AgentNode::selected_local("selected-agent")
-            .with_history_fork(HistoryForkMode::Full))
-        .add_edge("router", "selected-agent")
-        .build()
+    crate::uar::runtime::graph::AgentGraph::registered_agent_delivery()
 }
 
 /// Seeds built-in agents into the persistence layer at startup.

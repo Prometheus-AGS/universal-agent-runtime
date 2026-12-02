@@ -1,10 +1,11 @@
 //! Model clients resolved once by the trusted run host. Reusing this snapshot
 //! never re-reads provider credentials, environment variables, or routing state.
 
-use std::sync::Arc;
+use std::{collections::{BTreeMap, BTreeSet}, sync::Arc};
 use tokio::sync::RwLock;
 
 use crate::config::{FailoverConfig, LlmConfig};
+use crate::llm::task_classifier::{ModeledAttemptRole, RoutingDestination};
 use crate::llm::{LlmDriver, Orchestrator, ProviderHealthMonitor};
 use crate::mcp::registry::McpRegistry;
 use crate::uar::runtime::native_skill::NativeSkillRegistry;
@@ -79,6 +80,7 @@ pub(crate) fn validate_effective_binding_artifact(
 /// Host-only child inputs. The manager must not resolve replacements from its
 /// global registries when any inherited binding is unavailable.
 pub(crate) struct InheritedRunBindings {
+    pub(crate) standalone_tool_admission: bool,
     pub(crate) collaboration_binding: Option<super::CollaborationRunBinding>,
     pub(crate) instance_binding: Option<crate::uar::runtime::instance::InstanceEpochBinding>,
     pub(crate) policy: Arc<ThreadPolicy>,
@@ -99,6 +101,8 @@ pub(crate) struct InheritedRunBindings {
 /// clients. The run index holds only a weak reference to this capture.
 pub(crate) struct RunDelegationBindings {
     pub(crate) secret_scrubber: super::host::RunSecretScrubber,
+    /// The live root used default admission and no request-owned tool or host resources.
+    pub(crate) standalone_tool_admission: bool,
     pub(crate) collaboration_binding: Option<super::CollaborationRunBinding>,
     pub(crate) instance_binding: Option<crate::uar::runtime::instance::InstanceEpochBinding>,
     pub(crate) owner: crate::uar::runtime::actor::messages::ActorOwner,
@@ -196,6 +200,9 @@ impl RunSkillBindings {
 
 #[derive(Clone)]
 struct BoundModel {
+    routing: RoutingDestination,
+    protocol: String,
+    host_provider_kind: Option<String>,
     model: String,
     pricing_model: String,
     grant: CredentialGrant,
@@ -209,11 +216,17 @@ struct BoundModel {
 impl BoundModel {
     fn capture(
         model: String,
+        routing: RoutingDestination,
+        protocol: String,
+        host_provider_kind: Option<String>,
         driver: Arc<dyn LlmDriver>,
         credential: CredentialSourceDecision,
     ) -> Self {
         let (provider, _) = crate::llm::registry::split_model_string_pub(&model);
         Self {
+            routing,
+            protocol,
+            host_provider_kind,
             pricing_model: model.clone(),
             model,
             driver,
@@ -227,8 +240,99 @@ impl BoundModel {
     }
 }
 
+pub(crate) struct RoutingClassifier {
+    request: crate::llm::LlmRequest,
+    driver: Arc<dyn LlmDriver>,
+    budget: crate::uar::runtime::cost_budget::ModelCallBudget,
+    revision: String,
+    fingerprint: String,
+    result: tokio::sync::OnceCell<Option<crate::llm::task_classifier::TaskClass>>,
+}
+
+impl RoutingClassifier {
+    pub(crate) fn new(request: crate::llm::LlmRequest, driver: Arc<dyn LlmDriver>,
+        budget: crate::uar::runtime::cost_budget::ModelCallBudget, revision: String, fingerprint: String) -> Self {
+        Self { request, driver, budget, revision, fingerprint, result: Default::default() }
+    }
+
+    pub(crate) fn project_input(&mut self, scrubber: &super::host::RunSecretScrubber) -> anyhow::Result<()> {
+        for message in &mut self.request.messages {
+            scrubber.project_canonical_message_json(message)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn classify(&self) -> Option<crate::llm::task_classifier::TaskClass> {
+        use futures::StreamExt;
+        *self.result.get_or_init(|| async {
+            let mut stream = self.driver.stream(self.request.clone()).await.ok()?;
+            let mut answer = String::new();
+            let mut valid = true;
+            let mut complete = false;
+            while let Some(event) = stream.next().await {
+                use crate::normalized::NormalizedEvent as Event;
+                match event {
+                    Ok(Event::MessageDelta { text }) if !complete && answer.len().saturating_add(text.len()) <= 256 => answer.push_str(&text),
+                    Ok(Event::StreamStart { .. } | Event::Usage { .. } | Event::ThinkingDelta { .. } | Event::ReasoningDelta { .. }) => {}
+                    Ok(Event::Custom { source, event_name, .. }) if (source == "uar.request" && event_name == "budget_receipt")
+                        || crate::llm::liter_driver::is_served_model_event(&source, &event_name) => {}
+                    Ok(Event::Done) if !complete => complete = true,
+                    _ => valid = false,
+                }
+            }
+            let class = (complete && valid).then(|| crate::llm::task_classifier::parse_classification(&answer)).flatten();
+            if let Some(class) = class {
+                self.budget.remember_classification(class, &self.revision, &self.fingerprint);
+            }
+            tracing::info!(revision = %self.revision, connection_fingerprint = %self.fingerprint, ?class, "Governed task classification");
+            class
+        }).await
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct InitialRootRanking {
+    pub(crate) registry: Arc<crate::llm::ProviderRegistry>,
+    pub(crate) requirements: crate::llm::router::RouteRequirements,
+    pub(crate) preferred: String,
+    pub(crate) class: Option<crate::llm::task_classifier::TaskClass>,
+    pub(crate) fixture: Option<crate::llm::task_classifier::FixtureBenchmark>,
+    pub(crate) requested_output_cap: Option<u32>,
+    pub(crate) fallback_order: Vec<String>,
+    pub(crate) chosen: Arc<std::sync::OnceLock<String>>,
+    pub(crate) graph_choice: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) connections: BTreeMap<String, (LlmConfig, CredentialSourceDecision)>,
+}
+
+impl InitialRootRanking {
+    pub(crate) async fn choose(&self, eligible: &BTreeSet<String>, class: Option<crate::llm::task_classifier::TaskClass>) -> Option<String> {
+        let class = class.or(self.class);
+        let scores = self.fixture.as_ref().zip(class.and_then(|class| class.benchmark_dimension())).map(|(fixture, dimension)|
+            eligible.iter().filter_map(|model| {
+                let (config, decision) = self.connections.get(model)?;
+                Some((model.clone(), fixture.score_for(&RoutingDestination::captured(config, decision), dimension)?))
+            }).collect::<BTreeMap<_, _>>());
+        let model = crate::llm::ModelRouter::new(Arc::clone(&self.registry)).route_within(
+            &self.requirements, &self.preferred, eligible, class, scores.as_ref(),
+        ).await?;
+        let (config, decision) = self.connections.get(&model)?;
+        let destination = RoutingDestination::captured(config, decision);
+        let fixture = self.fixture.as_ref().filter(|_| scores.as_ref().is_some_and(|scores| scores.len() == eligible.len()));
+        tracing::info!(selected = %model, connection_fingerprint = %destination.connection_fingerprint, ?class,
+            benchmark_revision = fixture.map(|fixture| fixture.revision.as_str()),
+            benchmark_source_sha256 = fixture.map(|_| crate::llm::task_classifier::FIXTURE_BENCHMARK_SOURCE_SHA256),
+            "Selected authorized destination after complete first-request admission");
+        Some(model)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct RunModelBindings {
+    pub(crate) classifier: Option<Arc<RoutingClassifier>>,
+    pub(crate) preparations: Option<Arc<crate::llm::DestinationRequestPreparations>>,
+    pub(crate) initial_ranking: Option<Arc<InitialRootRanking>>,
+    root_alternatives: BTreeMap<String, BoundModel>,
+    primary_role: ModeledAttemptRole,
     config: LlmConfig,
     primary: BoundModel,
     fallbacks: Vec<BoundModel>,
@@ -241,6 +345,20 @@ pub(crate) struct RunModelBindings {
 }
 
 impl RunModelBindings {
+    /// The orchestrator owns retry admission. A governed transport must submit
+    /// at most once per reservation, preserving the outer retry policy.
+    pub(crate) fn transport_config<'a>(
+        config: &'a LlmConfig, budget: &crate::uar::runtime::cost_budget::ModelCallBudget,
+    ) -> std::borrow::Cow<'a, LlmConfig> {
+        if budget.has_modeled_limit() {
+            let mut transport = config.clone();
+            transport.max_retries = 0;
+            std::borrow::Cow::Owned(transport)
+        } else {
+            std::borrow::Cow::Borrowed(config)
+        }
+    }
+
     /// Capture at the root host after policy, routing, and credentials resolve.
     /// Child execution must reuse an authorized subset, never call this method.
     ///
@@ -288,22 +406,26 @@ impl RunModelBindings {
             config.thinking_budget = None;
             Some(selected)
         } else { None };
+        let transport = Self::transport_config(&config, &budget);
         let primary = match supplied_primary {
+            Some(_) if budget.has_modeled_limit() => return Err(crate::uar::runtime::cost_budget::BudgetFailureOrigin::ModeledUnavailable.into()),
             Some(_) if settings_only => anyhow::bail!("TEAM_ROUTE_PROFILE_MISMATCH"),
             Some(driver) => driver,
             None => match &selected_profile {
                 Some(profile) => {
-                    let mut client_config = crate::config::build_client_config(&config);
+                    let mut client_config = crate::config::build_client_config(&transport);
                     crate::llm::orchestrator::capture_client_config(&mut client_config, secret_scrubber);
                     Arc::new(crate::llm::LiterLlmDriver::from_endpoint_profile(
                         client_config, config.parallel_tool_calls, profile.clone(),
                     ).map_err(|_| anyhow::anyhow!("TEAM_PROFILE_UNSUPPORTED"))?) as Arc<dyn LlmDriver>
                 }
-                None => crate::llm::orchestrator::build_driver_captured(&config, secret_scrubber)?,
+                None => crate::llm::orchestrator::build_driver_captured(&transport, secret_scrubber)?,
             },
         };
         let primary_model = config.qualified_model_name();
-        let mut primary = BoundModel::capture(primary_model.clone(), primary, primary_decision);
+        let routing = RoutingDestination::captured(&config, &primary_decision);
+        let mut primary = BoundModel::capture(primary_model.clone(), routing, config.protocol.clone(),
+            config.host_provider_kind.clone(), primary, primary_decision);
         primary.endpoint_profile = selected_profile;
         if let Some(pricing_model) = &config.catalog_pricing_model {
             primary.pricing_model.clone_from(pricing_model);
@@ -328,11 +450,17 @@ impl RunModelBindings {
                     Some(endpoint_profiles.get(&fallback.model).cloned()
                         .ok_or_else(|| anyhow::anyhow!("TEAM_PROFILE_UNSUPPORTED"))?)
                 } else { None };
-                let (fallback_config, fallback_decision) = fallback_bindings
+                let (mut fallback_config, fallback_decision) = fallback_bindings
                     .get(&fallback.model)
                     .ok_or_else(|| anyhow::anyhow!("Fallback model lacks credential decision"))?
                     .clone();
+                if budget.has_modeled_limit() {
+                    fallback_config.max_retries = 0;
+                }
                 let fallback_pricing_model = fallback_config.catalog_pricing_model.clone();
+                let routing = RoutingDestination::captured(&fallback_config, &fallback_decision);
+                let protocol = fallback_config.protocol.clone();
+                let host_provider_kind = fallback_config.host_provider_kind.clone();
                 let driver = match (&fallback_profile, run_credentials) {
                     (Some(profile), _) => {
                         let mut fallback_config = fallback_config;
@@ -365,6 +493,9 @@ impl RunModelBindings {
                     Ok(driver) => {
                         let mut bound = BoundModel::capture(
                             fallback.model.clone(),
+                            routing,
+                            protocol,
+                            host_provider_kind,
                             driver,
                             fallback_decision,
                         );
@@ -388,6 +519,11 @@ impl RunModelBindings {
             .cloned()
             .collect();
         Ok(Self {
+            primary_role: ModeledAttemptRole::Root,
+            preparations: None,
+            initial_ranking: None,
+            classifier: None,
+            root_alternatives: BTreeMap::new(),
             config,
             primary,
             fallbacks,
@@ -399,14 +535,96 @@ impl RunModelBindings {
     }
 
     pub(crate) fn primary(&self) -> Arc<dyn LlmDriver> {
-        self.budget.bind(
-            self.primary.pricing_model.clone(),
+        self.budget.bind_destination(
+            self.primary.pricing_model.clone(), self.primary.routing.clone(), Some(self.primary_role),
             Arc::clone(&self.primary.driver),
         )
     }
 
     pub(crate) fn primary_model(&self) -> &str {
         &self.primary.model
+    }
+
+    pub(crate) fn primary_routing(&self) -> &RoutingDestination {
+        &self.primary.routing
+    }
+
+    pub(crate) fn routing(&self, model: &str) -> Option<&RoutingDestination> {
+        self.run_connection(model).map(|binding| &binding.routing)
+    }
+
+    fn run_connection(&self, model: &str) -> Option<&BoundModel> {
+        if self.initial_ranking.as_ref().is_some_and(|ranking| ranking.connections.contains_key(model)) {
+            return self.root_alternatives.get(model);
+        }
+        self.root_alternatives.get(model).or_else(|| {
+            std::iter::once(&self.primary)
+                .chain(&self.fallbacks)
+                .find(|binding| binding.model == model)
+        }).or_else(|| self.catalog.iter().find(|binding| binding.model == model))
+    }
+
+    pub(crate) fn install_initial_ranking(&mut self, ranking: InitialRootRanking, scrubber: &mut super::host::RunSecretScrubber) {
+        for (model, (config, decision)) in &ranking.connections {
+            let expected = RoutingDestination::captured(config, decision);
+            if let Some(binding) = self.catalog.iter().find(|binding| binding.routing == expected) {
+                self.root_alternatives.insert(model.clone(), binding.clone());
+                continue;
+            }
+            let transport = Self::transport_config(config, &self.budget);
+            let Ok(driver) = crate::llm::orchestrator::build_driver_captured(&transport, scrubber) else { continue };
+            let mut binding = BoundModel::capture(model.clone(), expected,
+                config.protocol.clone(), config.host_provider_kind.clone(), driver, decision.clone());
+            if let Some(price) = &config.catalog_pricing_model { binding.pricing_model.clone_from(price); }
+            self.root_alternatives.insert(model.clone(), binding);
+        }
+        self.initial_ranking = Some(Arc::new(ranking));
+    }
+
+    pub(crate) fn initial_driver(&self, model: &str) -> Option<Arc<dyn LlmDriver>> {
+        let binding = self.run_connection(model)?;
+        Some(self.budget.bind_destination(binding.pricing_model.clone(), binding.routing.clone(),
+            Some(self.primary_role), Arc::clone(&binding.driver)))
+    }
+
+    /// A claim check shares the answer's captured endpoint and budget. It has no grant
+    /// to consume a modeled root, retry, or summary reservation.
+    pub(crate) fn claim_driver(&self, selected: &str) -> Option<Arc<dyn LlmDriver>> {
+        let binding = self.run_connection(selected)?;
+        Some(self.budget.bind_destination(binding.pricing_model.clone(), binding.routing.clone(),
+            None, Arc::clone(&binding.driver)))
+    }
+
+    pub(crate) fn verify_final_wire(&self, model: &str, request: &crate::llm::LlmRequest) -> anyhow::Result<()> {
+        let binding = self.run_connection(model)
+            .ok_or(crate::llm::router::DestinationAdmissionError::OutsideCapturedScope)?;
+        binding.driver.prepared_final_wire_budget(request)?;
+        Ok(())
+    }
+
+    pub(crate) fn has_bounded_image_binding(&self, model: &str) -> bool {
+        self.budget.has_durable_accounting() && self.preparations.as_ref()
+            .and_then(|profiles| profiles.budget_contract(model))
+            .and_then(|contract| contract.bounded_image_wire_model()).is_some()
+    }
+
+    pub(crate) fn verify_bounded_image(&self, model: &str, request: &mut crate::llm::LlmRequest) -> anyhow::Result<()> {
+        use crate::llm::router::DestinationAdmissionError::UnprovenImageBoundForFiniteAccounting as Refusal;
+
+        let mut captured = self.preparations.as_ref()
+            .and_then(|profiles| profiles.budget_contract(model))
+            .filter(|contract| contract.bounded_image_wire_model().is_some())
+            .filter(|_| self.budget.has_durable_accounting())
+            .cloned().ok_or(Refusal)?;
+        let supplied = request.budget_contract.as_mut().ok_or(Refusal)?;
+        if let Some(cap) = request.output_token_cap {
+            captured.limits.output_tokens = captured.limits.output_tokens.min(i64::from(cap));
+            supplied.limits.output_tokens = supplied.limits.output_tokens.min(i64::from(cap));
+        }
+        anyhow::ensure!(*supplied == captured, Refusal);
+        self.verify_final_wire(model, request).map_err(|error| {
+            if error.is::<crate::llm::liter_driver::FinalWireOverflow>() { error } else { Refusal.into() }
+        })
     }
 
     /// Auxiliary roles can select only an exact captured model identity.
@@ -420,11 +638,53 @@ impl RunModelBindings {
         Ok(qualified)
     }
 
-    pub(crate) fn auxiliary(&self, requested: &str) -> anyhow::Result<Arc<dyn LlmDriver>> {
+    pub(crate) fn auxiliary(&self, requested: &str, role: Option<ModeledAttemptRole>) -> anyhow::Result<Arc<dyn LlmDriver>> {
         let model = self.auxiliary_model(requested)?;
         let binding = self.catalog.iter().find(|binding| binding.model == model)
             .ok_or_else(|| anyhow::anyhow!("auxiliary_model_not_captured"))?;
-        Ok(self.budget.bind(binding.pricing_model.clone(), Arc::clone(&binding.driver)))
+        Ok(self.budget.bind_destination(binding.pricing_model.clone(), binding.routing.clone(), role, Arc::clone(&binding.driver)))
+    }
+
+    pub(crate) async fn check_prepared(&self, model: &str, request: &crate::llm::LlmRequest) -> anyhow::Result<()> {
+        let binding = self.run_connection(model)
+            .ok_or(crate::llm::router::DestinationAdmissionError::OutsideCapturedScope)?;
+        self.budget.check_prepared_charge(&binding.pricing_model, binding.driver.as_ref(), request).await
+    }
+
+    /// Classification is optional and can consume shared allowance. Recheck the
+    /// same prepared packets against actual accounting before selecting one.
+    pub(crate) async fn choose_prepared(
+        &self, mut packets: BTreeMap<String, crate::llm::LlmRequest>, mut refusal: Option<anyhow::Error>,
+    ) -> anyhow::Result<(String, crate::llm::LlmRequest)> {
+        let class = if !packets.is_empty() && let Some(classifier) = &self.classifier {
+            classifier.classify().await
+        } else { None };
+        let mut eligible = BTreeSet::new();
+        for (model, packet) in &packets {
+            let Some(destination) = self.routing(model) else { continue };
+            let fit = async {
+                self.budget.check_modeled(destination, self.primary_role)?;
+                self.check_prepared(model, packet).await
+            }.await;
+            match fit {
+                Ok(()) => { eligible.insert(model.clone()); }
+                Err(error) => { refusal = Some(error); }
+            }
+        }
+        let model = if let Some(ranking) = &self.initial_ranking {
+            if let Some(chosen) = ranking.chosen.get() {
+                eligible.get(chosen).cloned()
+            } else { ranking.choose(&eligible, class).await }
+        } else { eligible.get(self.primary_model()).cloned() }
+            .ok_or_else(|| refusal.unwrap_or_else(|| anyhow::anyhow!("No authorized destination fits the complete prepared request")))?;
+        let packet = packets.remove(&model).ok_or(crate::llm::router::DestinationAdmissionError::OutsideCapturedScope)?;
+        Ok((model, packet))
+    }
+
+    pub(crate) fn record_root_selection(&self, model: &str) {
+        if let Some(ranking) = &self.initial_ranking {
+            let _ = ranking.chosen.set(model.to_owned());
+        }
     }
 
     pub(crate) fn config(&self) -> &LlmConfig {
@@ -452,6 +712,7 @@ impl RunModelBindings {
                     .fallbacks
                     .iter()
                     .map(|binding| binding.model.clone())
+                    .chain(self.root_alternatives.keys().cloned())
                     .collect(),
             }
         }
@@ -465,6 +726,7 @@ impl RunModelBindings {
     ) -> std::collections::BTreeSet<String> {
         std::iter::once(&self.primary)
             .chain(self.fallbacks.iter())
+            .chain(self.root_alternatives.values())
             .filter(|binding| binding.driver.supports_admitted_inline_images())
             .map(|binding| binding.model.clone())
             .collect()
@@ -478,6 +740,7 @@ impl RunModelBindings {
     ) -> std::collections::BTreeSet<String> {
         std::iter::once(&self.primary)
             .chain(self.fallbacks.iter())
+            .chain(self.root_alternatives.values())
             .filter(|binding| binding.credential.source() == CredentialSource::ExplicitRequest)
             .map(|binding| binding.model.clone())
             .collect()
@@ -497,6 +760,12 @@ impl RunModelBindings {
             .iter()
             .map(|binding| binding.grant.clone())
             .collect()
+    }
+
+    /// Keep all economic scopes rooted in the inherited budget while attributing
+    /// observed work to the verified persisted child turn.
+    pub(crate) fn bind_child(&mut self, run_id: &str, cancellation: tokio_util::sync::CancellationToken) -> anyhow::Result<()> {
+        self.budget.bind_child(run_id, cancellation)
     }
 
     /// Select a child's route only from exact inherited credential bindings.
@@ -530,7 +799,19 @@ impl RunModelBindings {
                 .ok_or_else(|| {
                     anyhow::anyhow!("Child model has no inherited credential binding")
                 })?;
+            let routing = if binding.model == qualified {
+                binding.routing.clone()
+            } else {
+                let mut config = crate::config::LlmConfig::default();
+                config.protocol.clone_from(&binding.protocol);
+                config.host_provider_kind.clone_from(&binding.host_provider_kind);
+                config.set_qualified_model(provider, model);
+                RoutingDestination::captured(&config, &binding.credential)
+            };
             Ok(BoundModel {
+                routing,
+                protocol: binding.protocol.clone(),
+                host_provider_kind: binding.host_provider_kind.clone(),
                 pricing_model: if binding.model == qualified {
                     binding.pricing_model.clone()
                 } else {
@@ -578,6 +859,11 @@ impl RunModelBindings {
             .cloned()
             .collect();
         Ok(Self {
+            primary_role: ModeledAttemptRole::Child,
+            preparations: self.preparations.clone(),
+            initial_ranking: None,
+            classifier: None,
+            root_alternatives: BTreeMap::new(),
             config,
             primary,
             fallbacks,
@@ -599,14 +885,15 @@ impl RunModelBindings {
         let orchestrator =
             Orchestrator::from_driver(self.config.clone(), mcp, native, self.primary())
                 .with_primary_destination(self.primary_model())
+                .with_run_model_bindings(self.clone())
                 .with_failovers(
                     self.fallbacks
                         .iter()
                         .map(|binding| {
                             (
                                 binding.model.clone(),
-                                self.budget.bind(
-                                    binding.pricing_model.clone(),
+                                self.budget.bind_destination(
+                                    binding.pricing_model.clone(), binding.routing.clone(), Some(self.primary_role),
                                     Arc::clone(&binding.driver),
                                 ),
                             )

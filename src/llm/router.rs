@@ -5,7 +5,7 @@
 //! and the runtime provider registry.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     sync::Arc,
 };
@@ -60,6 +60,25 @@ pub(crate) enum DestinationAdmissionError {
     MissingRequiredCapability { capability: &'static str },
 }
 
+impl DestinationAdmissionError {
+    pub(crate) const UNSUPPORTED_COUNT: &'static str = "unsupported_count";
+    pub(crate) const UNSUPPORTED_COUNT_MESSAGE: &'static str =
+        "Finite accounting requires a proven token bound for the image";
+
+    pub(crate) fn requires_image_bound(error: &anyhow::Error) -> bool {
+        matches!(
+            error.downcast_ref::<Self>(),
+            Some(Self::UnprovenImageBoundForFiniteAccounting)
+        )
+    }
+
+    /// Preserve only a refusal issued by the finite-image admission guard.
+    pub(crate) fn count_failure(error: &anyhow::Error) -> Option<(&'static str, String)> {
+        Self::requires_image_bound(error)
+            .then(|| (Self::UNSUPPORTED_COUNT, Self::UNSUPPORTED_COUNT_MESSAGE.to_owned()))
+    }
+}
+
 impl fmt::Display for DestinationAdmissionError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -86,6 +105,7 @@ impl std::error::Error for DestinationAdmissionError {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AdmittedDestination {
     maximum_output_tokens: Option<u32>,
+    pub(crate) has_registry_metadata: bool,
 }
 
 impl AdmittedDestination {
@@ -187,31 +207,22 @@ impl DestinationAdmission {
                 capability: "admitted_inline_image_adapter",
             });
         }
-        let maximum_output_tokens = match &self.router {
-            Some(router) => match router.evaluate_destination(destination, requirements).await {
-                Ok(maximum) => maximum,
-                Err(DestinationAdmissionError::RuntimeMetadataUnavailable)
-                    if self
-                        .admitted_run_local_plaintext_destinations
-                        .contains(destination)
-                        && requirements.is_plain_text_without_runtime_metadata() =>
-                {
-                    // The captured explicit-request binding supplies only this
-                    // literal connection. A registry miss still observes its
-                    // current cooldown state before dispatch.
-                    router.ensure_provider_not_in_cooldown(destination).await?;
-                    None
-                }
-                Err(error) => return Err(error),
-            },
+        match &self.router {
+            Some(router) => router
+                .evaluate_connection(
+                    destination,
+                    requirements,
+                    self.admitted_run_local_plaintext_destinations.contains(destination),
+                )
+                .await,
             None if requirements.has_hard_capability_requirement() => {
-                return Err(DestinationAdmissionError::RuntimeMetadataUnavailable);
+                Err(DestinationAdmissionError::RuntimeMetadataUnavailable)
             }
-            None => None,
-        };
-        Ok(AdmittedDestination {
-            maximum_output_tokens,
-        })
+            None => Ok(AdmittedDestination {
+                maximum_output_tokens: None,
+                has_registry_metadata: false,
+            }),
+        }
     }
 }
 
@@ -250,6 +261,30 @@ impl ModelRouter {
         requirements: &RouteRequirements,
         preferred_model: Option<&str>,
     ) -> Option<String> {
+        self.select(requirements, preferred_model, None, None, None).await
+    }
+
+    /// Rank only exact connections already admitted by the run host.
+    pub(crate) async fn route_within(
+        &self,
+        requirements: &RouteRequirements,
+        preferred_model: &str,
+        eligible: &BTreeSet<String>,
+        class: Option<super::task_classifier::TaskClass>,
+        fixture_scores: Option<&BTreeMap<String, f64>>,
+    ) -> Option<String> {
+        self.select(requirements, Some(preferred_model), Some(eligible), class, fixture_scores)
+            .await
+    }
+
+    async fn select(
+        &self,
+        requirements: &RouteRequirements,
+        preferred_model: Option<&str>,
+        eligible: Option<&BTreeSet<String>>,
+        class: Option<super::task_classifier::TaskClass>,
+        fixture_scores: Option<&BTreeMap<String, f64>>,
+    ) -> Option<String> {
         let filter = CapabilityFilter {
             needs_tools: requirements.needs_tools,
             needs_reasoning: requirements.needs_reasoning,
@@ -268,6 +303,9 @@ impl ModelRouter {
                 continue;
             }
             for model in provider.models.iter().filter(|model| model.enabled) {
+                if eligible.is_some_and(|set| !set.contains(&format!("{}/{}", provider.id, model.id))) {
+                    continue;
+                }
                 let catalog_model = self.catalog.model(&provider.id, &model.id);
                 let model = ModelInfo {
                     id: model.id.clone(),
@@ -320,6 +358,9 @@ impl ModelRouter {
         // already represented by their runtime registration metadata.
         let catalog_candidates = self.catalog.models_with_capabilities(&filter);
         for (provider, model) in catalog_candidates {
+            if eligible.is_some_and(|set| !set.contains(&format!("{}/{}", provider.id, model.id))) {
+                continue;
+            }
             if candidates
                 .iter()
                 .any(|(candidate_provider, candidate_model)| {
@@ -363,6 +404,22 @@ impl ModelRouter {
                     .as_ref()
                     .is_some_and(|cost| cost.input <= max_cost)
             });
+        }
+
+        // Sourced evidence can narrow a soft tie only after every hard filter.
+        // If any candidate lacks comparable data, preserve the ordinary order.
+        if let Some(dimension) = class.and_then(|class| class.benchmark_dimension()) {
+            let scores: Option<Vec<f64>> = candidates.iter().map(|(provider, model)| {
+                let model = format!("{}/{}", provider.id, model.id);
+                match fixture_scores {
+                    Some(scores) => scores.get(&model).copied(),
+                    None => benchmarks::best_score(&model, dimension),
+                }
+            }).collect();
+            if let Some(scores) = scores && let Some(best) = scores.iter().copied().reduce(f64::max) {
+                let mut scores = scores.into_iter();
+                candidates.retain(|_| scores.next() == Some(best));
+            }
         }
 
         if let Some(preferred) = preferred_model {
@@ -416,6 +473,32 @@ impl ModelRouter {
         );
 
         selection
+    }
+
+    /// A registered connection returns its live output limit. An admitted
+    /// request-local connection without metadata can carry plain text only.
+    pub(crate) async fn evaluate_connection(
+        &self,
+        destination: &str,
+        requirements: &RouteRequirements,
+        request_local_plaintext: bool,
+    ) -> Result<AdmittedDestination, DestinationAdmissionError> {
+        match self.evaluate_destination(destination, requirements).await {
+            Ok(maximum_output_tokens) => Ok(AdmittedDestination {
+                maximum_output_tokens,
+                has_registry_metadata: true,
+            }),
+            Err(DestinationAdmissionError::RuntimeMetadataUnavailable)
+                if request_local_plaintext && requirements.is_plain_text_without_runtime_metadata() =>
+            {
+                self.ensure_provider_not_in_cooldown(destination).await?;
+                Ok(AdmittedDestination {
+                    maximum_output_tokens: None,
+                    has_registry_metadata: false,
+                })
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn evaluate_destination(

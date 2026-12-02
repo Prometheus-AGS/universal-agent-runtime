@@ -9,9 +9,9 @@ use `capability_unsupported` separately.
 
 The checkpoint API can reconstruct an authorized run after an orderly runtime
 shutdown. It uses protected persisted source metadata rather than a live run in
-the old process. Local SurrealKV and qualified durable networked SurrealDB have
-this capability. PostgreSQL, in-memory SurrealDB, an unattested remote endpoint,
-and a runtime without persistence return explicit unsupported errors. Restorable
+the old process. RC.7 implements this capability on PostgreSQL, local SurrealKV
+and qualified durable networked SurrealDB. In-memory SurrealDB, an unattested
+remote endpoint and a runtime without persistence return explicit unsupported errors. Restorable
 execution uses the ordinary host tool loop. Opaque host graph overrides,
 host-supplied model callbacks, and host capabilities without a checkpoint-resume
 renewal path remain inspectable but explicitly non-restorable. They cannot silently
@@ -196,7 +196,8 @@ Checkpoint admission changed the stream fixture's authentication requirement.
 Its helper now obtains a real verified context from a signed synthetic JWT; all
 stream/protocol assertions remain. The affected `stream_terminal_contract`
 target must also run at this boundary with its documented fixture environment.
-The resume gate requires `postgres-backend` in addition to `server-full`; otherwise
-its required unsupported-PostgreSQL proof is absent and the fixture refuses to run.
+That historical gate requires `postgres-backend` in addition to `server-full`
+and expects PostgreSQL to refuse resume. The expectation predates RC.7's
+PostgreSQL implementation and cannot qualify a current deployment.
 Neither target's authored source is evidence of a passing run. Record actual
 commands, results, failed attempts, and retained artifacts separately.

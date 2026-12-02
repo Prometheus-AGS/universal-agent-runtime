@@ -31,11 +31,14 @@ describes protocol and service capabilities, not storage.
 | `supports_channel_observers` | yes | no |
 | `supports_durable_observers` | yes | no |
 | `supports_durable_agent_instances` | yes | no |
-| `supports_durable_checkpoint_resume` | yes | no |
+| `supports_durable_checkpoint_resume` | yes, on durable stores | yes |
 
-On PostgreSQL the four missing capabilities mean team execution, follow-ups,
-schedules, observers and checkpoint resume are refused with
-`capability_unsupported`. Team execution is SurrealDB-only by design for 1.4.
+On PostgreSQL the three missing capabilities affect team execution, follow-ups,
+schedules and observers. These operations return `capability_unsupported`.
+RC.7 implements protected checkpoint storage and exclusive continuation claims
+on PostgreSQL. Each resume still requires a protected checkpoint owned by the
+caller, current authorization and safe exclusion of the predecessor. See the
+[RC.7 migration guide](../../website/docs/upgrade-guide.md#upgrade-from-140-rc6-to-rc7).
 
 The table is the default for each store. The endpoint reports what the running
 instance actually supports; read it rather than the table when they differ.

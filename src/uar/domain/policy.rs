@@ -467,6 +467,10 @@ pub struct EffectiveRunPolicy {
     pub mcp_servers: EffectiveResourceSelection,
     /// Effective knowledge-base eligibility.
     pub knowledge_bases: EffectiveResourceSelection,
+    /// Host admission must distinguish an unavailable requested source from an empty corpus.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub(crate) required_knowledge_unavailable: bool,
     /// Owner-accessible Presentation eligibility frozen at admission.
     #[serde(default = "legacy_presentation_selection")]
     pub presentations: EffectiveResourceSelection,
@@ -712,6 +716,10 @@ pub fn resolve_run_policy(input: PolicyResolutionInput) -> EffectiveRunPolicy {
         "knowledge base",
         &mut warnings,
     );
+    let required_knowledge_unavailable = scopes.iter().rev().filter_map(|(_, policy)| *policy)
+        .map(|policy| &policy.knowledge_bases).find(|selection| selection.mode != SelectionMode::Inherit)
+        .is_some_and(|selection| selection.mode == SelectionMode::Selected
+            && selection.ids.iter().any(|id| !knowledge_bases.ids.contains(id)));
     let presentations = resolve_resources(
         &input.universe.presentations,
         &scopes,
@@ -729,6 +737,7 @@ pub fn resolve_run_policy(input: PolicyResolutionInput) -> EffectiveRunPolicy {
         tools,
         mcp_servers,
         knowledge_bases,
+        required_knowledge_unavailable,
         presentations,
         memory_enabled,
         prompt_caching_enabled,

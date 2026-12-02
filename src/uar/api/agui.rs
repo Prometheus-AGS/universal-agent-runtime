@@ -353,13 +353,20 @@ async fn prepare_frontend_continuation(
     super::client_tools::prepare(
         state.manager.as_ref(),
         store.as_ref(),
-        &session_owner,
-        principal.tenant_id(),
+        user,
         &source.agent_id,
         &caller,
     )
     .await
-    .map_err(|_| failure(StatusCode::CONFLICT, "caller_tool_continuation_conflict"))
+    .map_err(|error| if error.is::<crate::uar::rag::authority::KnowledgeBlocked>() {
+        use super::run_events::PublicReadRefusal;
+        let reason = error.downcast_ref::<PublicReadRefusal>().copied().unwrap_or(PublicReadRefusal::KnowledgeBlocked);
+        let status = match reason {
+            PublicReadRefusal::KnowledgeBlocked => StatusCode::FORBIDDEN,
+            PublicReadRefusal::ToolOutcomeUnknown => StatusCode::CONFLICT,
+        };
+        failure(status, reason.code())
+    } else { failure(StatusCode::CONFLICT, "caller_tool_continuation_conflict") })
 }
 
 fn failure(status: StatusCode, code: &str) -> Response {
@@ -1130,7 +1137,7 @@ async fn run(
             Ok(receipt) => receipt,
             Err(_) => return unavailable(),
         };
-        if super::client_tools::complete(db.as_ref(), &claim, receipt, Vec::new())
+        if super::client_tools::complete(db.as_ref(), &claim, &row.native_run_id, receipt, Vec::new())
             .await
             .is_err()
         {
@@ -1525,6 +1532,60 @@ fn cancellation_terminal<'a>(
     Ok(terminal)
 }
 
+/// A graph segment closes on the one cursor released by its owning host.
+async fn seal_graph_terminal(
+    state: &RunApiState,
+    user: &UserContext,
+    row: &AguiRunBinding,
+    source: &crate::uar::domain::runs::Run,
+    parsed: &[(u64, &NormalizedEvent)],
+) -> anyhow::Result<AguiRunBinding> {
+    use crate::uar::domain::runs::RunStatus;
+    let version = source.context.get(crate::uar::runtime::manager::GRAPH_HISTORY_VERSION_KEY);
+    anyhow::ensure!(version.is_none_or(|value| value.as_u64() == Some(1)), "stream_history_unavailable");
+    let cursor = source.context["graph_terminal_cursor"].as_u64().context("stream_history_unavailable")?;
+    let mut previous = row.start_cursor;
+    for (id, _) in parsed.iter().take_while(|(id, _)| *id <= cursor) {
+        anyhow::ensure!(previous.checked_add(1) == Some(*id), "stream_history_unavailable");
+        previous = *id;
+    }
+    anyhow::ensure!(previous == cursor, "stream_history_unavailable");
+    let mut terminals = parsed.iter().filter(|(_, event)| matches!(event,
+        NormalizedEvent::Cancelled { .. } | NormalizedEvent::Error { .. }
+        | NormalizedEvent::RunDone { .. } | NormalizedEvent::RunDoneWithUsage { .. }));
+    let (id, native) = terminals.next().context("stream_history_unavailable")?;
+    anyhow::ensure!(*id == cursor && terminals.next().is_none(), "native_terminal_evidence_conflict");
+    let mut wire = match (native, &source.status) {
+        (NormalizedEvent::Error { run_id, code, message }, RunStatus::Error)
+            if run_id == &row.native_run_id => json!({"type":"RUN_ERROR","code":code,"message":message}),
+        (NormalizedEvent::RunDone { run_id } | NormalizedEvent::RunDoneWithUsage { run_id, .. }, RunStatus::Done)
+            if run_id == &row.native_run_id => finished(row, json!({"type":"success"})),
+        (NormalizedEvent::Cancelled { run_id, .. }, RunStatus::Cancelled)
+            if run_id == &row.native_run_id => finished(row, json!({"type":"cancelled"})),
+        _ => anyhow::bail!("native_terminal_evidence_conflict"),
+    };
+    if source.status == RunStatus::Cancelled {
+        cancellation_terminal(&row.native_run_id, parsed.iter().copied())?;
+        let evidence: Vec<_> = parsed.iter().filter(|(_, event)| matches!(event,
+            NormalizedEvent::Error { .. } | NormalizedEvent::PresentationDiagnostic { .. }
+            | NormalizedEvent::Cancelled { .. }))
+            .map(|(id, event)| json!({"cursor":id,"event":event})).collect();
+        wire["metadata"] = json!({"uar":{"nativeTerminal":native,"nativeTerminalCursor":cursor,
+            "nativeTerminalEvidence":evidence}});
+    }
+    if source.status == RunStatus::Done {
+        for (id, native) in parsed.iter().take_while(|(id, _)| *id < cursor) {
+            if let NormalizedEvent::ClientToolsRequested { run_id, calls, .. } = native {
+                anyhow::ensure!(run_id == &row.native_run_id && *id > row.start_cursor, "native_event_correlation_conflict");
+                return seal_frontend_handoff(state, user, row, cursor, calls).await;
+            }
+        }
+    }
+    seal(state, row, AguiTerminal {
+        source_cursor: cursor, event: wire, interrupt_ids: Vec::new(),
+    }).await
+}
+
 /// A terminal native record proves an outcome, not that a previous process
 /// finished cleanup. Keep that distinction in the immutable wire projection.
 async fn reconcile_historical_terminal(
@@ -1540,8 +1601,10 @@ async fn reconcile_historical_terminal(
         && source.conversation_id.as_deref() == Some(row.session_id.as_str()),
         "run correlation conflict");
     use crate::uar::domain::runs::RunStatus;
-    if !matches!(source.status, RunStatus::Done | RunStatus::Error | RunStatus::Cancelled) {
-        return Ok(row.clone());
+    let version = source.context.get(crate::uar::runtime::manager::GRAPH_HISTORY_VERSION_KEY);
+    let graph_owned = version.is_some() || source.context.get("graph_terminal_cursor").is_some();
+    if graph_owned {
+        anyhow::ensure!(source.context["graph_terminal_cursor"].is_u64(), "stream_history_unavailable");
     }
     let db = state.manager.persistence.as_ref()
         .ok_or_else(|| anyhow::anyhow!("persistence unavailable"))?;
@@ -1550,6 +1613,17 @@ async fn reconcile_historical_terminal(
     let parsed = events.iter().filter(|event| event.event_id > row.start_cursor)
         .map(|event| serde_json::from_value::<NormalizedEvent>(event.event.clone())
             .map(|native| (event.event_id, native))).collect::<Result<Vec<_>, _>>()?;
+    if graph_owned {
+        anyhow::ensure!(events.iter().all(|event| event.run_id == row.native_run_id),
+            "native_event_correlation_conflict");
+        let segment: Vec<_> = parsed.iter().map(|(id, event)| (*id, event)).collect();
+        return seal_graph_terminal(state, user, row, &source, &segment).await;
+    }
+    anyhow::ensure!(!parsed.iter().any(|(_, event)| super::run_events::is_correlated_graph_event(event)),
+        "stream_history_unavailable");
+    if !matches!(source.status, RunStatus::Done | RunStatus::Error | RunStatus::Cancelled) {
+        return Ok(row.clone());
+    }
     if source.status == RunStatus::Cancelled {
         cancellation_terminal(&row.native_run_id, parsed.iter().map(|(cursor, event)| (*cursor, event)))?;
     }
@@ -1700,6 +1774,24 @@ async fn reconcile(
         )
         .await
         .context("agui reconcile: seal");
+    }
+    if source.context.get(crate::uar::runtime::manager::GRAPH_HISTORY_VERSION_KEY).is_some()
+        || source.context.get("graph_terminal_cursor").is_some()
+        || history.iter().any(|item| super::run_events::is_correlated_graph_event(&item.event))
+    {
+        if !resident {
+            return reconcile_historical_terminal(state, user, &row).await;
+        }
+        if !history.iter().any(super::routes::is_terminal_stream_event) {
+            anyhow::ensure!(!source.context["graph_terminal_cursor"].is_u64(), "stream_history_unavailable");
+            return Ok(row);
+        }
+        let source = state.manager.get_run_for_context(user, &row.native_run_id).await
+            .context("run correlation unavailable")?;
+        anyhow::ensure!(source.run_id == row.native_run_id && source.agent_id == admitted_agent(&row)?
+            && source.conversation_id.as_deref() == Some(row.session_id.as_str()), "run correlation conflict");
+        let segment: Vec<_> = history.iter().map(|item| (item.id, &item.event)).collect();
+        return seal_graph_terminal(state, user, &row, &source, &segment).await;
     }
     // This event is published only after the host commits the caller-owned
     // batch. The native AG-UI frontend handoff is a completed segment whose
@@ -2045,6 +2137,15 @@ impl Projector {
                 json!({"type":"CUSTOM","name":"uar.agent.selected","value":{"sourceAgentId":source_agent_id,"agent":{"id":selected_agent_id,"title":selected_agent_name},"selectedThreadId":selected_thread_id,"selectionMethod":selection_method,"rosterRevision":roster_revision},
                     "metadata":{"uar":{"threadId":row.thread_id,"runId":row.wire_run_id,"agentId":row.agent_id}}}),
             ],
+            NormalizedEvent::RuntimeStep { graph: Some(_), .. } => {
+                self.graph_event(row, cursor, event)
+            }
+            NormalizedEvent::AgentThreadStarted { lifecycle, .. }
+            | NormalizedEvent::AgentThreadUpdated { lifecycle, .. }
+            | NormalizedEvent::AgentThreadFinished { lifecycle, .. }
+            | NormalizedEvent::AgentThreadError { lifecycle, .. } if lifecycle.graph.is_some() => {
+                self.graph_event(row, cursor, event)
+            }
             NormalizedEvent::StatePatch { patch, .. } => {
                 self.surfaces.publish_patch(&row.thread_id, &row.native_run_id, cursor, patch)
             }
@@ -2058,6 +2159,14 @@ impl Projector {
         };
         boundary.extend(frames);
         boundary
+    }
+    fn graph_event(&self, row: &AguiRunBinding, cursor: u64, event: &NormalizedEvent) -> Vec<Value> {
+        let Some((_, mut frame)) = super::adapters::to_agui_spec_event(event) else { return Vec::new(); };
+        frame["runId"] = json!(row.wire_run_id);
+        frame["threadId"] = json!(row.thread_id);
+        frame["metadata"]["uar"]["nativeRunId"] = json!(row.native_run_id);
+        frame["metadata"]["uar"]["sourceCursor"] = json!(cursor);
+        vec![frame]
     }
     fn close_reasoning(&mut self, row: &AguiRunBinding) -> Vec<Value> {
         let Some(start) = self.reasoning_start.take() else {
@@ -2152,6 +2261,13 @@ async fn stream(
             }
         }
     };
+    let manager = Arc::clone(&state.manager);
+    let frame_user = user.clone();
+    let run_id = row.native_run_id.clone();
+    let record = agui_a2ui::thread_record(&state, &user, &row).await.unwrap_or_else(|| {
+        let mut record = agui_a2ui::SurfaceRecord::default(); record.mark_incomplete("unavailable"); record
+    });
+    let mut sources = record.operation_runs();
     let body = async_stream::stream! {
         let mut row = row;
         // Subscribe before the first durable reconciliation so an event cannot
@@ -2162,9 +2278,6 @@ async fn stream(
         let cursor = row.start_cursor;
         if after.is_none() { yield Ok::<Event,Infallible>(frame(&row,cursor,0,json!({"type":"RUN_STARTED","threadId":row.thread_id,"runId":row.wire_run_id,"protocolVersion":PROTOCOL_VERSION}))); }
         // Surfaces belong to the conversation: restate the earlier runs' live ones, then seed the projector.
-        let record = agui_a2ui::thread_record(&state,&user,&row).await.unwrap_or_else(|| {
-            let mut record = agui_a2ui::SurfaceRecord::default(); record.mark_incomplete("unavailable"); record
-        });
         for (index,value) in record.restatement(&row.thread_id).into_iter().enumerate() {
             if after.is_none_or(|after|(cursor,index+1)>after) { yield Ok(frame(&row,cursor,index+1,value)); }
         }
@@ -2188,7 +2301,12 @@ async fn stream(
                 Ok(row) => row,
                 Err(error) => {
                     tracing::warn!(error = %format!("{error:#}"), native_run_id = %row.native_run_id, cursor, "AG-UI stream projection read failed");
-                    if let Some(error) = stream_error(&row, after, cursor, last_index,
+                    if error.chain().any(|cause| matches!(cause.to_string().as_str(),
+                        "stream_history_unavailable" | "native_terminal_evidence_conflict" | "native_event_correlation_conflict"))
+                    {
+                        yield Ok(Event::default().data(json!({"type":"RUN_ERROR","code":"stream_history_unavailable",
+                            "message":"The requested native stream history could not be confirmed"}).to_string()));
+                    } else if let Some(error) = stream_error(&row, after, cursor, last_index,
                         "projection_unavailable", "Durable stream projection is unavailable") {
                         yield Ok(error);
                     }
@@ -2293,9 +2411,17 @@ async fn stream(
             }
         }
     };
-    Sse::new(body)
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    let blocked = |reason: super::run_events::PublicReadRefusal| {
+        vec![Event::default().data(json!({"type":"RUN_ERROR","code":reason.code(),
+            "message":reason.message()}).to_string())]
+    };
+    if sources.is_empty() {
+        let frames = super::sse::guard_public_frames(body, manager, frame_user, run_id, blocked);
+        return Sse::new(frames).keep_alive(KeepAlive::default()).into_response();
+    }
+    sources.insert(run_id);
+    let frames = super::sse::guard_knowledge_frames(body, manager, frame_user, sources, blocked);
+    Sse::new(frames).keep_alive(KeepAlive::default()).into_response()
 }
 
 #[cfg(test)]

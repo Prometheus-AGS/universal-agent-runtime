@@ -1,5 +1,7 @@
 # Mounted native chat admission fixture — source only
 
+> **Current authority:** [Local verification](https://prometheus-ags.github.io/universal-agent-runtime/docs/history/local-verification)
+
 Gate CLOSED. No fixture, peer, service, browser, API call, import, or check has
 been executed during authoring. This is an acceptance input, not a pass receipt.
 

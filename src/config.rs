@@ -156,9 +156,31 @@ pub enum CredentialAction {
     },
 }
 
+/// Inputs for the offline frozen skill-contract comparator.
+#[derive(clap::Args, Debug, Clone)]
+pub struct SkillQualityArgs {
+    /// Original frozen acceptance-contract.json.
+    #[arg(long)]
+    pub contract: std::path::PathBuf,
+    /// Manifest binding the fixture and complete host, peer and exhaustive-rank journals.
+    #[arg(long, requires_all = ["evidence_sha256", "fixture_sha256"])]
+    pub evidence: Option<std::path::PathBuf>,
+    /// SHA-256 of the manifest from the independent measurement controller.
+    #[arg(long, requires = "evidence")]
+    pub evidence_sha256: Option<String>,
+    /// SHA-256 of the fixture/oracle frozen independently before any measured run.
+    #[arg(long, requires = "evidence")]
+    pub fixture_sha256: Option<String>,
+    /// Also require this measured run's task oracle to pass (focused wrong-result control).
+    #[arg(long, requires = "evidence")]
+    pub require_task_run: Option<String>,
+}
+
 /// `eval` subcommands.
 #[derive(Subcommand, Debug, Clone)]
 pub enum EvalAction {
+    /// Qualify the frozen skill contract, or compare independently captured local observations.
+    SkillQuality(SkillQualityArgs),
     /// Run a suite, score it, persist results, and gate on regression.
     Run {
         /// Suite name (resolved to `evals/<suite>.{yaml,yml,json}`) or a direct path.
@@ -216,6 +238,37 @@ pub struct HarnessConfig {
     pub skill_activation_mode: SkillActivationMode,
     #[serde(default)]
     pub skill_reattachment: SkillReattachmentBudget,
+    /// Deployment-installed bodies indexed by the verified credential principal's
+    /// storage key. The host extracts these before a run captures its settings.
+    #[serde(default, skip_serializing)]
+    pub scoped_skill_definitions: HashMap<String, OwnerSkillDefinitions>,
+}
+
+/// Exact scope ID, then registered logical skill ID, within one owner.
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerSkillDefinitions {
+    #[serde(default)]
+    pub conversations: HashMap<String, HashMap<String, ScopedSkillBody>>,
+    #[serde(default)]
+    pub agents: HashMap<String, HashMap<String, ScopedSkillBody>>,
+}
+
+/// Prompt-only override. All tool and dependency permissions belong to the
+/// registered skill and the effective run policy.
+#[derive(Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScopedSkillBody {
+    pub version: String,
+    pub prompt_overlay: String,
+}
+
+impl std::fmt::Debug for ScopedSkillBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScopedSkillBody")
+            .field("version", &self.version)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Typed assembly is the default after the recorded parity-and-smoke gate.
@@ -590,6 +643,9 @@ pub struct ServerConfig {
     /// Allow ambient MCP transports; false requires explicit run-owned grants.
     #[serde(default = "ServerConfig::default_mcp_shared_transports_enabled")]
     pub mcp_shared_transports_enabled: bool,
+    /// Exact trusted A2A endpoint for the isolated standalone graph at startup.
+    #[serde(default)]
+    pub orchestrator_a2a_peer: Option<String>,
     pub port: u16,
     pub host: String,
     /// Directory watched for ingestion. Defaults to the container data mount.

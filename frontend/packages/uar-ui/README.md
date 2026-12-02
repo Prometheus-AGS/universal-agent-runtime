@@ -1,5 +1,7 @@
 # @prometheus-ags/uar-ui
 
+> **Current authority:** [Operator console](https://prometheus-ags.github.io/universal-agent-runtime/docs/operations/runtime-console)
+
 Presentational component library for the UAR operator shell. It holds the restyled
 primitives and the composition patterns (master–detail, wizard, inline confirm, …) that
 the screens in `docs/design/` share. Plan and scope: `docs/design/react-implementation-plan.md`.

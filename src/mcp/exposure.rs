@@ -5,6 +5,8 @@ use std::sync::{Arc, RwLock};
 
 use crate::uar::tools::descriptor::{Exposure, ToolDescriptor, ToolSource};
 
+use super::preflight::McpPreflight;
+
 /// Maximum MCP descriptors advertised in one model step, excluding controls.
 pub const MCP_EAGER_TOOL_LIMIT: usize = 32;
 /// Maximum deferred descriptors selected by one search call.
@@ -16,6 +18,7 @@ pub const MCP_SEARCH_QUERY_LIMIT: usize = 512;
 struct DiscoveryState {
     deferred: BTreeMap<String, Arc<ToolDescriptor>>,
     selected: Vec<Arc<ToolDescriptor>>,
+    preflight: Option<Arc<McpPreflight>>,
 }
 
 /// Fresh for each chat stream; never inherited as a parent's activation handle.
@@ -73,12 +76,39 @@ impl McpExposureSnapshot {
 }
 
 impl McpToolExposure {
+    /// Inspect the current step's namespace without publishing the unfiltered discovery catalog.
+    pub(crate) fn preview(
+        &self,
+        descriptors: &BTreeMap<String, Arc<ToolDescriptor>>,
+    ) -> McpExposureSnapshot {
+        let selected = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .selected
+            .clone();
+        Self(Arc::new(RwLock::new(DiscoveryState {
+            selected,
+            ..DiscoveryState::default()
+        })))
+        .project(descriptors)
+    }
+
     /// Freeze one host-authorized descriptor set, rechecking earlier selections.
     /// Newest search results take priority; remaining eager slots use name order.
     /// Removed or changed descriptors lose prior selection, without fallback.
     pub fn project(
         &self,
         authorized: &BTreeMap<String, Arc<ToolDescriptor>>,
+    ) -> McpExposureSnapshot {
+        self.project_with_preflight(authorized, None)
+    }
+
+    /// Bind discovery to the same prepared generations used for this step.
+    pub(crate) fn project_with_preflight(
+        &self,
+        authorized: &BTreeMap<String, Arc<ToolDescriptor>>,
+        preflight: Option<Arc<McpPreflight>>,
     ) -> McpExposureSnapshot {
         let mut state = self
             .0
@@ -127,6 +157,7 @@ impl McpToolExposure {
             deferred: deferred.keys().cloned().collect(),
         };
         state.deferred = deferred;
+        state.preflight = preflight;
         snapshot
     }
 
@@ -147,9 +178,19 @@ impl McpToolExposure {
             .0
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // An administrator may invalidate a binding while the model is
+        // preparing its search call from the previously advertised step.
+        let current_servers = state.preflight.as_ref().map(|p| p.current_server_names());
         let mut matches = state
             .deferred
             .values()
+            .filter(|tool| {
+                current_servers.as_ref().is_none_or(|servers| {
+                    tool.server
+                        .as_deref()
+                        .is_some_and(|server| servers.contains(server))
+                })
+            })
             .filter_map(|tool| {
                 let name = tool.provider_name.to_lowercase();
                 let identity = format!(

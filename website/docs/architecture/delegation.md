@@ -12,38 +12,25 @@ current_authority: /docs/architecture/delegation
 
 ## Boundary statement
 
-**Delegation changes which runtime node performs reasoning; it does not delegate
-host authority.** Every routed model call and tool request remains inside the
-same run, capability boundary, event vocabulary, and configured persistence.
+Delegation gives an eligible child a distinct run ID. The trusted host checks the parent's authority to spawn the child and wait for its result. Every tool invocation remains subject to the effective policy.
 
-## Two execution paths
+## How the parent delivers a child's result
+
+The default server graph for `orchestrator-agent` has three nodes. The router selects from the registered agents eligible under the parent’s policy. The second node starts the selected local child with its own run ID. The third delivers the child's attributed answer. Ordinary agents use the model-and-tool loop.
 
 ```mermaid
-flowchart TD
-    Run[Accepted run] --> Agent{Agent ID}
-    Agent -->|orchestrator-agent| Graph[Graph-driven execution]
-    Agent -->|other agent| Loop[Simple tool loop]
-    Graph --> Router[Router node]
-    Router -->|Rust work| Rust[Rust reviewer node]
-    Router -->|other work| General[General-purpose node]
-    Rust --> Output[Attributed output]
-    General --> Output
-    Loop --> Model[Model stream]
-    Model --> Tools[Optional host tool calls]
-    Tools --> Model
-    Output --> Terminal[Normalized terminal event]
-    Model --> Terminal
+flowchart LR
+    Parent[Parent run] --> Router[Choose eligible registered agent]
+    Router --> Child[Execute child run]
+    Child --> Delivery[Deliver saved answer]
+    Delivery --> Terminal[Parent terminal event]
 ```
 
 ## Diagram in words
 
-An accepted run checks the selected agent ID. The built-in
-`orchestrator-agent` uses graph-driven execution; any other agent follows the
-simple tool loop. The built-in graph starts at a router, which chooses the Rust
-reviewer for Rust implementation or safety work and the general-purpose node
-for other work. The selected node produces attributed output. Both graph and
-loop paths end through normalized run events, and any tools still execute as
-host capabilities.
+The parent enters the router, which chooses a registered agent permitted to handle the request. The selected child runs and returns its result to the delivery node. That node passes the saved answer to the parent, which emits its terminal event.
+
+The host requires permission to spawn and wait, excludes orchestrators from the local roster, and pins the selected roster revision. These checks matter when an administrator changes an agent while the parent is choosing a delegate. To follow delegated work, keep the parent and child IDs and inspect both runs. A tool effect belongs to the invocation that made it. [Routing and child admission](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/uar/runtime/graph/delegation.rs).
 
 ## The simple tool loop
 
@@ -64,34 +51,17 @@ receives read-only run context containing the model driver, MCP registry,
 configuration, optional persistence, and run/session identity, then returns
 continue, finished, or error state.
 
-The engine traces visited node IDs and stops when a node finishes, a node errors,
-no outgoing edge exists, an unknown node is selected, or the 1,000-iteration
-safety limit is exceeded. The run manager converts the trace into observable
-runtime-step boundaries.
+The engine emits live step boundaries as it traverses the graph. A cancelled node can have a start with no finish. A terminal error or cancellation explains that incomplete step. The engine caps traversal at 1,000 iterations.
 
-## The built-in orchestrator
+## Resume at delivery
 
-The current `orchestrator-agent` graph contains one router and two specialist
-nodes:
+Separating execution from delivery gives the host a precise recovery point. When the child's work is complete and the pending node is `deliver-answer`, the installed graph can consume the protected child result and deliver it without spawning that child again. An arbitrary custom graph does not acquire this recovery contract from having a node with the same name. [Installed graph definition](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/uar/runtime/graph/engine.rs).
 
-- `rust-reviewer` for Rust implementation, correctness, and safety questions;
-- `general-purpose` for other requests.
-
-The final text is attributed to the selected route. If a routed node returns no
-text, the run emits an explicit `delegation_output_missing` error instead of
-inventing a specialist contribution.
+For an operational example and the scope of the native case and control, see [Deliver a completed child's answer after a restart](../operations/runs.md#deliver-a-completed-childs-answer-after-a-restart).
 
 ## What is deferred
 
-The current graph is not a general subagent-provider architecture. It does not
-claim arbitrary recursive child-agent creation, a hierarchical delegation
-ledger, independent tenant budgets per child, or a second remote-agent control
-plane. Those ideas remain deferred until a later specification and
-implementation establish them.
-
-Graph nodes are composable runtime code, but only graphs actually attached to a
-run are delivered behavior. A future graph design cannot be inferred from the
-engine's generic types.
+Arbitrary recursive child creation, a hierarchical delegation ledger and independent tenant budgets per child remain deferred. The registered-agent graph's delivery checkpoint covers a child that has completed its action. Abrupt process loss and concurrent recovery requests fall outside the qualified case.
 
 ## State and persistence
 

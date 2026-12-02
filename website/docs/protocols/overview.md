@@ -54,9 +54,20 @@ to SSE forms, A2UI state, or an embedded host callback.
 | Anthropic-shaped messages | `POST /v1/messages` | Anthropic message or event vocabulary | same provider/model router and runtime |
 | Governed agent lifecycle | `/api/uar/runs` | resource responses and normalized run-event SSE | run manager, replay buffer, configured persistence |
 | Tool/context federation | configured MCP servers and `/mcp/uar` | MCP messages and tool results | MCP registry plus trusted host |
+| Agent Communication Protocol | Configured JSON-RPC path (default `/acp`) and its `/stream` endpoint | Session, run and caller-tool continuation | Verified owner, exact predecessor, durable tool batch |
 | Peer-agent transport | A2A routes and optional gRPC | A2A tasks, messages, and artifacts | tenant-aware A2A stores |
 | Declarative UI | A2UI run routes | validated surface state and actions | A2UI registry and realtime backbone |
 | Embedded application | Rust in-process API | host callbacks and return values | embedding host plus shared runtime services |
+
+## Return tool results to an ACP run
+
+A client that owns a tool can execute it locally and return the results to UAR. Enable `acp.enabled` and use durable persistence for this workflow. An ACP session declaration normally lives in the process. A protected tool batch can restore the bound session when an owner returns with the exact result submission after a restart.
+
+1. Send `sessions/create` with the client's tool declaration, or supply a run-specific declaration with `runs/create`. Keep the session ID and the returned `client_tools` envelope.
+2. If UAR requests tools, complete the batch and append one tool-result message per call to the exact returned history. Preserve the tool-call IDs and order. Send `runs/submit_tool_results` with the same session and declarations.
+3. Consume the projected events and final result. On the streaming path, caller-tool responses are buffered until durably completed, and the final `acp_result` carries the continuation envelope. An identical completed submission can replay its stored response. A previously claimed submission with an uncertain outcome stays unavailable.
+
+This describes the candidate's Agent Communication Protocol adapter. Independent peer compatibility and interrupted side-effect recovery need their own receipts. [ACP adapter contract](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/uar/api/acp/mod.rs).
 
 ## Authority and compatibility
 

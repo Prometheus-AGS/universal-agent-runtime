@@ -14,7 +14,7 @@ use clap::Parser as _;
 use dotenvy::from_path;
 use futures::FutureExt as _;
 use std::path::PathBuf;
-use universal_agent_runtime::config::{Cli, Command, CredentialAction, LogFormat};
+use universal_agent_runtime::config::{Cli, Command, CredentialAction, EvalAction, LogFormat};
 use universal_agent_runtime::config_manager::ConfigManager;
 use universal_agent_runtime::server;
 use universal_agent_runtime::uar;
@@ -33,6 +33,10 @@ fn main() -> std::process::ExitCode {
             universal_agent_runtime::sidecar::ImplicitEnvFile::Skip,
         );
     }
+
+    // The standalone path must register the backend before FastEmbed can use it.
+    #[cfg(feature = "tract-embeddings")]
+    ort::set_api(ort_tract::api());
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(8 * 1024 * 1024)
@@ -60,6 +64,14 @@ async fn run_main() -> u8 {
     }
 
     let mut cli = Cli::parse();
+    if let Some(Command::Eval { action: EvalAction::SkillQuality(args) }) = &cli.command {
+        return uar::eval::cli::run_skill_quality(args);
+    }
+    if let Some(Command::Eval { action }) = &cli.command
+        && let Some(code) = uar::eval::cli::try_governed(action).await
+    {
+        return u8::try_from(code).unwrap_or(2);
+    }
 
     // Take the subcommand out before consuming `cli`; load_with_cli ignores it.
     let command = cli.command.take();

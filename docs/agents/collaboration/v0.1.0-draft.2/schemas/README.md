@@ -1,5 +1,7 @@
 # Draft.2 schema family
 
+> **Current authority:** [Agent delegation](https://prometheus-ags.github.io/universal-agent-runtime/docs/architecture/delegation)
+
 Status: **contract checkpoint; runtime conformance is not claimed.** All schemas use JSON Schema 2020-12 and resolve locally. Their HTTPS `$id` values are stable identifiers, not a deployed hosting claim.
 
 | Schema | Instance and export class |

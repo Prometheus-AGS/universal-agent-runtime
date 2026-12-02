@@ -17,7 +17,7 @@ pub enum RunnerType {
 }
 
 #[async_trait]
-pub trait SandboxRunner: Send + Sync {
+pub trait SandboxRunner: Send + Sync + crate::uar::runtime::tool_admission::native_implementation::Concrete {
     // Effectful methods must return OutcomeUnknown when a resource or effect
     // may exist without an authoritative acknowledgment. A transport failure
     // does not establish rollback. Session owners quarantine such resources

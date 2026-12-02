@@ -155,6 +155,7 @@ pub enum AgentMessage {
         content: String,
         credential_capture: AuthenticatedCredentialCapture,
         client_tools: Option<crate::uar::runtime::turn::client_tools::ClientToolInput>,
+        dispatch: Option<crate::uar::api::a2a::durable::A2aDispatchAttempt>,
         artifacts: crate::uar::runtime::thread::artifacts::RunArtifactCollector,
         reply: tokio::sync::oneshot::Sender<
             Result<crate::uar::persistence::agent_threads::PersistedAgentThread, ActorRunError>,

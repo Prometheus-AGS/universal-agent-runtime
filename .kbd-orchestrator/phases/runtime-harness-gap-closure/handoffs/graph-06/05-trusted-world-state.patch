@@ -1,0 +1,221 @@
+--- a/src/llm/orchestrator.rs
++++ b/src/llm/orchestrator.rs
+@@ -3454,7 +3454,7 @@
+                     // Later steps reduce body-free history before reattachment.
+                     let world_contributor = if iteration > 1 {
+                         match &orchestrator.world_state {
+-                            Some(world_state) => Some(world_state.contributor(false).await),
++                            Some(world_state) => Some(world_state.prepared_contributor(false).await),
+                             None => None,
+                         }
+                     } else { None };
+@@ -3524,7 +3524,7 @@
+                                 }
+                                 history.extend(update.messages.iter().cloned());
+                                 step_fragments.extend(update.fragments.iter().cloned());
+-                                world_state.commit(&update).await;
++                                world_state.commit_prepared(&update).await;
+                             }
+                             Err(error) => {
+                                 yield NormalizedEvent::Error {
+--- a/src/session/thread.rs
++++ b/src/session/thread.rs
+@@ -52,7 +52,7 @@
+     /// Optional system prompt.
+     system_prompt: RwLock<Option<String>>,
+     /// Host-only baseline. It is not accepted through serialized session input.
+-    world_state: RwLock<crate::uar::runtime::world_state::contributor::WorldStateBaseline>,
++    world_state: RwLock<crate::uar::runtime::world_state::runtime::InstalledWorldStateBaseline>,
+     project_instructions:
+         RwLock<Option<crate::uar::runtime::project_instructions::ProjectInstructions>>,
+     /// Store-owned activity generation. Standalone deserialized sessions do
+@@ -522,7 +522,7 @@
+     /// Snapshot the host-only baseline owned by this exact tenant session.
+     pub(crate) fn world_state_baseline(
+         &self,
+-    ) -> crate::uar::runtime::world_state::contributor::WorldStateBaseline {
++    ) -> crate::uar::runtime::world_state::runtime::InstalledWorldStateBaseline {
+         self.inner.world_state.read().unwrap().clone()
+     }
+ 
+@@ -531,12 +531,30 @@
+         &self,
+         update: &crate::uar::runtime::world_state::contributor::WorldStateUpdate,
+         instructions: crate::uar::runtime::project_instructions::ProjectInstructions,
++        host_prepared: bool,
+     ) {
+         {
+             let mut messages = self.inner.messages.write().unwrap();
++            if host_prepared && let Some((run_id, client_turn_id)) = &self.history_run {
++                let mut identities = self.inner.message_metadata.write().unwrap();
++                for index in messages.len()..messages.len() + update.messages.len() {
++                    let mut metadata = super::SessionMessageMetadata::for_run(
++                        Uuid::new_v4().to_string(),
++                        run_id.clone(),
++                        client_turn_id.clone(),
++                        super::SessionMessageStatus::Running,
++                    );
++                    // World-state records describe the host environment and carry no KB content.
++                    metadata.knowledge_origin = Some(super::history::KnowledgeOrigin::HostChecked);
++                    identities.insert(index, metadata);
++                }
++            }
+             let mut baseline = self.inner.world_state.write().unwrap();
+             messages.extend(update.messages.iter().cloned());
+-            *baseline = update.baseline.clone();
++            *baseline = crate::uar::runtime::world_state::runtime::InstalledWorldStateBaseline {
++                baseline: update.baseline.clone(),
++                host_prepared,
++            };
+             *self.inner.project_instructions.write().unwrap() = Some(instructions);
+         }
+         self.touch();
+--- a/src/uar/runtime/manager.rs
++++ b/src/uar/runtime/manager.rs
+@@ -6226,13 +6226,15 @@
+         // SessionState excludes host-only world-state records. Restore those
+         // records on the detached view without publishing shared history.
+         if let Some(instructions) = retained_session.project_instructions() {
++            let installed = retained_session.world_state_baseline();
+             session.record_world_state(
+                 &crate::uar::runtime::world_state::contributor::WorldStateUpdate {
+                     fragments: Vec::new(),
+                     messages: Vec::new(),
+-                    baseline: retained_session.world_state_baseline(),
++                    baseline: installed.baseline,
+                 },
+                 instructions,
++                installed.host_prepared,
+             );
+         }
+         let staged_replaces_history = supplied_history.is_some() || a2a_snapshot.is_some();
+@@ -9346,8 +9348,10 @@
+                 return run_id;
+             }
+         };
+-        world_state
+-            .bind_retained_session(retained_session.clone(), emitter.secret_scrubber.clone());
++        world_state.bind_retained_session(
++            retained_session.with_run_context(&run_id, client_turn_id.clone()),
++            emitter.secret_scrubber.clone(),
++        );
+         let world_state = Arc::new(world_state);
+         let governed_supplied = (staged_replaces_history && governed_positions.is_some()).then(|| session.detached_copy());
+         let mut projected_history = session.messages();
+@@ -10115,7 +10119,7 @@
+                 })
+                 .min(context_limit.saturating_sub(output_token_cap.unwrap_or(0) as usize)),
+         };
+-        let mut world_contributor = world_state.contributor(plan.restore_checkpoint).await;
++        let mut world_contributor = world_state.prepared_contributor(plan.restore_checkpoint).await;
+         let world_reserved_tokens = match world_contributor
+             .reserved_tokens(&messages, &context_model)
+         {
+@@ -10575,7 +10579,7 @@
+         }
+ 
+         if graph_resume_cut.is_none() && let Some(update) = &world_update {
+-            world_state.commit(update).await;
++            world_state.commit_prepared(update).await;
+         }
+         // The source graph checkpoint must bind the admitted conversation including
+         // the host's committed world-state records. Provider prompts are separate.
+--- a/src/uar/runtime/world_state/runtime.rs
++++ b/src/uar/runtime/world_state/runtime.rs
+@@ -13,12 +13,19 @@
+ use super::contributor::{WorldStateBaseline, WorldStateContributor, WorldStateUpdate};
+ use super::sections::{Clock, WorldStateConfig, WorldStateSnapshot};
+ 
++/// Only host-prepared commits may supply a baseline for trusted incremental rows.
++#[derive(Debug, Clone, Default)]
++pub(crate) struct InstalledWorldStateBaseline {
++    pub(crate) baseline: WorldStateBaseline,
++    pub(crate) host_prepared: bool,
++}
++
+ /// Per-run host state. Neither contributors nor models receive this write handle.
+ pub struct WorldStateRuntime {
+     session: Session,
+     secret_scrubber: crate::uar::runtime::turn::host::RunSecretScrubber,
+     pub instructions: Arc<Mutex<ProjectInstructions>>,
+-    baseline: Mutex<WorldStateBaseline>,
++    baseline: Mutex<InstalledWorldStateBaseline>,
+     cwd: PathBuf,
+     workspace_roots: Vec<PathBuf>,
+     policy: EffectiveRunPolicy,
+@@ -83,17 +90,37 @@
+ 
+     /// Build an owned, side-effect-free contributor from the current host state.
+     pub async fn contributor(&self, history_rewritten: bool) -> WorldStateContributor {
++        self.contributor_with_baseline(history_rewritten, false).await
++    }
++
++    /// Use only a host-prepared baseline when the result can receive host provenance.
++    pub(crate) async fn prepared_contributor(&self, history_rewritten: bool) -> WorldStateContributor {
++        self.contributor_with_baseline(history_rewritten, true).await
++    }
++
++    async fn contributor_with_baseline(
++        &self,
++        history_rewritten: bool,
++        require_host_baseline: bool,
++    ) -> WorldStateContributor {
+         let instructions = self.instructions.lock().await.files();
++        let snapshot = WorldStateSnapshot::capture(
++            &self.cwd,
++            &self.workspace_roots,
++            &self.policy,
++            &instructions,
++            self.clock.as_ref(),
++            self.config,
++        );
++        let installed = self.baseline.lock().await;
++        let baseline = if require_host_baseline && !installed.host_prepared {
++            WorldStateBaseline::default()
++        } else {
++            installed.baseline.clone()
++        };
+         WorldStateContributor {
+-            snapshot: WorldStateSnapshot::capture(
+-                &self.cwd,
+-                &self.workspace_roots,
+-                &self.policy,
+-                &instructions,
+-                self.clock.as_ref(),
+-                self.config,
+-            ),
+-            baseline: self.baseline.lock().await.clone(),
++            snapshot,
++            baseline,
+             history_rewritten,
+         }
+     }
+@@ -115,13 +142,26 @@
+ 
+     /// Publish only the selected path, never a speculative shadow contribution.
+     pub async fn commit(&self, update: &WorldStateUpdate) {
++        self.commit_update(update, false).await;
++    }
++
++    /// Publish a host-prepared update with source-free provenance at the run's append boundary.
++    pub(crate) async fn commit_prepared(&self, update: &WorldStateUpdate) {
++        self.commit_update(update, true).await;
++    }
++
++    async fn commit_update(&self, update: &WorldStateUpdate, host_prepared: bool) {
+         let instructions = self.instructions.lock().await.clone();
+         let mut baseline = self.baseline.lock().await;
+         let mut projected = update.clone();
+         for message in &mut projected.messages {
+             self.secret_scrubber.project_message(message);
+         }
+-        self.session.record_world_state(&projected, instructions);
+-        *baseline = update.baseline.clone();
++        self.session
++            .record_world_state(&projected, instructions, host_prepared);
++        *baseline = InstalledWorldStateBaseline {
++            baseline: update.baseline.clone(),
++            host_prepared,
++        };
+     }
+ }

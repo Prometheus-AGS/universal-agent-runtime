@@ -9,6 +9,10 @@
       "id": "implementation-provenance-sources",
       "selector": {
         "paths": [
+          "packaging/native/default-config.yaml",
+          "packaging/native/linux/install.sh",
+          "packaging/native/macos/install.sh",
+          "packaging/native/windows/install.ps1",
           ".claude/rules/rust.md",
           ".claude/rules/typescript.md",
           "AGENTS.md",
@@ -44,7 +48,7 @@
     },
     {
       "id": "website-source",
-      "selector": { "prefixes": ["website/"] },
+      "selector": { "prefixes": ["website/"], "excludePaths": ["website/vendor/svgr-plugin-svgo/README.md"] },
       "disposition": "public",
       "owner": "documentation-site",
       "status": "current",
@@ -56,6 +60,26 @@
       "id": "private-assessment-and-handoff-evidence",
       "selector": {
         "paths": [
+          "docs/agent-fabric-convergence.md",
+          "docs/closeout/consolidation-2026-10-11.md",
+          "docs/dot-memory-capture-qualification.md",
+          "docs/operations/bauar-testing-handoff-2026-10-10.md",
+          "docs/operations/lifecycle-state-handoff.md",
+          "docs/operations/lifecycle-verification-command-proposal.md",
+          "docs/operations/lifecycle-verification-principal-repair-inventory-2026-10-21.json",
+          "docs/operations/lifecycle-verification-repair-inventory-2026-10-21.json",
+          "docs/operations/lifecycle-verification-result-embedding-2026-10-21-attempt-3.json",
+          "docs/operations/lifecycle-verification-results-2026-10-21.md",
+          "docs/operations/runtime-measurement-scope.md",
+          "docs/operations/uar-1.1.1-supervisor-setup.md",
+          "docs/releases/local-install-2026-09-05.md",
+          "docs/releases/v1.2.1-kubo.md",
+          "docs/releases/v1.2.3-acceptance.md",
+          "openspec/changes/archive/2026-09-04-thread-native-subagents/evidence/README.md",
+          "openspec/changes/archive/2026-09-04-typed-turn-default-flip/evidence/README.md",
+          "openspec/changes/archive/2026-09-05-classify-readiness-diagnostic-websocket-frame/README.md",
+          "openspec/changes/console-agent-teams/observations/README.md",
+          "scripts/acceptance/fixtures/intent-classifier-guest/README.md",
           "docs/assessments/evolution_state_2026-02-21.json",
           "docs/claude-24-of-24-handoff.md"
         ]
@@ -65,7 +89,7 @@
       "status": "historical",
       "publicationMode": "synthesis",
       "canonicalAuthority": "/docs/history/testing-methodology",
-      "rationale": "Raw evolution state and an operator execution handoff contain machine context and command history; public pages use reviewed synthesis only."
+      "rationale": "These assessment inputs, dated release records, fixture handoffs and execution inventories contain machine context, payloads or command history. Public pages use reviewed synthesis."
     },
     {
       "id": "historical-unshipped-system-designs",
@@ -87,6 +111,7 @@
       "id": "current-protocol-synthesis-sources",
       "selector": {
         "paths": [
+          "docs/agents/collaboration/v0.1.0-draft.1/schemas/custom-event.schema.json",
           "docs/API_CHAT_COMPLETION.md",
           "docs/protocols/ag-ui-profile.md"
         ]
@@ -120,6 +145,22 @@
       "selector": {
         "prefixes": ["docs/"],
         "excludePaths": [
+          "docs/agent-fabric-convergence.md",
+          "docs/agents/collaboration/v0.1.0-draft.1/schemas/custom-event.schema.json",
+          "docs/closeout/consolidation-2026-10-11.md",
+          "docs/dot-memory-capture-qualification.md",
+          "docs/operations/bauar-testing-handoff-2026-10-10.md",
+          "docs/operations/lifecycle-state-handoff.md",
+          "docs/operations/lifecycle-verification-command-proposal.md",
+          "docs/operations/lifecycle-verification-principal-repair-inventory-2026-10-21.json",
+          "docs/operations/lifecycle-verification-repair-inventory-2026-10-21.json",
+          "docs/operations/lifecycle-verification-result-embedding-2026-10-21-attempt-3.json",
+          "docs/operations/lifecycle-verification-results-2026-10-21.md",
+          "docs/operations/runtime-measurement-scope.md",
+          "docs/operations/uar-1.1.1-supervisor-setup.md",
+          "docs/releases/local-install-2026-09-05.md",
+          "docs/releases/v1.2.1-kubo.md",
+          "docs/releases/v1.2.3-acceptance.md",
           "docs/API_CHAT_COMPLETION.md",
           "docs/assessments/evolution_state_2026-02-21.json",
           "docs/claude-24-of-24-handoff.md",
@@ -187,6 +228,12 @@
       "id": "openspec-change-history",
       "selector": {
         "prefixes": ["openspec/changes/"],
+        "excludePaths": [
+          "openspec/changes/archive/2026-09-04-thread-native-subagents/evidence/README.md",
+          "openspec/changes/archive/2026-09-04-typed-turn-default-flip/evidence/README.md",
+          "openspec/changes/archive/2026-09-05-classify-readiness-diagnostic-websocket-frame/README.md",
+          "openspec/changes/console-agent-teams/observations/README.md"
+        ],
         "excludePrefixes": ["openspec/changes/docs-hosted-rustdoc-typedoc-docusaurus-ia/"]
       },
       "disposition": "public-normalize",
@@ -230,7 +277,18 @@
     },
     {
       "id": "vendored-readmes",
-      "selector": { "prefixes": ["vendor/"] },
+      "selector": {
+        "prefixes": ["vendor/"],
+        "paths": [
+          ".agents/skills/vercel-composition-patterns/README.md",
+          ".agents/skills/vercel-react-best-practices/README.md",
+          "frontend/vendor/a2ui-markdown-it/README.md",
+          "frontend/vendor/a2ui-react-reference-legacy/README.md",
+          "frontend/vendor/a2ui-react-reference/README.md",
+          "frontend/vendor/a2ui-web-core/README.md",
+          "website/vendor/svgr-plugin-svgo/README.md"
+        ]
+      },
       "disposition": "excluded",
       "owner": "third-party-vendor",
       "status": "historical",
@@ -243,6 +301,13 @@
       "selector": {
         "basenames": ["README.md"],
         "excludePaths": [
+          ".agents/skills/vercel-composition-patterns/README.md",
+          ".agents/skills/vercel-react-best-practices/README.md",
+          "frontend/vendor/a2ui-markdown-it/README.md",
+          "frontend/vendor/a2ui-react-reference-legacy/README.md",
+          "frontend/vendor/a2ui-react-reference/README.md",
+          "frontend/vendor/a2ui-web-core/README.md",
+          "scripts/acceptance/fixtures/intent-classifier-guest/README.md",
           "README.md",
           ".agent/skills/iterative-evolver/README.md",
           ".claude/skills/iterative-evolver/README.md",

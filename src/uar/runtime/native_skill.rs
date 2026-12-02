@@ -53,7 +53,7 @@ use crate::uar::tools::validate::ValidatorCompiler;
 /// ideal for latency-sensitive operations like system introspection, caching
 /// lookups, or internal state queries.
 #[async_trait::async_trait]
-pub trait NativeSkill: Send + Sync {
+pub trait NativeSkill: Send + Sync + super::tool_admission::native_implementation::Concrete {
     /// Only runtime-control handlers explicitly own local admission. Native
     /// effect tools retain the paired host's effect admission boundary.
     fn admission_owner(&self) -> crate::uar::persistence::tool_admission::AdmissionOwner {
@@ -294,8 +294,12 @@ pub(crate) async fn execute_native(
     let (send, receive) = tokio::sync::oneshot::channel();
     // Admission precedes any native I/O. Dropping a canceled run's model/tool
     // waiter cannot discard an accepted filesystem, memory, or process action.
-    scope.spawn(format!("native-tool:{}", skill.name()), async move {
-        let result = execute_native_in_scope(skill.as_ref(), args, &context).await;
+    let name = skill.name().to_owned();
+    let execution = super::tool_admission::HostDispatch::inherit(async move {
+        execute_native_in_scope(skill.as_ref(), args, &context).await
+    });
+    scope.spawn(format!("native-tool:{name}"), async move {
+        let result = execution.await;
         let _ = send.send(result);
         Ok(())
     })?;
@@ -303,7 +307,7 @@ pub(crate) async fn execute_native(
 }
 
 async fn execute_native_in_scope(
-    skill: &dyn NativeSkill,
+    skill: &(dyn NativeSkill + 'static),
     args: serde_json::Value,
     context: &NativeExecutionContext,
 ) -> anyhow::Result<NativeExecutionResult> {
@@ -317,7 +321,18 @@ async fn execute_native_in_scope(
         );
         skill.check_thread_policy(policy)?;
     }
-    let mut result = match skill.execute_with_context(args, context).await {
+    // The builtin handlers below perform asynchronous preparation before a
+    // separately guarded host handoff. A plugin with the same name still
+    // commits here at its own implementation.
+    let implementation = skill.implementation_type();
+    let deferred = implementation == std::any::TypeId::of::<crate::uar::tools::terminal_exec::TerminalExecTool>()
+        || (implementation == std::any::TypeId::of::<crate::uar::tools::web_fetch::WebFetchTool>()
+            && super::tool_admission::HostDispatch::tracks_knowledge())
+        || (implementation == std::any::TypeId::of::<super::native_skills::agents::AgentTool>()
+            && matches!(skill.name(), "spawn_agent" | "send_agent_message" | "interrupt_agent"));
+    let execution = skill.execute_with_context(args, context);
+    let outcome = if deferred { execution.await } else { super::tool_admission::HostDispatch::enter(execution).await? };
+    let mut result = match outcome {
         Ok(result) => result,
         Err(error) => {
             if matches!(skill.name(), "a2ui_render" | "presentation_render")

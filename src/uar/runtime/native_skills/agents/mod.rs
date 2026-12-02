@@ -22,6 +22,15 @@ enum Operation {
 }
 
 impl Operation {
+    const ALL: [Self; 5] = [Self::Spawn, Self::Send, Self::Wait, Self::List, Self::Interrupt];
+
+    fn approval_class(self) -> ApprovalClass {
+        match self {
+            Self::Wait | Self::List => ApprovalClass::NotRequired,
+            Self::Spawn | Self::Send | Self::Interrupt => ApprovalClass::Required,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Spawn => "spawn_agent",
@@ -111,7 +120,7 @@ impl Operation {
     }
 }
 
-struct AgentTool {
+pub(crate) struct AgentTool {
     operation: Operation,
     context: Arc<AgentToolContext>,
 }
@@ -154,10 +163,7 @@ impl NativeSkill for AgentTool {
     }
 
     fn approval_class(&self) -> ApprovalClass {
-        match self.operation {
-            Operation::Wait | Operation::List => ApprovalClass::NotRequired,
-            Operation::Spawn | Operation::Send | Operation::Interrupt => ApprovalClass::Required,
-        }
+        self.operation.approval_class()
     }
 
     fn exposure(&self) -> Exposure {
@@ -204,6 +210,20 @@ impl NativeSkill for AgentTool {
     }
 }
 
+/// Project names for model selection before the root service can capture its model binding.
+pub(crate) fn root_control_offers(
+    effective: &crate::uar::domain::policy::EffectiveRunPolicy,
+    artifact: &crate::uar::domain::artifact::AgentArtifact,
+) -> anyhow::Result<Vec<(&'static str, ApprovalClass)>> {
+    let tools = crate::uar::runtime::thread::policy_intersection::root_tool_selection(effective, artifact)?;
+    let may_spawn = crate::uar::runtime::thread::control::explicitly_authorizes_spawn(artifact)?;
+    Ok(Operation::ALL.into_iter()
+        .filter(|op| tools.ids.iter().any(|id| id == op.name()))
+        .filter(|op| !matches!(op, Operation::Spawn) || may_spawn)
+        .map(|op| (op.name(), op.approval_class()))
+        .collect())
+}
+
 /// Compile a fresh, context-bound registry containing only eligible operations.
 /// Missing explicit delegation authorization omits spawn even if a wildcard
 /// policy made its name eligible. Each call rechecks authorization at execution.
@@ -217,13 +237,7 @@ pub async fn registry_for_turn(
     context: Arc<AgentToolContext>,
 ) -> Result<NativeSkillRegistry, ToolAssemblyError> {
     let registry = NativeSkillRegistry::new();
-    for operation in [
-        Operation::Spawn,
-        Operation::Send,
-        Operation::Wait,
-        Operation::List,
-        Operation::Interrupt,
-    ] {
+    for operation in Operation::ALL {
         if context.permits(operation.name()) {
             registry
                 .register(AgentTool {

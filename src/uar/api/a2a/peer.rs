@@ -64,6 +64,15 @@ impl TrustedA2APeers {
         &self.source_instance_id
     }
 
+    #[cfg(feature = "server")]
+    pub(crate) fn require_direct_transport(&mut self, endpoint: &str) -> anyhow::Result<()> {
+        self.peers
+            .get_mut(endpoint)
+            .ok_or_else(|| anyhow::anyhow!("A2A endpoint is not a configured trusted UAR peer"))?
+            .client
+            .require_direct_transport()
+    }
+
     pub fn resolve(&self, endpoint: &str, agent_id: &str) -> anyhow::Result<TrustedA2APeer> {
         let peer = self
             .peers

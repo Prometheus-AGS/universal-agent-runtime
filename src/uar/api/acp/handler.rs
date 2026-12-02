@@ -6,6 +6,7 @@
 use crate::uar::security::credential_capture::AuthenticatedCredentialCapture;
 use super::types::*;
 use crate::AppState;
+use crate::uar::api::run_events::{PublicReadRefusal, checked_public_run, checked_retained_knowledge};
 use crate::uar::security::claims::UserContext;
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -422,10 +423,12 @@ async fn handle_runs_create(
             }
         }
         let preparation = match crate::uar::api::client_tools::prepare(
-            state.run_manager.as_ref(), store.as_ref(), &owner_id, user.tenant_id.as_ref().map(|tenant| tenant.as_str()),
+            state.run_manager.as_ref(), store.as_ref(), user,
             &request.artifact.id, &input,
         ).await {
             Ok(preparation) => preparation,
+            Err(error) if error.is::<crate::uar::rag::authority::KnowledgeBlocked>() => return read_refusal(id,
+                error.downcast_ref::<PublicReadRefusal>().copied().unwrap_or(PublicReadRefusal::KnowledgeBlocked)),
             Err(error) => return JsonRpcResponse::err(id, RPC_INVALID_PARAMS, error.to_string()),
         };
         if let Some(restored) = session_to_restore.take() {
@@ -439,7 +442,15 @@ async fn handle_runs_create(
                 request.client_tools = Some(input);
                 continuation_claim = Some(claim);
             }
-            crate::uar::api::client_tools::ClientToolPreparation::Replay { response, .. } => return JsonRpcResponse::ok(id, response),
+            crate::uar::api::client_tools::ClientToolPreparation::Replay { response, knowledge_runs, .. } => {
+                let _lease = match checked_retained_knowledge(&state.run_manager, user, &knowledge_runs).await {
+                    Ok(lease) => lease,
+                    Err(reason) => return read_refusal(id, reason),
+                };
+                let mut packet = JsonRpcResponse::ok(id, response);
+                packet.knowledge_runs = knowledge_runs;
+                return packet;
+            }
         }
     }
     request.session_id = continuation_claim.as_ref().map_or(Some(session_id), |claim| claim.session_id.clone());
@@ -454,6 +465,16 @@ async fn handle_runs_create(
         match state.run_manager.await_settled_run_status(&run_id).await {
             Ok(crate::uar::domain::runs::RunStatus::Done) => {}
             Ok(status) => {
+                let (_source, lease) = match checked_public_run(&state.run_manager, user, &run_id).await {
+                    Ok(checked) => checked,
+                    Err(error) => return read_refusal(id, error.refusal().unwrap_or(PublicReadRefusal::KnowledgeBlocked)),
+                };
+                if events.iter().any(|event| event.get("type").and_then(Value::as_str) == Some("Error")
+                    && event.pointer("/data/code").and_then(Value::as_str).is_some_and(|code|
+                        code == PublicReadRefusal::KnowledgeBlocked.code() || code == PublicReadRefusal::ToolOutcomeUnknown.code())) {
+                    drop(lease);
+                    return read_refusal(id, PublicReadRefusal::for_run(&state.run_manager, user, &run_id).await);
+                }
                 let observed_error = if status == crate::uar::domain::runs::RunStatus::Error {
                     events.iter().find_map(|event| {
                         if event.get("type").and_then(Value::as_str) != Some("Error") { return None; }
@@ -462,8 +483,10 @@ async fn handle_runs_create(
                         Some(format!("{code}: {message}"))
                     })
                 } else { None };
-                return JsonRpcResponse::err(id, RPC_INTERNAL_ERROR, observed_error
+                let mut packet = JsonRpcResponse::err(id, RPC_INTERNAL_ERROR, observed_error
                     .unwrap_or_else(|| format!("Caller-tool run did not settle successfully: {status:?}")));
+                if lease.is_some() { packet.knowledge_runs.insert(run_id); }
+                return packet;
             }
             Err(error) => return JsonRpcResponse::err(id, RPC_INTERNAL_ERROR, error.to_string()),
         }
@@ -503,16 +526,23 @@ async fn handle_runs_create(
                 Err(error) => return JsonRpcResponse::err(id, RPC_INTERNAL_ERROR, error.to_string()),
             }
         }
+        let (_, lease) = match checked_public_run(&state.run_manager, user, &run_id).await {
+            Ok(checked) => checked,
+            Err(error) => return read_refusal(id, error.refusal().unwrap_or(PublicReadRefusal::KnowledgeBlocked)),
+        };
         if let Some(claim) = continuation_claim {
             let Some(store) = state.persistence.as_ref() else {
                 return JsonRpcResponse::err(id, RPC_INTERNAL_ERROR, "Caller-tool persistence disappeared");
             };
             let persisted_events = result["events"].as_array().cloned().unwrap_or_default();
-            if let Err(error) = crate::uar::api::client_tools::complete(store.as_ref(), &claim, result.clone(), persisted_events).await {
+            if let Err(error) = crate::uar::api::client_tools::bounded_handoff(&state.run_manager, &lease,
+                crate::uar::api::client_tools::complete(store.as_ref(), &claim, &run_id, result.clone(), persisted_events)).await {
                 return JsonRpcResponse::err(id, RPC_INTERNAL_ERROR, error.to_string());
             }
         }
-        return JsonRpcResponse::ok(id, result);
+        let mut packet = JsonRpcResponse::ok(id, result);
+        packet.knowledge_runs.insert(run_id);
+        return packet;
     }
 
     JsonRpcResponse::ok(
@@ -556,6 +586,14 @@ async fn collect_client_tool_run(state: &AppState, run_id: &str) -> anyhow::Resu
     }
 }
 
+pub(super) fn read_refusal(id: Option<Value>, reason: PublicReadRefusal) -> JsonRpcResponse {
+    let mut response = JsonRpcResponse::err(id, RPC_INVALID_PARAMS, reason.message());
+    if let Some(error) = &mut response.error {
+        error.data = Some(json!({"code": reason.code()}));
+    }
+    response
+}
+
 async fn handle_runs_get(
     id: Option<Value>,
     params: Option<Value>,
@@ -587,6 +625,7 @@ async fn handle_runs_get(
                 }).collect::<String>()
             });
             let mut durable_client_tools = Value::Null;
+            let mut handoff_sources = std::collections::BTreeSet::new();
             if let Some(store) = state.persistence.as_ref().filter(|store| store.supports_durable_client_tools()) {
                 let owner = match acp_owner_key(user) {
                     Ok(owner) => owner,
@@ -596,6 +635,10 @@ async fn handle_runs_get(
                     &owner, user.tenant_id.as_ref().map(|tenant| tenant.as_str()), &r.agent_id, &run_id,
                 ).await {
                     Ok(Some(row)) if row.protocol == "acp" => {
+                        handoff_sources.insert(row.source_run_id.clone());
+                        if let Some(source) = &row.execution_source {
+                            handoff_sources.insert(source.run_id.clone());
+                        }
                         if let Err(error) = crate::uar::api::client_tools::confirm_handoff_for_run(
                             state.run_manager.as_ref(), store.as_ref(), &owner,
                             user.tenant_id.as_ref().map(|tenant| tenant.as_str()), &r.agent_id, &run_id,
@@ -610,18 +653,31 @@ async fn handle_runs_get(
                     Err(error) => return JsonRpcResponse::err(id, RPC_INTERNAL_ERROR, error.to_string()),
                 }
             }
-            JsonRpcResponse::ok(
-            id,
-            json!({
-                "run_id": run_id,
-                "status": format!("{:?}", r.status),
-                "agent_id": r.agent_id,
-                "conversation_id": r.conversation_id,
-                "output": output,
-                "pending_client_tools": pending,
-                "client_tool_continuation": durable_client_tools,
-            }),
-        )
+            let authorization = if handoff_sources.is_empty() {
+                checked_public_run(&state.run_manager, user, &run_id).await.map(|(_, lease)| lease)
+                    .map_err(|error| error.refusal().unwrap_or(PublicReadRefusal::KnowledgeBlocked))
+            } else {
+                checked_retained_knowledge(&state.run_manager, user, &handoff_sources).await
+            };
+            let lease = match authorization {
+                Ok(lease) => lease,
+                Err(reason) => return read_refusal(id, reason),
+            };
+            if lease.is_some() { handoff_sources.insert(run_id.clone()); }
+            let mut packet = JsonRpcResponse::ok(
+                id,
+                json!({
+                    "run_id": run_id,
+                    "status": format!("{:?}", r.status),
+                    "agent_id": r.agent_id,
+                    "conversation_id": r.conversation_id,
+                    "output": output,
+                    "pending_client_tools": pending,
+                    "client_tool_continuation": durable_client_tools,
+                }),
+            );
+            packet.knowledge_runs = handoff_sources;
+            packet
         },
         None => JsonRpcResponse::err(id, ACP_RUN_NOT_FOUND, format!("Run '{run_id}' not found")),
     }

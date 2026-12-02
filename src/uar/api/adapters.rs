@@ -436,21 +436,27 @@ pub fn to_agui_spec_event(event: &NormalizedEvent) -> Option<(&'static str, serd
             run_id.as_deref(),
             serde_json::json!({ "category": category, "reason": reason }),
         ),
-        NormalizedEvent::RuntimeStep { run_id, step, kind } => {
-            let event_type = if kind == "started" {
-                "STEP_STARTED"
-            } else {
-                "STEP_FINISHED"
+        NormalizedEvent::RuntimeStep { run_id, step, kind, graph, tool, observed_at } => {
+            let step_name = graph.as_ref().map_or_else(|| format!("step-{step}"), |graph| graph.node_id.clone());
+            let event_type = match kind.as_str() {
+                "started" => "STEP_STARTED",
+                "finished" => "STEP_FINISHED",
+                _ => return Some(custom("uar.runtime.step", Some(run_id), json!({
+                    "step": step, "status": kind, "graph": graph, "tool": tool, "observedAt": observed_at,
+                }))),
             };
-            (
-                event_type,
-                serde_json::json!({
-                    "type": event_type, "profile": PROFILE,
-                    "stepId": format!("step-{step}"),
-                    "stepName": format!("step-{step}"),
-                    "threadId": run_id, "runId": run_id
-                }),
-            )
+            let mut payload = json!({
+                "type": event_type, "profile": PROFILE,
+                "stepId": format!("step-{step}"), "stepName": step_name,
+                "threadId": run_id, "runId": run_id
+            });
+            if let Some(at) = observed_at {
+                payload["timestamp"] = json!(at.timestamp_millis());
+            }
+            if let Some(graph) = graph {
+                payload["metadata"] = json!({"uar":{"graph":graph,"status":kind}});
+            }
+            (event_type, payload)
         }
         NormalizedEvent::McpServerStateChanged { run_id, lifecycle } => custom(
             "uar.mcp.server_state",

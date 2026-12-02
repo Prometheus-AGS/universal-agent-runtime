@@ -57,6 +57,7 @@ async fn manager_with_run(captured: bool) -> RunManager {
     manager.active_runs.write().await.insert(
         "run".into(),
         RunStreamState {
+            attempts: Default::default(),
             run: Run {
                 run_id: "run".into(),
                 agent_id: "agent".into(),
@@ -82,6 +83,7 @@ async fn manager_with_run(captured: bool) -> RunManager {
             completion: None,
             delegation: None,
             tool_admission: None,
+            knowledge_dispatch: None,
             actor_spawn_descriptor: None,
             actor_tool_approval: None,
             started_at: Instant::now(),

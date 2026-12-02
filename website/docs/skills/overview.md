@@ -44,7 +44,7 @@ scope. The most specific explicit decision wins:
 3. global.
 
 A scoped change affects matching on the next request without requiring a
-restart. A run already in flight keeps the binding established at run start.
+restart. The original binding limits which skills an in-flight run can activate. Catalog-mode activation also consults current authority before exposing a skill body.
 Scoped configuration is durable and survives restart and built-in
 re-registration.
 
@@ -95,6 +95,16 @@ when default seeding is enabled; those built-ins are durable and restart-safe.
 Generated-skill registration is off by default and requires an explicit host
 opt-in. An embedded host with no embedding backend still has keyword matching;
 it must not claim semantic matching from that fallback.
+
+## Catalog activation and context limits
+
+The default `harness.skill_activation_mode` is `legacy_overlay`. With `catalog`, a candidate match helps the model discover a skill. When the model requests activation, the host rechecks the current skill, the bound owner, applicable role, agent revision and effective policy. A changed definition or withdrawn permission can therefore refuse activation after discovery. If this happens, inspect the selected skill and its current scoped settings before starting a fresh turn. [Current activation checks](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/uar/runtime/skills/current_authority.rs).
+
+Active instructions are attached to the prepared request. The canonical history can retain a reference without copying the instruction body into every turn. The host checks the per-skill, combined and request allowances. If the full active instructions cannot fit, `skill_budget_overflow` identifies the exceeded scope. Reattachment receipts report token estimates, model and content digests. They let you compare projections without recording private instruction text. [Reattachment and receipts](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/uar/runtime/skills/retention.rs).
+
+## Measure skill selection and task completion
+
+The `eval skill-quality` CLI has two uses. With `--contract` alone it checks the frozen 20-case, eight-threshold contract and explicitly reports that measurement was unexercised. To compare measured runs, also provide `--evidence`, the independently pinned `--evidence-sha256`, and the premeasurement `--fixture-sha256`. The evaluator joins host attempts to provider receipts, checks the eligible ranking and compares the observed task result with the fixture. A match, a tool proposal and a successful user task are distinct observations. This comparison requires the corresponding journals and does not follow from a successful graph resume. [Skill evaluation CLI](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/uar/eval/skill_quality.rs).
 
 ## Activation and observable state
 

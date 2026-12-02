@@ -86,12 +86,11 @@ impl NativeSkill for ActivateSkillTool {
             .ok_or_else(|| anyhow::anyhow!("skill_id must be a string"))?;
         let mut context = self.context.lock().await;
         match activate(skill_id, &mut context, InvokeType::Model).await {
-            Ok(activated) => Ok(json!({
-                "status": "activated",
-                "skill_id": activated.skill.skill_id,
-                "invoke_type": activated.invoke_type,
-                "sequence": activated.sequence,
-            })),
+            Ok(activated) => {
+                let mut receipt = activated.receipt();
+                receipt["status"] = json!("activated");
+                Ok(receipt)
+            }
             Err(failure) => Ok(json!({"status": "activation_failed", "failure": failure})),
         }
     }

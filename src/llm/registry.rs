@@ -584,6 +584,25 @@ impl ProviderRegistry {
         Ok(())
     }
 
+    /// Commit the config-owned setting while readers still see the previous route.
+    /// The caller holds the provider administration guard.
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) async fn commit_config_default(
+        &self,
+        previous: &str,
+        next: &str,
+        commit: impl std::future::Future<Output = anyhow::Result<()>>,
+    ) -> anyhow::Result<()> {
+        let mut default = self.default_id.write().await;
+        anyhow::ensure!(
+            default.as_deref() == Some(previous),
+            "the effective provider default changed during reload"
+        );
+        commit.await?;
+        *default = Some(next.to_owned());
+        Ok(())
+    }
+
     /// Resolve a provider/model pair into an `LlmConfig` for the liter-llm driver.
     pub async fn resolve_to_llm_config(&self, provider_id: &str, model: &str) -> Option<LlmConfig> {
         let providers = self.providers.read().await;

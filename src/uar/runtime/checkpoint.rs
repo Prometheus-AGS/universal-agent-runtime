@@ -11,6 +11,56 @@ use std::fmt::Write as _;
 /// applied when a graph checkpoint was written.
 pub const CHECKPOINT_AUTHORIZATION_DIGEST_KEY: &str = "_checkpoint_authorization_digest";
 
+/// Sticky enrollment identity. Only a matching live host policy can grant
+/// reduction rights. The durable copy can only require protection.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProtectedHistoryProvenance {
+    pub(crate) owner_id: String,
+    pub(crate) session_id: String,
+    pub(crate) agent_revision: String,
+    pub(crate) grant_sha256: String,
+    pub(crate) prefix_len: usize,
+    pub(crate) prefix_sha256: String,
+    /// Exact unsealed state observed before first enrollment. Older seals can only continue an existing enrollment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) enrollment_base_sha256: Option<String>,
+}
+
+impl ProtectedHistoryProvenance {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.owner_id.is_empty()
+                && !self.session_id.is_empty()
+                && !self.agent_revision.is_empty()
+                && valid_sha256(&self.grant_sha256)
+                && valid_sha256(&self.prefix_sha256)
+                && self.enrollment_base_sha256.as_deref().is_none_or(valid_sha256),
+            "invalid protected history provenance"
+        );
+        Ok(())
+    }
+
+    /// Read only from the integrity-checked checkpoint source run.
+    pub(crate) fn from_checkpoint_context(context: &serde_json::Value) -> anyhow::Result<Option<Self>> {
+        let Some(value) = context.pointer("/host_context/protected_history") else {
+            return Ok(None);
+        };
+        let provenance: Self = serde_json::from_value(value.clone())?;
+        provenance.validate()?;
+        Ok(Some(provenance))
+    }
+
+    /// The sealed source-run envelope already carries this host-owned object.
+    pub(crate) fn write_checkpoint_context(&self, context: &mut serde_json::Value) -> anyhow::Result<()> {
+        self.validate()?;
+        let host = context.get_mut("host_context").and_then(serde_json::Value::as_object_mut)
+            .ok_or_else(|| anyhow::anyhow!("checkpoint host context unavailable"))?;
+        host.insert("protected_history".into(), serde_json::to_value(self)?);
+        Ok(())
+    }
+}
+
 /// Integrity and authorization metadata added to current checkpoints.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CheckpointProtection {

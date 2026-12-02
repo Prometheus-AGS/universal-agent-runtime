@@ -62,7 +62,7 @@ searches owner-scoped records before the model call. Set a finite
 automatic selection with `memory_relevance_not_configured`. Selection prepares a
 bounded context block. Inspect the final provider input to prove submission,
 since a later policy or budget check can exclude it. See
-[RC3 memory verification](../release-candidate.md#index-documents-embed-data-and-use-memory).
+[RC3 memory verification](../release-candidate-rc4.md#index-documents-embed-data-and-use-memory).
 
 When `auto_capture` is active, UAR examines the completed user/assistant turn
 after the stream reaches a terminal run event. Newly captured records are

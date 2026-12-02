@@ -6,7 +6,7 @@
 
 use std::{collections::HashMap, pin::Pin, sync::Arc};
 
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use prost_types::{Struct, Timestamp, Value, value::Kind};
 use tonic::{Request, Response, Status};
 
@@ -134,32 +134,43 @@ impl GrpcV1Service {
         &self, caller: VerifiedGrpcCaller, task: Task, history_length: Option<usize>,
     ) -> Result<Pin<Box<dyn Stream<Item = Result<StreamResponse, Status>> + Send + 'static>>, Status> {
         let mut updates = self.state.threads.subscribe_durable(&caller.owner, &caller.agent_id, &task).await.map_err(task_error)?;
-        Ok(Box::pin(async_stream::stream! {
+        let threads = Arc::clone(&self.state.threads);
+        let stream = async_stream::stream! {
             let mut first = true;
             while let Some(update) = updates.recv().await {
                 let task = match update {
                     Ok(task) => task,
-                    Err(_) => { yield Err(Status::unavailable("task event stream lost; reconcile exact task before resubscribing")); break; }
+                    Err(_) => { yield (Err(Status::unavailable("task event stream lost; reconcile exact task before resubscribing")), None); break; }
                 };
                 let projected = task_to_pb(&task, history_length, true);
-                if first {
+                let payloads = if first {
                     first = false;
-                    yield Ok(StreamResponse { payload: Some(pb::stream_response::Payload::Task(projected)) });
+                    vec![pb::stream_response::Payload::Task(projected)]
                 } else {
-                    for artifact in projected.artifacts {
-                        yield Ok(StreamResponse { payload: Some(pb::stream_response::Payload::ArtifactUpdate(pb::TaskArtifactUpdateEvent {
+                    let mut payloads = projected.artifacts.into_iter().map(|artifact|
+                        pb::stream_response::Payload::ArtifactUpdate(pb::TaskArtifactUpdateEvent {
                             task_id: task.id.clone(), context_id: task.context_id.clone().unwrap_or_default(),
                             artifact: Some(artifact), append: false, last_chunk: true,
                             metadata: struct_from_metadata(&task.metadata),
-                        })) });
-                    }
-                    yield Ok(StreamResponse { payload: Some(pb::stream_response::Payload::StatusUpdate(pb::TaskStatusUpdateEvent {
+                        })).collect::<Vec<_>>();
+                    payloads.push(pb::stream_response::Payload::StatusUpdate(pb::TaskStatusUpdateEvent {
                         task_id: task.id.clone(), context_id: task.context_id.clone().unwrap_or_default(),
                         status: projected.status, metadata: struct_from_metadata(&task.metadata),
-                    })) });
+                    }));
+                    payloads
+                };
+                for payload in payloads {
+                    let mut lease = None;
+                    if let Err(error) = threads.authorize_task_output(&caller.user, &caller.agent_id, &task, &mut lease).await {
+                        drop(lease);
+                        yield (Err(task_error(error)), None);
+                        return;
+                    }
+                    yield (Ok(StreamResponse { payload: Some(payload) }), lease);
                 }
             }
-        }))
+        };
+        Ok(Box::pin(stream.map(|(frame, _lease)| frame)))
     }
 
 }
@@ -172,6 +183,7 @@ fn admission_error(error: A2aAdmissionError) -> Status {
 }
 
 fn task_error(error: TaskError) -> Status {
+    if let Some(reason) = error.read_refusal() { return super::grpc::read_refusal_status(reason); }
     match error {
         TaskError::NotFound => Status::not_found("task not found"),
         TaskError::Conflict => Status::failed_precondition("task cannot perform this operation"),
@@ -501,7 +513,9 @@ impl A2aService for GrpcV1Service {
         &self,
         request: Request<SendMessageRequest>,
     ) -> Result<Response<SendMessageResponse>, Status> {
-        let (task, _, history_length) = self.send_task(request, false).await?;
+        let (task, caller, history_length) = self.send_task(request, false).await?;
+        let mut lease = None;
+        self.state.threads.authorize_task_output(&caller.user, &caller.agent_id, &task, &mut lease).await.map_err(task_error)?;
         Ok(Response::new(SendMessageResponse {
             payload: Some(pb::send_message_response::Payload::Task(task_to_pb(&task, history_length, true))),
         }))
@@ -534,6 +548,8 @@ impl A2aService for GrpcV1Service {
             .get_durable(&caller.owner, &caller.agent_id, &request.id)
             .await
             .map_err(task_error)?;
+        let mut lease = None;
+        self.state.threads.authorize_task_output(&caller.user, &caller.agent_id, &task, &mut lease).await.map_err(task_error)?;
         Ok(Response::new(task_to_pb(
             &task,
             request.history_length.map(|value| value.max(0) as usize),
@@ -590,11 +606,11 @@ impl A2aService for GrpcV1Service {
                 .map(|index| index + 1)
                 .ok_or_else(|| Status::invalid_argument("invalid page_token"))?,
         };
-        let page = tasks
-            .into_iter()
-            .skip(start)
-            .take(requested_page_size as usize)
-            .map(|task| {
+        let mut lease = None;
+        let selected = tasks.into_iter().skip(start).take(requested_page_size as usize).collect::<Vec<_>>();
+        self.state.threads.authorize_task_outputs(&caller.user, &caller.agent_id, &selected, &mut lease)
+            .await.map_err(task_error)?;
+        let page = selected.into_iter().map(|task| {
                 task_to_pb(
                     &task,
                     request.history_length.map(|value| value.max(0) as usize),
@@ -631,6 +647,8 @@ impl A2aService for GrpcV1Service {
             .cancel_durable(&caller.owner, &caller.agent_id, &request.id)
             .await
             .map_err(task_error)?;
+        let mut lease = None;
+        self.state.threads.authorize_task_output(&caller.user, &caller.agent_id, &task, &mut lease).await.map_err(task_error)?;
         Ok(Response::new(task_to_pb(&task, None, true)))
     }
 

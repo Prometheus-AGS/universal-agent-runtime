@@ -560,7 +560,7 @@ impl CapturedThreadKernel {
         let tools = child.tools.ids.iter().cloned().collect::<HashSet<_>>();
         let mcp = self.mcp.filtered(Some(&servers), Some(&tools));
         mcp.require_bound_servers(servers.iter().map(String::as_str))?;
-        let models = self.resources.models.for_policy(&turn.policy)?;
+        let mut models = self.resources.models.for_policy(&turn.policy)?;
         let sandbox = self
             .resources
             .sandbox
@@ -608,7 +608,10 @@ impl CapturedThreadKernel {
             .run_id
             .clone()
             .ok_or_else(|| anyhow::anyhow!("Child run ID is missing"))?;
+        let cancellation = turn.cancellation.child_token();
+        models.bind_child(&run_id, cancellation.clone())?;
         let bindings = InheritedRunBindings {
+            standalone_tool_admission: self.resources.standalone_tool_admission,
             collaboration_binding: self.resources.collaboration_binding.clone(),
             instance_binding: self.resources.instance_binding.clone(),
             policy: turn.policy,
@@ -625,7 +628,6 @@ impl CapturedThreadKernel {
             approvals: self.resources.approvals.for_child(),
         };
         self.require_live_root().await?;
-        let cancellation = self.resources.cancellation.child_token();
         let _lifetime = ChildExecutionLifetime(cancellation.clone());
         let execution =
             self.manager

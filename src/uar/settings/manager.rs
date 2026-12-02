@@ -750,6 +750,26 @@ impl SettingsManager {
         self.effective.write().await.insert(key.to_string(), value);
     }
 
+    #[cfg(feature = "postgres-backend")]
+    pub(crate) async fn commit_config_default(
+        &self,
+        transaction: sqlx::Transaction<'static, sqlx::Postgres>,
+        setting: Settings,
+    ) -> Result<()> {
+        let mut cache = self.cache.write().await;
+        let mut effective = self.effective.write().await;
+        transaction.commit().await?;
+        effective.insert(setting.key.clone(), setting.data.clone());
+        cache.insert(
+            setting.key.clone(),
+            CacheEntry {
+                setting,
+                meta: SettingsMeta::from_config(SettingSource::ConfigFile),
+            },
+        );
+        Ok(())
+    }
+
     /// Reset only the revision the caller inspected.
     pub async fn reset_to_default_if_revision(
         &self,

@@ -1,5 +1,6 @@
 // frontend/src/entities/bootstrap.ts
 import {
+  registerConfigReloadEntities,
   configureEngine,
   createPGlitePersistenceAdapter,
   registerSessionConfigurationEntities,
@@ -78,6 +79,7 @@ export async function bootstrapEntityGraph() {
   registerPresentationEntities();
   registerPresentationAssignmentEntities();
   registerPresentationProvenanceEntities();
+  registerConfigReloadEntities();
   registerA2uiActionEntities();
   registerChatTurnEntities();
   registerTeamEntities();

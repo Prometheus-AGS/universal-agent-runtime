@@ -1,5 +1,7 @@
 # User-outcome acceptance
 
+> **Historical — superseded 2026-12-02.** [Local verification](https://prometheus-ags.github.io/universal-agent-runtime/docs/history/local-verification)
+
 > Historical implementation retained for reference. The operator replaced this packet-based process with one-at-a-time manual BDD scripts in `scripts/behaviors/`. Its former gate and credential setup requirements are not instructions for the active manual sequence. Consult `.prometheus/verification/macos-behavior-ledger.md` for completed behaviors.
 
 Source authored for `reengineer-user-outcome-verification` task2.1. Verification

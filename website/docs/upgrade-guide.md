@@ -65,6 +65,31 @@ Keep the persistence provider and location stable unless the release supplies a
 tested migration. Never start an older binary against data changed by a newer
 engine unless the release explicitly declares backward readability.
 
+## Upgrade from 1.4.0-rc.6 to RC.7
+
+RC.7 adds storage for resuming a checkpointed run. A protected checkpoint
+binds the captured state to its owner, source run and runtime instance. A
+durable claim records which continuation owns the right to resume that source
+run. This matters after a restart, when two executors could otherwise act on
+the same work. An older checkpoint missing the protected history cannot supply
+that evidence retroactively.
+
+| Deployment | What happens on startup |
+|---|---|
+| PostgreSQL | The provider runs its embedded SQLx migrations. Migration `20261125000000_protected_checkpoints.sql` creates tables for runtime epochs, protected envelopes, continuation claims and supervisor challenges. The unique owner/source-run claim and its checkpoint references are enforced in the database. |
+| SurrealDB | The provider initializes checkpoint, epoch, claim and claim-history tables in its configured database. Its run-history and A2A schema updates add optional fields used to coordinate terminal events, admitted runs and continuation claims. File-backed SurrealKV qualifies as local durable storage. Remote SurrealDB requires the trusted host's existing durability attestation for durable work. |
+
+Take a consistent backup before the first RC.7 start. On an isolated restored
+copy, open a known RC.6 run as the same owner and verify its history. For a new
+RC.7 run that produced a protected checkpoint, inspect
+`GET /api/uar/runs/{run_id}/checkpoints`, including `execution_restorable` and
+any `unavailable_reason`. Listing a checkpoint and successfully resuming
+it are separate observations. See [Inspect runs](./operations/runs.md) for
+the continuation workflow. Preserve the original backup if you need to
+redeploy RC.6. Creating the new records supplies no downgrade procedure for
+work accepted after cutover.
+[PostgreSQL migration](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f937f9d6a8ed263cac91675eef398e5d5b/migrations/20261125000000_protected_checkpoints.sql) · [SurrealDB initialization](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f937f9d6a8ed263cac91675eef398e5d5b/src/uar/persistence/providers/surreal_host.rs)
+
 ## Historical RC3 embedded SurrealKV upgrade
 
 Current deployments use SurrealDB 4.0. The procedure below describes the
@@ -80,7 +105,7 @@ the verified 3.3 snapshot, and account for accepted writes on the candidate firs
 
 Follow the [embedded upgrade runbook](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/v1.4.0-rc.4/docs/operations/embedded-surrealdb-4-upgrade.md)
 for eligibility and command details. Start with a fresh volume for a first
-[RC4 evaluation](./release-candidate.md).
+[RC4 evaluation](./release-candidate-rc4.md).
 
 ## Apply the upgrade
 

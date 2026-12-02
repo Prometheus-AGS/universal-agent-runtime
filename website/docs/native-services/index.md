@@ -3,7 +3,10 @@ sidebar_position: 1
 title: Native services
 description: Install UAR 1.0 as a supervised local service on macOS, Linux, or Windows.
 source_records:
-  - packaging/native
+  - packaging/native/macos/install.sh
+  - packaging/native/linux/install.sh
+  - packaging/native/windows/install.ps1
+  - packaging/native/default-config.yaml
   - docs/DEPLOYMENT.md
 current_authority: /docs/native-services
 ---

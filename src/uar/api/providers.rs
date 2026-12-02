@@ -376,6 +376,7 @@ async fn set_default(
     State(state): State<ProviderApiState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorResponse>)> {
+    let _administration = state.registry.administration_guard().await;
     let Some(provider) = state.registry.get(&id).await else {
         return Err((
             StatusCode::NOT_FOUND,
@@ -461,6 +462,7 @@ async fn test_provider(
     ))?;
     let model = request
         .model
+        .filter(|id| !id.is_empty())
         .or_else(|| provider.default_model.clone())
         .or_else(|| {
             provider
@@ -537,8 +539,15 @@ async fn test_provider(
     // The probe is real inference too: use the caller's bounded cap, or the
     // existing response reserve only when the configured model has capacity.
     let configured_model = provider.models.iter().find(|entry| entry.id == model);
-    let (catalog_provider, catalog_model) = crate::llm::registry::split_model_string_pub(&llm_config.model);
-    let catalog = crate::llm::catalog::ModelCatalog::global().model(&catalog_provider, &catalog_model);
+    let catalog = crate::llm::catalog::ModelCatalog::global();
+    let catalog = catalog.model(&id, &model).or_else(|| {
+        // Custom endpoints with bare model IDs historically inherit standard catalog limits.
+        if model.contains('/') {
+            return None;
+        }
+        let (provider, bare_model) = crate::llm::registry::split_model_string_pub(&llm_config.model);
+        catalog.model(&provider, &bare_model)
+    });
     let capacity = configured_model.and_then(|entry| entry.context_window).map(u64::from)
         .or_else(|| catalog.map(|entry| entry.limits.context_window).filter(|limit| *limit > 0));
     let maximum_output = configured_model.and_then(|entry| entry.max_output_tokens).map(u64::from)
@@ -551,9 +560,12 @@ async fn test_provider(
             error: "Provider validation requires known model capacity and a positive bounded output allowance".into(),
         })));
     }
-    let driver = crate::llm::LiterLlmDriver::new(
+    let driver = crate::llm::LiterLlmDriver::from_selected_route(
         crate::config::build_client_config(&llm_config),
-        llm_config.model,
+        llm_config.model.clone(),
+        llm_config.host_provider_kind.as_deref().unwrap_or(&id),
+        llm_config.qualified_model_name(),
+        model.clone(),
         None,
     )
     .map_err(|error| {

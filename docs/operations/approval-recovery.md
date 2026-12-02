@@ -4,14 +4,15 @@ Current source-defined scope and exact-artifact evidence are separated in the
 [canonical recovery table](../product-support-matrix.md#execution-and-recovery-guarantees)
 and [final checklist](../releases/v1.4.0-final.md). Current whole-set/container
 qualification remains unverified; retained historical receipts are not new
-acceptance. PostgreSQL checkpoint continuation refuses with the actual
-`checkpoint_resume_unsupported` code even though approval history can persist.
+acceptance. Query `GET /api/uar/persistence/capabilities` on the deployment to
+check whether its store supports durable approvals and protected checkpoint resume.
 
 An ordinary tool-loop approval can survive an orderly runtime restart. The
 trusted host first commits a protected pre-effect checkpoint, then publishes
-the pending challenge. Local SurrealKV and qualified durable networked
-SurrealDB support this path. PostgreSQL and unattested remote stores retain
-approval history but do not reconstruct executable checkpoint continuations.
+the pending challenge. RC.7 implements the protected checkpoint and approval
+storage paths on PostgreSQL, local SurrealKV and qualified durable networked
+SurrealDB. An unattested remote SurrealDB store cannot authorize executable
+checkpoint continuation.
 
 The uncomfortable constraint: killing the original process does not prove
 that it stopped executing or that its effects are known. A pending row, a
@@ -146,8 +147,10 @@ Each supported profile runs `pending-restart`, `race`, `deny`, `expiration`,
 `legacy-deny` and `invalidation-outage`.
 The expiry case waits for the original real five-minute deadline. Identity,
 missing-ID, missing-resource and caller-history negatives are included in
-`pending-restart`. Unattested remote and PostgreSQL controls assert unsupported
-resume with no new model request or effect. Protocol peers do not certify
+`pending-restart`. The original unattested-remote and PostgreSQL controls
+expected unsupported resume with no new model request or effect. The PostgreSQL
+expectation predates RC.7 support and cannot qualify a current deployment.
+Protocol peers do not certify
 genuine provider inference or arbitrary infrastructure durability.
 
 `legacy-deny` proves a current unbound pending row can become denied with no

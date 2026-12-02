@@ -5,6 +5,8 @@ import { useConfiguredModels } from "@/platform/entities";
 import { configuredModelOptions, modelCountLabel, sourceStatus } from "./picker-options";
 
 export interface ModelPickerProps {
+  /** Session overrides use verified model routes visible to the current user. */
+  source?: "configured" | "session";
   /** The `provider/model` route, or an empty string when nothing is chosen. */
   value: string;
   onChange: (route: string) => void;
@@ -25,6 +27,7 @@ export interface ModelPickerProps {
  * configured-model list.
  */
 export function ModelPicker({
+  source = "configured",
   value,
   onChange,
   id,
@@ -36,10 +39,16 @@ export function ModelPicker({
   className,
   disabled,
 }: ModelPickerProps) {
-  const { items, isLoading, error } = useConfiguredModels();
-  const options = useMemo(() => configuredModelOptions(items), [items]);
+  const { items, isLoading, error } = useConfiguredModels(source);
   const errorMessage = error?.message ?? null;
-  const status = sourceStatus({ loaded: !isLoading, error: errorMessage, count: items.length });
+  const sessionCatalogFailed = source === "session" && error !== null;
+  const options = useMemo(
+    () => sessionCatalogFailed ? [] : configuredModelOptions(items),
+    [items, sessionCatalogFailed],
+  );
+  const status = sessionCatalogFailed
+    ? "error"
+    : sourceStatus({ loaded: !isLoading, error: errorMessage, count: items.length });
   return (
     <SinglePicker
       value={value}
@@ -56,7 +65,7 @@ export function ModelPicker({
       className={className}
       placeholder={defaultLabel ?? placeholder}
       searchPlaceholder="Search models…"
-      emptyLabel="No models are configured."
+      emptyLabel={source === "session" ? "No verified models are available." : "No models are configured."}
       noMatchLabel="No matching models."
       loadingLabel="Loading models…"
       countLabel={modelCountLabel}

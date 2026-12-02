@@ -171,8 +171,16 @@ impl ManagedRunner {
                     let (sender, receiver) = oneshot::channel();
                     // Hold the reservation lock until task registration either
                     // succeeds or rolls back. No backend effect precedes it.
+                    let runner = Arc::clone(&resources.runner);
+                    let creation = crate::uar::runtime::tool_admission::HostDispatch::inherit(async move {
+                        // A session reservation is setup. Code execution will
+                        // acquire and commit its own final decision.
+                        drop(crate::uar::runtime::tool_admission::HostDispatch::leases().await
+                            .map_err(|_| SandboxError::CreationFailed("sandbox setup denied".into()))?);
+                        runner.create(config).await
+                    });
                     let admitted = self.scope.spawn("sandbox-session-create", async move {
-                        let outcome = AssertUnwindSafe(async { resources.runner.create(config).await }).catch_unwind().await;
+                        let outcome = AssertUnwindSafe(creation).catch_unwind().await;
                         let result = {
                             let mut state = resources.lock();
                             state.creating.remove(&id);
@@ -317,10 +325,23 @@ impl ManagedRunner {
         let handle = handle.clone();
         let task_id = id.clone();
         let (sender, receiver) = oneshot::channel();
+        let execution = crate::uar::runtime::tool_admission::HostDispatch::inherit(async move {
+            let remote_body = super::remote_runner::RemoteRunner::guards_command_body(backend.as_ref());
+            let effect = async move { operation(backend, handle).await };
+            if remote_body {
+                let result = effect.await;
+                if result.is_err() {
+                    super::remote_runner::RemoteRunner::record_command_failure(name == "sandbox-file-read").await;
+                }
+                return Ok(result);
+            }
+            crate::uar::runtime::tool_admission::HostDispatch::enter(effect).await
+        });
         let admitted = self.scope.spawn(name, async move {
             let use_guard = SessionUse { resources: Arc::clone(&resources), id: task_id.clone() };
-            let result = match AssertUnwindSafe(async move { operation(backend, handle).await }).catch_unwind().await {
-                Ok(result) => result,
+            let result = match AssertUnwindSafe(execution).catch_unwind().await {
+                Ok(Ok(result)) => result,
+                Ok(Err(_)) => Err(SandboxError::ExecutionFailed("sandbox operation denied before dispatch".into())),
                 Err(_) => {
                     Err(SandboxError::OutcomeUnknown("operation panicked; effect outcome unknown".into()))
                 }

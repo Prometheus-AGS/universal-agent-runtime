@@ -1,5 +1,7 @@
 # UAR Collaboration — Official Draft Specification 0.1.0-draft.1
 
+> **Current authority:** [Agent delegation](https://prometheus-ags.github.io/universal-agent-runtime/docs/architecture/delegation)
+
 Status: **official draft; design approved by the operator on 2026-09-26; runtime conformance not demonstrated.** Normative owner: Universal Agent Runtime (UAR). Profile identifier: urn:prometheus:uar:collaboration:0.1.0-draft.1. This is a project-owned identifier, not a claim of external standards registration.
 
 This additive companion to [RFC-0001](../../AGENTS_SPEC_RFC.md) specifies reusable agents, subagents, teams and nested teams. Existing agent formats remain supported according to their own version. A team is a durable UAR instance whose bounded turns run through the existing kernel; The Boss and protocol adapters expose the same authoritative state.

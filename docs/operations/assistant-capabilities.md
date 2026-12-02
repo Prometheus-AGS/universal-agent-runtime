@@ -14,8 +14,8 @@ MCP entries name the actual memory endpoint and tool, not a REST-shaped substitu
 
 Local durable SurrealKV and durability-attested networked SurrealDB use the
 same owner-scoped contracts. Backend names alone do not enable operations.
-Postgres preserves its supported receipts and approvals but does not acquire
-missing checkpoint, observer or schedule support. In-memory and unattested
+RC.7 PostgreSQL supports durable receipts, approvals and protected checkpoint
+resume. Observers and schedules still require a capable SurrealDB store. In-memory and unattested
 remote runtime stores cannot substitute ephemeral success for durable work.
 Memory has its own explicitly configured Surreal store; its availability is
 independent of the runtime catalog backend. Direct embedded `Runtime` does not

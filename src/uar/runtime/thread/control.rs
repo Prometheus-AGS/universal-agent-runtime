@@ -89,6 +89,7 @@ impl RootDelegationGrant {
 #[derive(Debug, Clone)]
 pub struct AgentControlScope {
     caller: AgentThread,
+    pub(crate) graph: Option<crate::uar::domain::events::GraphStep>,
     policy: Arc<ThreadPolicy>,
 }
 
@@ -96,6 +97,16 @@ impl AgentControlScope {
     /// Host-resolved caller, including root identity and current run ID.
     pub fn caller(&self) -> &AgentThread {
         &self.caller
+    }
+
+    pub(crate) fn for_spawn(&self) -> Self {
+        let mut scope = self.clone();
+        if let Ok(position) = super::super::graph::engine::ACTIVE_GRAPH_STEP.try_with(Clone::clone)
+            && self.caller.run_id.as_deref() == Some(position.run_id.as_str())
+        {
+            scope.graph = Some(position);
+        }
+        scope
     }
 
     /// Frozen effective authority; child policy must intersect this snapshot.
@@ -292,6 +303,7 @@ fn host_failure_label(error: &anyhow::Error) -> &'static str {
 /// context; never reuse equivalent descriptors with another parent's handlers.
 pub struct AgentToolContext {
     scope: AgentControlScope,
+    pub(crate) graph_events: Option<Arc<dyn crate::uar::domain::events::RuntimeEventSink>>,
     host: Arc<dyn AgentThreadHost>,
     cancellation: CancellationToken,
     user_grant: Option<RootDelegationGrant>,
@@ -346,13 +358,25 @@ impl AgentToolContext {
         Ok(Self {
             scope: AgentControlScope {
                 caller: thread.clone(),
+                graph: None,
                 policy,
             },
+            graph_events: None,
             host,
             cancellation,
             user_grant,
             artifact_authorized,
         })
+    }
+
+    pub(crate) fn with_graph_events(
+        mut self,
+        graph: crate::uar::domain::events::GraphStep,
+        events: Arc<dyn crate::uar::domain::events::RuntimeEventSink>,
+    ) -> Self {
+        self.scope.graph = Some(graph);
+        self.graph_events = Some(events);
+        self
     }
 
     /// Registration and execution both consult this predicate. Authorization
@@ -725,7 +749,7 @@ impl AgentToolContext {
     }
 }
 
-fn explicitly_authorizes_spawn(artifact: &AgentArtifact) -> Result<bool, AgentControlError> {
+pub(crate) fn explicitly_authorizes_spawn(artifact: &AgentArtifact) -> Result<bool, AgentControlError> {
     let extended = artifact
         .extensions
         .get("uar.run_policy")

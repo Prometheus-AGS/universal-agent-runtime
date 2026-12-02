@@ -1,5 +1,7 @@
 # Bounded representation execution 1.0.0
 
+> **Current authority:** [Agent delegation](https://prometheus-ags.github.io/universal-agent-runtime/docs/architecture/delegation)
+
 Initiative: C17, `afc-c17-executive-assistants-and-consented-human-representation`.
 Capability: `collaboration_representation_execution_v1`. This is implemented
 source coverage, not person-specific evaluation or an operational qualification.

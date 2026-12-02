@@ -352,7 +352,7 @@ impl SandboxRun {
                 runner_type,
             }));
             let task = tokio::spawn(
-                execute_owned(
+                crate::uar::runtime::tool_admission::HostDispatch::inherit(execute_owned(
                     id.clone(),
                     Arc::clone(&runner),
                     config,
@@ -360,7 +360,7 @@ impl SandboxRun {
                     cancellation,
                     Arc::clone(&receipt),
                     self.inner.deadline,
-                )
+                ))
                 .instrument(tracing::Span::current()),
             );
             let operation = Arc::new(Operation {
@@ -469,13 +469,14 @@ async fn execute_owned(
             cleanup_confirmed: true,
         };
     }
+    // A known denial should not allocate a sandbox. Setup only prepares a
+    // resource; authority to send code is checked again after it returns.
+    if crate::uar::runtime::tool_admission::HostDispatch::leases().await.is_err() {
+        receipt.lock().await.phase = SandboxOperationPhase::Released;
+        return Outcome { result: Err(SandboxExecutionError::Cancelled), cleanup_confirmed: true };
+    }
     receipt.lock().await.phase = SandboxOperationPhase::Creating;
-    // Creation cannot be cancelled safely without a server-assigned handle or
-    // an idempotent creation protocol. Await its one response even on cancel.
-    let handle = match AssertUnwindSafe(async { runner.create(config).await })
-        .catch_unwind()
-        .await
-    {
+    let handle = match AssertUnwindSafe(runner.create(config)).catch_unwind().await {
         Ok(Ok(handle)) => handle,
         response => {
             receipt.lock().await.phase = SandboxOperationPhase::CreationUnconfirmed;
@@ -502,15 +503,25 @@ async fn execute_owned(
         language,
     );
     crate::uar::telemetry::metrics::sandbox_active_inc();
+    let remote_body = super::remote_runner::RemoteRunner::guards_command_body(runner.as_ref());
+    let execute = async {
+        let execution = runner.execute(&handle, request);
+        if remote_body { return Ok(execution.await); }
+        crate::uar::runtime::tool_admission::HostDispatch::enter(execution).await
+    };
     let result = tokio::select! {
         biased;
         () = cancellation.cancelled() => Err(SandboxExecutionError::Cancelled),
         () = tokio::time::sleep_until(deadline.into()) => Err(SandboxExecutionError::DeadlineExceeded),
-        result = AssertUnwindSafe(async { runner.execute(&handle, request).await }).catch_unwind() => match result {
-            Ok(result) => result.map_err(|error| SandboxExecutionError::Backend(Arc::new(error))),
+        result = AssertUnwindSafe(execute).catch_unwind() => match result {
+            Ok(Ok(result)) => result.map_err(|error| SandboxExecutionError::Backend(Arc::new(error))),
+            Ok(Err(_)) => Err(SandboxExecutionError::Cancelled),
             Err(_) => Err(unconfirmed(&id, "execution", None)),
         },
     };
+    if remote_body && result.is_err() {
+        super::remote_runner::RemoteRunner::record_command_failure(false).await;
+    }
     match &result {
         Ok(result) => crate::uar::telemetry::metrics::record_sandbox_execution(
             language,

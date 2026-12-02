@@ -1,5 +1,7 @@
 # Protocol sources and document validation boundary
 
+> **Current authority:** [Agent delegation](https://prometheus-ags.github.io/universal-agent-runtime/docs/architecture/delegation)
+
 The [AG-UI](ag-ui.md), [A2UI](a2ui.md) and [A2A](a2a.md) documents define proposed adapters over one UAR task service. Their new UAR semantics are official draft contracts; ordinary upstream wire objects retain the upstream field names and meaning.
 
 [source-pins.json](source-pins.json) records exact source URLs/revisions, byte hashes, retrieval dates and evidence classification. Files in [upstream/](upstream/) are unmodified documentation fixtures, isolated from runtime generation and dependency resolution. Their accompanying licenses remain included. None installs or upgrades an SDK.

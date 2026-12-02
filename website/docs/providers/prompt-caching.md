@@ -4,6 +4,7 @@ title: Configure Prompt Caching
 description: Control explicit Anthropic prompt caching, understand precedence, and interpret provider-reported cache usage.
 source_records:
   - openspec/changes/repair-activate-prompt-caching/specs/prompt-caching-control-plane/spec.md
+external_references:
   - https://platform.claude.com/docs/en/build-with-claude/prompt-caching
   - https://developers.openai.com/api/docs/guides/prompt-caching
 current_authority: /docs/providers/prompt-caching

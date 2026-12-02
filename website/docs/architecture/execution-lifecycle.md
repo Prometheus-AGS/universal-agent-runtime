@@ -60,8 +60,13 @@ not yet a delivered contract.
 
 Before execution, UAR resolves effective configuration. Agent, conversation,
 turn-level inputs, provider defaults, attached knowledge, selected skills, and
-policy settings can influence the run. Later guides describe those resolution
-rules in detail.
+policy settings can influence the run. For a follow-up that includes a tool result or an image, the history reducer preserves each tool-call group with its ordered replies and retains multipart messages. In governed history it can reduce eligible plain dialogue within the declared strategy. If protected records exceed an eligible destination's input allowance, the reducer reports `protected_history_overflow`. Supplying a shorter copy of a tool result changes the conversation. [History reduction](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/uar/runtime/context/reduce.rs).
+
+## Diagnose a route or an interrupted turn
+
+Start with the model selection the caller actually supplied. An explicit registered target and an inherited route have different fallback rules. The router evaluates the eligible destination against the prepared request, including retained images, tool definitions and output allowance. A configured task classifier can distinguish coding, agentic, context and general requests to inform ranking. It receives the task input with an empty tool list. A class supplies a ranking signal within the eligible set. [Classifier and routing policy](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/src/llm/task_classifier.rs).
+
+For an unexpected fallback, compare the chosen provider/model, attempted sends, exclusion reason and terminal status for the same run. Distinguish an opening failure from interruption after answer content or a tool proposal has become visible. Reissuing the latter request can duplicate the answer or an effect. Use the retained run and inspect its terminal outcome before starting new work. The [routing scenarios](https://github.com/Prometheus-AGS/universal-agent-runtime/blob/7400f7f9/scripts/behaviors/features/routing-exact-choice.feature) describe the candidate's intended behavior. The [GRAPH-06 receipt](../operations/runs.md#deliver-a-completed-childs-answer-after-a-restart) measures checkpointed graph delivery only.
 
 ## Run startup
 
@@ -76,8 +81,7 @@ accepted execution responsibility and opened an observable lifecycle.
 ## Step and tool call
 
 `RuntimeStep` carries a monotonic per-run step number with `started` or
-`finished`. In graph execution, UAR derives these events from the traversed node
-trace. In the simple tool loop, steps bound orchestrator iterations.
+`finished`. In graph execution, the engine emits these events as nodes execute. In the simple tool loop, steps bound orchestrator iterations.
 
 A model may stream text or produce a tool call. The host resolves the tool,
 evaluates governance and risk, and then either denies, requests approval, or
