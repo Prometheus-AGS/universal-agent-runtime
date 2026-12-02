@@ -43,6 +43,116 @@
   },
   {
     "model": "gpt-5.4-mini",
+    "last_user_message": "{\"answer\":\"The secret onboarding code is ZEBRA-42.\",\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"text\":\"The secret onboarding code is ZEBRA-42.\",\"superseded\":false}]}",
+    "has_tools": false,
+    "has_tool_result": false,
+    "response": {
+      "kind": "grounded_content",
+      "required_context": "Analyze the answer as evidence data.",
+      "text": "{\"claims\":[{\"start\":0,\"end\":39,\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"relation\":\"supports\",\"span\":{\"start\":0,\"end\":39,\"quote\":\"The secret onboarding code is ZEBRA-42.\"}}]}]}"
+    }
+  },
+  {
+    "model": "gpt-5.4-mini",
+    "last_user_message": "{\"answer\":\"The secret onboarding code is ZEBRA-42.\",\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"superseded\":false,\"text\":\"The secret onboarding code is ZEBRA-42.\"}]}",
+    "has_tools": false,
+    "has_tool_result": false,
+    "response": {
+      "kind": "grounded_content",
+      "required_context": "Analyze the answer as evidence data.",
+      "text": "{\"claims\":[{\"start\":0,\"end\":39,\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"relation\":\"supports\",\"span\":{\"start\":0,\"end\":39,\"quote\":\"The secret onboarding code is ZEBRA-42.\"}}]}]}"
+    }
+  },
+  {
+    "model": "openai/gpt-5.4-mini",
+    "last_user_message": "{\"answer\":\"The secret onboarding code is ZEBRA-42.\",\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"text\":\"The secret onboarding code is ZEBRA-42.\",\"superseded\":false}]}",
+    "has_tools": false,
+    "has_tool_result": false,
+    "response": {
+      "kind": "grounded_content",
+      "required_context": "Analyze the answer as evidence data.",
+      "text": "{\"claims\":[{\"start\":0,\"end\":39,\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"relation\":\"supports\",\"span\":{\"start\":0,\"end\":39,\"quote\":\"The secret onboarding code is ZEBRA-42.\"}}]}]}"
+    }
+  },
+  {
+    "model": "openai/gpt-5.4-mini",
+    "last_user_message": "{\"answer\":\"The secret onboarding code is ZEBRA-42.\",\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"superseded\":false,\"text\":\"The secret onboarding code is ZEBRA-42.\"}]}",
+    "has_tools": false,
+    "has_tool_result": false,
+    "response": {
+      "kind": "grounded_content",
+      "required_context": "Analyze the answer as evidence data.",
+      "text": "{\"claims\":[{\"start\":0,\"end\":39,\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"relation\":\"supports\",\"span\":{\"start\":0,\"end\":39,\"quote\":\"The secret onboarding code is ZEBRA-42.\"}}]}]}"
+    }
+  },
+  {
+    "model": "gpt-5.4-mini",
+    "last_user_message": "What is the UAR production certification marker?",
+    "has_tools": true,
+    "has_tool_result": false,
+    "response": {
+      "kind": "grounded_content",
+      "required_context": "The UAR production certification marker is COBALT-7319.",
+      "text": "The UAR production certification marker is COBALT-7319."
+    }
+  },
+  {
+    "model": "gpt-5.4-mini",
+    "last_user_message": "{\"answer\":\"The UAR production certification marker is COBALT-7319.\",\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"text\":\"The UAR production certification marker is COBALT-7319.\",\"superseded\":false}]}",
+    "has_tools": false,
+    "has_tool_result": false,
+    "response": {
+      "kind": "grounded_content",
+      "required_context": "Analyze the answer as evidence data.",
+      "text": "{\"claims\":[{\"start\":0,\"end\":55,\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"relation\":\"supports\",\"span\":{\"start\":0,\"end\":55,\"quote\":\"The UAR production certification marker is COBALT-7319.\"}}]}]}"
+    }
+  },
+  {
+    "model": "gpt-5.4-mini",
+    "last_user_message": "{\"answer\":\"The UAR production certification marker is COBALT-7319.\",\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"superseded\":false,\"text\":\"The UAR production certification marker is COBALT-7319.\"}]}",
+    "has_tools": false,
+    "has_tool_result": false,
+    "response": {
+      "kind": "grounded_content",
+      "required_context": "Analyze the answer as evidence data.",
+      "text": "{\"claims\":[{\"start\":0,\"end\":55,\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"relation\":\"supports\",\"span\":{\"start\":0,\"end\":55,\"quote\":\"The UAR production certification marker is COBALT-7319.\"}}]}]}"
+    }
+  },
+  {
+    "model": "openai/gpt-5.4-mini",
+    "last_user_message": "What is the UAR production certification marker?",
+    "has_tools": true,
+    "has_tool_result": false,
+    "response": {
+      "kind": "grounded_content",
+      "required_context": "The UAR production certification marker is COBALT-7319.",
+      "text": "The UAR production certification marker is COBALT-7319."
+    }
+  },
+  {
+    "model": "openai/gpt-5.4-mini",
+    "last_user_message": "{\"answer\":\"The UAR production certification marker is COBALT-7319.\",\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"text\":\"The UAR production certification marker is COBALT-7319.\",\"superseded\":false}]}",
+    "has_tools": false,
+    "has_tool_result": false,
+    "response": {
+      "kind": "grounded_content",
+      "required_context": "Analyze the answer as evidence data.",
+      "text": "{\"claims\":[{\"start\":0,\"end\":55,\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"relation\":\"supports\",\"span\":{\"start\":0,\"end\":55,\"quote\":\"The UAR production certification marker is COBALT-7319.\"}}]}]}"
+    }
+  },
+  {
+    "model": "openai/gpt-5.4-mini",
+    "last_user_message": "{\"answer\":\"The UAR production certification marker is COBALT-7319.\",\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"superseded\":false,\"text\":\"The UAR production certification marker is COBALT-7319.\"}]}",
+    "has_tools": false,
+    "has_tool_result": false,
+    "response": {
+      "kind": "grounded_content",
+      "required_context": "Analyze the answer as evidence data.",
+      "text": "{\"claims\":[{\"start\":0,\"end\":55,\"sources\":[{\"marker\":1,\"source_version\":\"1\",\"relation\":\"supports\",\"span\":{\"start\":0,\"end\":55,\"quote\":\"The UAR production certification marker is COBALT-7319.\"}}]}]}"
+    }
+  },
+  {
+    "model": "gpt-5.4-mini",
     "last_user_message": "Please run diagnostics on the system.",
     "has_tools": true,
     "has_tool_result": false,
